@@ -1,0 +1,41 @@
+{
+  "system": {
+    "app_name": "VICTOR",
+    "version": "0.1.0-alpha",
+    "environment": "development",
+    "log_level": "INFO"
+  },
+  "core": {
+    "host": "127.0.0.1",
+    "port": 8000
+  },
+  "voice": {
+    "enabled": false,
+    "provider": "livekit",
+    "speech_recognition": {
+      "model": "whisper-base",
+      "language": "en"
+    },
+    "synthesis": {
+      "engine": "edge-tts",
+      "voice": "en-US-GuyNeural"
+    }
+  },
+  "llm": {
+    "routing_strategy": "fallback",
+    "local": {
+      "enabled": false,
+      "endpoint": "http://127.0.0.1:11434",
+      "model": "llama3.1:8b"
+    },
+    "cloud": {
+      "enabled": false,
+      "provider": "gemini",
+      "model": "gemini-1.5-pro"
+    }
+  },
+  "database": {
+    "dialect": "sqlite",
+    "path": "data/victor.db"
+  }
+}

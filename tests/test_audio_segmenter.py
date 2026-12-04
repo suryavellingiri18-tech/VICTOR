@@ -109,7 +109,9 @@ class TestVADEngines(unittest.TestCase):
 
     def test_silero_vad_real_inference(self) -> None:
         """Verify real Silero VAD v5 ONNX model inference if available."""
-        model_path = os.path.join("scratch", "audio_benchmark", "silero_vad.onnx")
+        model_path = os.path.join("models", "silero_vad.onnx")
+        if not os.path.isfile(model_path):
+            model_path = os.path.join("scratch", "audio_benchmark", "silero_vad.onnx")
         if not os.path.isfile(model_path):
             self.skipTest(f"Silero model not found at {model_path}")
 
@@ -271,9 +273,11 @@ class TestRealCorpusReplay(unittest.TestCase):
 
     def test_replay_cmd_01_open_browser(self) -> None:
         import wave
-        wav_path = os.path.join(
-            "scratch", "stt_benchmark", "corpus", "human_recordings", "cmd_01_open_browser.wav"
-        )
+        wav_path = os.path.join("tests", "fixtures", "cmd_01_open_browser.wav")
+        if not os.path.isfile(wav_path):
+            wav_path = os.path.join(
+                "scratch", "stt_benchmark", "corpus", "human_recordings", "cmd_01_open_browser.wav"
+            )
         if not os.path.isfile(wav_path):
             self.skipTest(f"Corpus file not found at {wav_path}")
 

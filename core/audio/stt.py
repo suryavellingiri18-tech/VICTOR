@@ -43,8 +43,8 @@ class FasterWhisperSTT(BaseSTT):
     """
 
     DEFAULT_MODEL_CANDIDATE_DIRS = [
-        os.path.join("scratch", "stt_benchmark", "models"),
         os.path.join("models"),
+        os.path.join("scratch", "stt_benchmark", "models"),
     ]
 
     def __init__(self, config: STTConfig | None = None) -> None:

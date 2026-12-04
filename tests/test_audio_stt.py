@@ -164,16 +164,16 @@ class TestRealFasterWhisperInference(unittest.TestCase):
         except ImportError:
             cls.has_faster_whisper = False
 
-        models_dir = os.path.join("scratch", "stt_benchmark", "models")
-        cls.model_available = os.path.isdir(models_dir) and any(
-            "base.en" in e for e in os.listdir(models_dir)
+        cls.model_available = any(
+            os.path.isdir(d) and any("base.en" in e for e in os.listdir(d))
+            for d in (os.path.join("models"), os.path.join("scratch", "stt_benchmark", "models"))
         )
 
     def setUp(self) -> None:
         if not self.has_faster_whisper:
             self.skipTest("faster-whisper not installed in this environment.")
         if not self.model_available:
-            self.skipTest("Pre-downloaded base.en model not found in scratch/stt_benchmark/models.")
+            self.skipTest("Pre-downloaded base.en model not found in models/ or scratch/stt_benchmark/models.")
 
     def test_silent_audio_suppression(self) -> None:
         """Verify that pure silence returns empty text without hallucinating loop tokens."""
@@ -194,9 +194,11 @@ class TestRealFasterWhisperInference(unittest.TestCase):
         """Verify transcription of an existing recorded WAV sample (cmd_01_open_browser.wav)."""
         import wave
 
-        wav_path = os.path.join(
-            "scratch", "stt_benchmark", "corpus", "human_recordings", "cmd_01_open_browser.wav"
-        )
+        wav_path = os.path.join("tests", "fixtures", "cmd_01_open_browser.wav")
+        if not os.path.isfile(wav_path):
+            wav_path = os.path.join(
+                "scratch", "stt_benchmark", "corpus", "human_recordings", "cmd_01_open_browser.wav"
+            )
         if not os.path.isfile(wav_path):
             self.skipTest(f"Corpus recording not found at {wav_path}")
 

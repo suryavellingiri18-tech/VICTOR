@@ -18,14 +18,14 @@ if PROJECT_ROOT not in sys.path:
 EXPECTED_HEY_VICTOR_SHA256 = "2acb4403afb785dc5cddd30ddb48fedd987847918dba0224d793ff8e6958998d"
 
 SILERO_VAD_CANDIDATES = [
-    os.path.join("scratch", "audio_benchmark", "silero_vad.onnx"),
     os.path.join("models", "silero_vad.onnx"),
+    os.path.join("scratch", "audio_benchmark", "silero_vad.onnx"),
     "silero_vad.onnx",
 ]
 
 STT_DIR_CANDIDATES = [
-    os.path.join("scratch", "stt_benchmark", "models"),
     os.path.join("models"),
+    os.path.join("scratch", "stt_benchmark", "models"),
 ]
 
 

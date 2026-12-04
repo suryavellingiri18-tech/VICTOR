@@ -38,8 +38,8 @@ class SileroVAD(BaseVAD):
     """Production Silero VAD v5 engine running via ONNX Runtime on CPU."""
 
     DEFAULT_CANDIDATE_PATHS = [
-        os.path.join("scratch", "audio_benchmark", "silero_vad.onnx"),
         os.path.join("models", "silero_vad.onnx"),
+        os.path.join("scratch", "audio_benchmark", "silero_vad.onnx"),
         "silero_vad.onnx",
     ]
 

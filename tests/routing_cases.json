@@ -61,6 +61,11 @@
   {"input": "calculate", "route": "AMBIGUOUS", "intent": "ambiguous.math_expression", "expected_handled": false},
   {"input": "explain quantum entanglement", "route": "CONVERSATION", "intent": "conversation.general", "expected_handled": false},
   {"input": "hey victor, tell me a joke please?", "route": "CONVERSATION", "intent": "conversation.general", "expected_handled": false},
+  {"input": "open notepad and snap it right", "route": "CONVERSATION", "intent": "conversation.general", "expected_handled": false},
+  {"input": "set volume to 50 and open calculator", "route": "CONVERSATION", "intent": "conversation.general", "expected_handled": false},
+  {"input": "mute audio and minimize chrome", "route": "CONVERSATION", "intent": "conversation.general", "expected_handled": false},
+  {"input": "open calculator and tell me the time", "route": "CONVERSATION", "intent": "conversation.general", "expected_handled": false},
+  {"input": "open notepad", "route": "REFLEX", "intent": "app.open", "expected_handled": true, "expected_args": {"app": "notepad"}},
   {"input": "", "route": "ERROR", "intent": "error.empty_input", "expected_handled": false},
   {"input": "   ...  ", "route": "ERROR", "intent": "error.empty_input", "expected_handled": false}
 ]

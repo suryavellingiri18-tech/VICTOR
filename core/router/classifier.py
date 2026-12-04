@@ -23,6 +23,15 @@ _POLITE_PREFIX_RE = re.compile(
 )
 _TRAILING_POLITE_RE = re.compile(r"[\s,]+\bplease\b$", re.IGNORECASE)
 
+_COMPOUND_SECOND_VERB_RE = re.compile(
+    r"(?<=\S)(?:\s*,\s*then|\s+\b(?:and|then)\b)\s+(?:also\s+|please\s+)?"
+    r"(?:open|launch|start|close|snap|move|tile|focus|switch|bring|activate|"
+    r"minimize|minimise|maximize|maximise|restore|unminimize|unminimise|"
+    r"mute|unmute|set|turn|increase|decrease|raise|lower|volume|"
+    r"tell|what|list|show|calculate|compute|evaluate|solve|check)\b",
+    re.IGNORECASE,
+)
+
 _VOLUME_SET_RE = re.compile(
     r"^(?:"
     r"(?:set|change|adjust)\s+(?:the\s+)?volume(?:\s+to)?\s+(\d{1,3})"
@@ -355,6 +364,17 @@ class IntentRouter:
                 intent="confirm.select",
                 args={"index": _ORDINAL_SELECT[ord_sel.group(1)]},
                 confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # 1b. Compound multi-action commands -> CONVERSATION for multi-tool LLM orchestration
+        if _COMPOUND_SECOND_VERB_RE.search(normalized):
+            return RouteResult(
+                route=RouteType.CONVERSATION,
+                intent="conversation.general",
+                args={"query": normalized},
+                confidence=0.85,
                 normalized_text=normalized,
                 raw_text=raw_text,
             )

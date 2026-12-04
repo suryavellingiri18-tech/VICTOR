@@ -542,6 +542,35 @@ class TestStage3CHardening(unittest.TestCase):
         self.assertIn(("AttachThreadInput", 100, 200, False), calls)
         self.assertIn(("AttachThreadInput", 100, 300, False), calls)
 
+    def test_compound_commands_route_to_conversation_without_breaking_single_actions(self) -> None:
+        router = IntentRouter()
+        compound_cases = [
+            "open notepad and snap it right",
+            "set volume to 50 and open calculator",
+            "mute audio and minimize chrome",
+            "open calculator and tell me the time",
+            "open notepad, then snap it right",
+        ]
+        for utterance in compound_cases:
+            with self.subTest(utterance=utterance):
+                res = router.classify(utterance)
+                self.assertEqual(res.route, RouteType.CONVERSATION)
+                self.assertEqual(res.intent, "conversation.general")
+
+        # Single-action commands and math containing 'and' without a second verb still hit REFLEX
+        open_res = router.classify("open notepad")
+        self.assertEqual(open_res.route, RouteType.REFLEX)
+        self.assertEqual(open_res.intent, "app.open")
+
+        vol_res = router.classify("set volume to fifty five")
+        self.assertEqual(vol_res.route, RouteType.REFLEX)
+        self.assertEqual(vol_res.intent, "audio.volume")
+        self.assertEqual(vol_res.args, {"action": "set", "level": 55})
+
+        snap_res = router.classify("snap chrome left")
+        self.assertEqual(snap_res.route, RouteType.REFLEX)
+        self.assertEqual(snap_res.intent, "window.snap")
+
 
 if __name__ == "__main__":
     unittest.main()

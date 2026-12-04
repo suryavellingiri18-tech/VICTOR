@@ -92,6 +92,11 @@ class VoicePipeline:
         self._wake_expires_at_mono = 0.0
         self._wake_cooldown_until_mono = 0.0
 
+        # Half-duplex TTS echo suppression state
+        self._input_suppression_lock = threading.Lock()
+        self._input_suppressed = False
+        self._input_suppressed_until_mono = 0.0
+
         # Subsystems (lazy initialization or dependency injection)
         self._injected_capture = capture
         self._injected_segmenter = segmenter
@@ -156,6 +161,33 @@ class VoicePipeline:
         if self._wake_detector is not None:
             self._wake_detector.reset()
 
+    @property
+    def is_input_suppressed(self) -> bool:
+        """Return True while microphone frames are suppressed (during TTS or cooldown)."""
+        now_mono = time.perf_counter()
+        with self._input_suppression_lock:
+            return self._input_suppressed or now_mono < self._input_suppressed_until_mono
+
+    def set_input_suppressed(self, suppressed: bool, cooldown_s: float = 0.25) -> None:
+        """Enable or release half-duplex microphone frame suppression for TTS playback."""
+        now_mono = time.perf_counter()
+        with self._input_suppression_lock:
+            if suppressed:
+                self._input_suppressed = True
+                self._input_suppressed_until_mono = 0.0
+            else:
+                self._input_suppressed = False
+                self._input_suppressed_until_mono = now_mono + max(0.0, cooldown_s)
+
+        if suppressed:
+            if self._segmenter is not None:
+                self._segmenter._reset_state_machine()
+            if self._wake_detector is not None:
+                self._wake_detector.reset()
+
+    def _record_suppressed_frame(self) -> None:
+        self.telemetry.frames_suppressed_tts += 1
+
     def start(self) -> None:
         """Start all pipeline components in deterministic order.
 
@@ -202,6 +234,9 @@ class VoicePipeline:
             if self.config.wake.enabled:
                 _ = self.wake_detector
             self._reset_wake_state()
+        with self._input_suppression_lock:
+            self._input_suppressed = False
+            self._input_suppressed_until_mono = 0.0
 
             # 2. Launch sequential STT worker thread
             self._stt_worker_thread = threading.Thread(
@@ -211,8 +246,12 @@ class VoicePipeline:
             )
             self._stt_worker_thread.start()
 
-            # 3. Connect segmenter callback and start frame routing
+            # 3. Connect segmenter callback + half-duplex suppression and start frame routing
             self.segmenter.on_segment_callback = self._on_segment_finalized
+            if self.segmenter.should_suppress_frame is None:
+                self.segmenter.should_suppress_frame = lambda: self.is_input_suppressed
+            if self.segmenter.on_frame_suppressed is None:
+                self.segmenter.on_frame_suppressed = self._record_suppressed_frame
             if self.config.wake.enabled:
                 self._frame_router_stop_event.clear()
                 self.segmenter._reset_state_machine()
@@ -282,6 +321,10 @@ class VoicePipeline:
 
     def process_wake_frame(self, frame: Any) -> AudioSegment | None:
         """Process one 512-sample frame through wake detection and VAD segmenter in strict order."""
+        if self.is_input_suppressed:
+            self._record_suppressed_frame()
+            return None
+
         now_mono = time.perf_counter()
         self._check_wake_timeout(now_mono)
 
@@ -507,6 +550,9 @@ class VoicePipeline:
             self._segmenter.stop()
 
         self._reset_wake_state()
+        with self._input_suppression_lock:
+            self._input_suppressed = False
+            self._input_suppressed_until_mono = 0.0
 
         # 2. Shutdown STT worker according to policy
         if self.config.drain_on_shutdown:

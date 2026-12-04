@@ -45,6 +45,8 @@ class AudioSegmenter:
         config: VADConfig | None = None,
         telemetry: CaptureTelemetry | None = None,
         on_segment_callback: Callable[[AudioSegment], None] | None = None,
+        should_suppress_frame: Callable[[], bool] | None = None,
+        on_frame_suppressed: Callable[[], None] | None = None,
     ) -> None:
         """Initialize AudioSegmenter.
 
@@ -63,6 +65,8 @@ class AudioSegmenter:
         self.capture = capture
         self.telemetry = telemetry or (capture.telemetry if capture else CaptureTelemetry())
         self.on_segment_callback = on_segment_callback
+        self.should_suppress_frame = should_suppress_frame
+        self.on_frame_suppressed = on_frame_suppressed
 
         self.output_queue: queue.Queue[AudioSegment] = queue.Queue()
         self._pre_buffer: collections.deque[np.ndarray] = collections.deque(
@@ -140,6 +144,11 @@ class AudioSegmenter:
             try:
                 frame = frame_queue.get(timeout=0.05)
             except queue.Empty:
+                continue
+
+            if self.should_suppress_frame is not None and self.should_suppress_frame():
+                if self.on_frame_suppressed is not None:
+                    self.on_frame_suppressed()
                 continue
 
             self.process_frame(frame)

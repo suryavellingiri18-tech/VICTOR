@@ -189,6 +189,17 @@ class WakeWordEvent:
     model_name: str = "hey_victor"
 
 
+@dataclass(frozen=True)
+class TTSConfig:
+    """Configuration for local Text-to-Speech synthesis and half-duplex echo guard."""
+
+    voice_name: str = ""
+    rate: int = 1
+    volume: int = 100
+    speak_timeout_s: float = 30.0
+    post_tts_cooldown_s: float = 0.25
+
+
 class PipelineStatus(str, Enum):
     """Lifecycle states of the complete voice processing pipeline."""
 
@@ -213,6 +224,7 @@ class PipelineTelemetry:
     segments_blocked_no_wake: int = 0
     wake_timeouts: int = 0
     frame_dispatcher_lag_warnings: int = 0
+    frames_suppressed_tts: int = 0
     start_time_mono: float = 0.0
     stop_time_mono: float = 0.0
 
@@ -245,6 +257,7 @@ class PipelineTelemetry:
             "segments_blocked_no_wake": self.segments_blocked_no_wake,
             "wake_timeouts": self.wake_timeouts,
             "frame_dispatcher_lag_warnings": self.frame_dispatcher_lag_warnings,
+            "frames_suppressed_tts": self.frames_suppressed_tts,
             "uptime_seconds": round(self.uptime_seconds, 2),
         }
 
@@ -257,6 +270,7 @@ class VoicePipelineConfig:
     vad: VADConfig = field(default_factory=VADConfig)
     stt: STTConfig = field(default_factory=STTConfig)
     wake: WakeWordConfig = field(default_factory=WakeWordConfig)
+    tts: TTSConfig = field(default_factory=TTSConfig)
     stt_queue_size: int = 10  # Bounded capacity between segmenter and STT worker
     drop_oldest_on_overflow: bool = False  # False = drop newest, True = drop oldest
     drain_on_shutdown: bool = True  # Drain remaining queued segments upon stop

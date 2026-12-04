@@ -1,10 +1,10 @@
-"""VICTOR - Core Entry Point, System Health Check, and Text CLI Mode.
+"""VICTOR - Core Entry Point, System Health Check, Text CLI, and Voice CLI Mode.
 
-Phase 0 -> Stage 2A:
+Phase 0 -> Stage 2B:
 - Default (`python -m core.main`): prints system health status JSON and exits 0.
-- `--text` (`python -m core.main --text`): interactive terminal REPL for testing
-  the 4-route intent router, AST math evaluator, system reflexes, and window control
-  without starting microphone capture.
+- `--text` (`python -m core.main --text`): interactive terminal REPL without audio.
+- `--voice` (`python -m core.main --voice [--wake|--no-wake]`): live VoicePipeline
+  -> IntentRouter -> ReflexDispatcher -> WindowsSapiTTS loop with Ctrl+C cleanup.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 import platform
 import sys
+import time
 from typing import Any, Callable, Sequence
 
 from core import __app_name__, __phase__, __version__
@@ -75,18 +76,126 @@ def run_text_cli(
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Entry point for running the core health check or interactive `--text` CLI."""
+def run_voice_cli(
+    wake_enabled: bool = True,
+    threshold: float = 0.50,
+    voice_name: str = "",
+    output_fn: Callable[[str], None] = print,
+    assistant: Any | None = None,
+) -> int:
+    """Run the live voice assistant loop until Ctrl+C with clean shutdown."""
+    from core.assistant import TurnMetrics, VictorAssistant
+    from core.audio import TTSConfig, VoicePipeline, VoicePipelineConfig, WakeWordConfig
+    from core.reflex import ReflexResult
+    from core.router import RouteResult
+
+    def _on_turn(metrics: TurnMetrics, route_res: RouteResult, _reflex_res: ReflexResult) -> None:
+        output_fn(f"[STT] {metrics.transcript}")
+        output_fn(
+            f"[{metrics.route} | {metrics.intent} | conf={route_res.confidence:.2f} | "
+            f"stt={metrics.stt_ms:.1f}ms router={metrics.router_ms:.2f}ms "
+            f"reflex={metrics.reflex_ms:.2f}ms tts={metrics.tts_ms:.1f}ms] {metrics.response_text}"
+        )
+
+    if assistant is None:
+        pipeline_cfg = VoicePipelineConfig(
+            wake=WakeWordConfig(
+                enabled=wake_enabled,
+                model_path="models/hey_victor.onnx",
+                melspec_model_path="models/melspectrogram.onnx",
+                embedding_model_path="models/embedding_model.onnx",
+                threshold=threshold,
+            ),
+            tts=TTSConfig(voice_name=voice_name),
+        )
+        pipeline = VoicePipeline(
+            config=pipeline_cfg,
+            on_wake=lambda ev: output_fn(f"[WAKE] 'Hey Victor' detected (score={ev.score:.3f})"),
+            on_error=lambda err: output_fn(f"[ERROR] {err}"),
+        )
+        active_assistant = VictorAssistant(
+            pipeline=pipeline,
+            pipeline_config=pipeline_cfg,
+            tts_config=pipeline_cfg.tts,
+            on_turn=_on_turn,
+        )
+    else:
+        active_assistant = assistant
+        if active_assistant.on_turn is None:
+            active_assistant.on_turn = _on_turn
+
+    mode_label = "WAKE-WORD ('Hey Victor')" if wake_enabled else "DIRECT VAD (--no-wake)"
+    output_fn(f"{__app_name__} v{__version__} Voice Mode [{mode_label}] — Press Ctrl+C to stop.")
+
+    try:
+        active_assistant.start()
+        while True:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        output_fn("\nStopping VICTOR voice assistant...")
+    finally:
+        active_assistant.close()
+
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Construct CLI argument parser for health check, --text, and --voice modes."""
     parser = argparse.ArgumentParser(description="VICTOR Core CLI")
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--text",
         action="store_true",
         help="Start interactive text CLI for testing Stage 2A router and reflexes.",
     )
+    mode_group.add_argument(
+        "--voice",
+        action="store_true",
+        help="Start live voice assistant (VoicePipeline -> Router -> Reflex -> TTS).",
+    )
+    wake_group = parser.add_mutually_exclusive_group()
+    wake_group.add_argument(
+        "--wake",
+        dest="wake_enabled",
+        action="store_true",
+        default=True,
+        help="Require 'Hey Victor' wake word in --voice mode (default).",
+    )
+    wake_group.add_argument(
+        "--no-wake",
+        dest="wake_enabled",
+        action="store_false",
+        help="Use direct VAD listening without wake word in --voice mode.",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.50,
+        help="Wake-word activation threshold in --voice --wake mode (default: 0.50).",
+    )
+    parser.add_argument(
+        "--voice-name",
+        type=str,
+        default="",
+        help="Optional Windows SAPI voice name for TTS output.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for running core health check, `--text`, or `--voice` CLI."""
+    parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.text:
         return run_text_cli()
+
+    if args.voice:
+        return run_voice_cli(
+            wake_enabled=args.wake_enabled,
+            threshold=args.threshold,
+            voice_name=args.voice_name,
+        )
 
     status_report = get_system_status()
     print("=" * 50)

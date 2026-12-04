@@ -67,6 +67,9 @@ weights/
 .mypy_cache/
 .ruff_cache/
 
+# Scratch & benchmarks
+scratch/
+
 # OS specific files
 .DS_Store
 Thumbs.db

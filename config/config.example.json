@@ -1,7 +1,7 @@
 {
   "system": {
     "app_name": "VICTOR",
-    "version": "0.1.0-alpha",
+    "version": "0.2.0-alpha",
     "environment": "development",
     "log_level": "INFO"
   },
@@ -10,16 +10,60 @@
     "port": 8000
   },
   "voice": {
-    "enabled": false,
-    "provider": "livekit",
-    "speech_recognition": {
-      "model": "whisper-base",
-      "language": "en"
+    "enabled": true,
+    "capture": {
+      "device_index": null,
+      "sample_rate": 16000,
+      "channels": 1,
+      "frame_samples": 512,
+      "queue_size": 200,
+      "dtype": "int16"
     },
-    "synthesis": {
-      "engine": "edge-tts",
-      "voice": "en-US-GuyNeural"
-    }
+    "vad": {
+      "model_path": "",
+      "sample_rate": 16000,
+      "onset_threshold": 0.5,
+      "drop_threshold": 0.35,
+      "onset_confirmation_frames": 3,
+      "pre_speech_frames": 10,
+      "hangover_frames": 14,
+      "silence_timeout_frames": 21,
+      "min_speech_duration_s": 0.2,
+      "max_utterance_duration_s": 15.0
+    },
+    "stt": {
+      "model_size_or_path": "base.en",
+      "models_dir": "",
+      "device": "cuda",
+      "device_index": 0,
+      "compute_type": "float16",
+      "cpu_threads": 4,
+      "language": "en",
+      "beam_size": 1,
+      "temperature": 0.0,
+      "fallback_to_cpu": true,
+      "local_files_only": true
+    },
+    "wake": {
+      "enabled": false,
+      "model_path": "models/hey_victor.onnx",
+      "melspec_model_path": "models/melspectrogram.onnx",
+      "embedding_model_path": "models/embedding_model.onnx",
+      "threshold": 0.5,
+      "cooldown_s": 1.5,
+      "activation_timeout_s": 5.0,
+      "warmup_frames": 5,
+      "sample_rate": 16000,
+      "target_frame_samples": 1280
+    },
+    "pipeline": {
+      "stt_queue_size": 10,
+      "drop_oldest_on_overflow": false,
+      "drain_on_shutdown": true,
+      "shutdown_drain_timeout_s": 3.0,
+      "stt_worker_join_timeout_s": 2.0
+    },
+    "tts_note": "Offline TTS output is planned next; LiveKit WebRTC transport is deferred to multi-device Stage 8."
   },
   "llm": {
     "routing_strategy": "fallback",

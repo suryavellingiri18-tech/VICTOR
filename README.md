@@ -1,34 +1,23 @@
 # VICTOR — Personal AI Assistant
 
-> **Status**: Early Development (Phase 0: Foundation Scaffolding)
+> **Status**: Phase 1.5D Complete (Local Voice Input & Offline Wake Word Integrated; Stage 2 Reflexes & Router Next)
 
 VICTOR is an open-source, modular personal AI assistant inspired by JARVIS. Designed to run on personal hardware with seamless cloud capability, VICTOR coordinates real-time voice, deterministic low-latency commands, hybrid AI reasoning, desktop automation, and a futuristic visual interface.
 
 ---
 
-## Vision
+## Current Capabilities & Next Up
 
-VICTOR aims to be an everyday autonomous intelligence companion that bridges low-latency operating system control with high-level cognitive reasoning:
-- **Instant Local Control**: Fast-path deterministic commands execute with sub-millisecond latency without calling external APIs.
-- **Cognitive Depth**: Multi-model reasoning leverages local privacy-focused LLMs and high-capacity cloud models dynamically.
-- **Realtime Interaction**: Low-latency voice interaction and an expressive, customizable futuristic Heads-Up Display (HUD).
-- **Personalization & Context**: Local-first memory across sessions for coding, academic studies, mathematical workflows, and daily productivity.
-
----
-
-## Planned Features
-
-- **Fast Voice Interaction**: LiveKit-based realtime audio pipeline with accurate speech-to-text (STT) and expressive text-to-speech (TTS).
-- **Intelligent Intent Routing**: Deterministic regex/pattern matching for instant actions, falling back to LLM-driven intent classification.
-- **Hybrid AI Model Routing**: Seamless multi-model routing between local models (Ollama/vLLM) and cloud LLMs (Gemini, Claude, GPT) with automated fallbacks.
-- **Memory & Personalization**: SQLite-backed local relational and vector memory for long-term recall and personalized preferences.
-- **Windows System Automation**: Automated window management, application launching, volume/media controls, and keyboard/mouse automation.
-- **Developer & Academic Assistant**: Dedicated capabilities for programming assistance, semester exam preparation, study schedules, and mathematical problem solving.
-- **Web Research & Execution**: Structured browsing, web scraping, and multi-step research synthesis.
-- **Futuristic HUD**: Custom desktop UI featuring animated audio visualizers, status telemetries, and dark cybernetic aesthetics.
-- **Hand Gesture & Vision Recognition**: MediaPipe gesture tracking and desktop screenshot comprehension.
-- **Multi-Platform Desktop Shell**: Tauri container powered by React and TypeScript for lightweight, secure native performance.
-- **Ecosystem Integration**: Future extensibility into mobile companions, local network nodes, and IoT devices.
+- **Completed (Phase 0 & Phase 1.5D Voice Input Engine):**
+  - Core package foundation, status health check (`core/main.py`), and `unittest` suite.
+  - Real-time PortAudio capture (`MicrophoneCapture`, 16 kHz mono PCM16, 512-sample chunks).
+  - Silero VAD v5 CPU ONNX engine and streaming `AudioSegmenter` with pre-speech ring buffer & hangover trimming.
+  - Local `FasterWhisperSTT` (`base.en`, CUDA FP16 with automatic CPU INT8 fallback).
+  - Offline ONNX `"Hey Victor"` wake-word detection (`OnnxWakeWord` using `hey_victor.onnx`, `melspectrogram.onnx`, `embedding_model.onnx`) integrated into `VoicePipeline` with single-reader frame routing and overlap-aware gating.
+  - Non-intrusive runtime preflight check (`scripts/voice_preflight.py`) and **51 passing unit tests** across `tests/`.
+- **Next Up:**
+  - Offline Text-to-Speech (TTS) output subsystem.
+  - **Stage 2:** Fast Reflexes, Safe AST Math evaluator, Windows Window Control, and the 4-Route Intent Router.
 
 ---
 
@@ -37,7 +26,9 @@ VICTOR aims to be an everyday autonomous intelligence companion that bridges low
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
 | **Backend Core** | Python 3.11 | Core orchestration, routing, automation, and engine logic |
-| **Voice Agents** | LiveKit Agents *(Planned)* | Real-time WebRTC audio streaming, STT/TTS pipeline |
+| **Voice Input & Wake Word** | PortAudio (`sounddevice`), Silero VAD, Faster-Whisper, ONNX Runtime | 16 kHz capture, VAD segmentation, local STT, and offline `hey_victor.onnx` wake word |
+| **Voice Transport (Multi-Device)** | LiveKit Agents *(Deferred)* | Multi-device / remote WebRTC streaming (deferred past local Stage 1) |
+| **Voice Output (TTS)** | Piper / local TTS *(Next)* | Low-latency spoken responses |
 | **Frontend HUD** | React + TypeScript *(Planned)* | Futuristic visual dashboard and telemetry interface |
 | **Desktop Shell** | Tauri *(Planned)* | Lightweight, secure desktop container |
 | **Storage & Memory**| SQLite *(Planned)* | Local-first relational and vector context storage |
@@ -48,29 +39,27 @@ VICTOR aims to be an everyday autonomous intelligence companion that bridges low
 ## Development Setup
 
 ### Prerequisites
-- **Python**: Version 3.11.x installed and accessible via `python` or `py -3.11`.
+- **Python**: Version 3.11.x installed and accessible via `python` or `.venv\Scripts\python.exe`.
 - **Git**: Initialized in the workspace repository.
 
-### Initial Verification
-VICTOR currently requires **no external Python dependencies** in Phase 0. You can run the foundation checks using standard library tools.
+### Voice Engine Dependencies & Preflight
+Install verified local voice dependencies into `.venv` and run the non-intrusive preflight check:
 
-1. Verify Python version:
-   ```powershell
-   python --version
-   # Expected: Python 3.11.x
-   ```
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-voice.txt
+.venv\Scripts\python.exe scripts\voice_preflight.py
+```
 
-2. Inspect sample configuration:
-   A template configuration is provided at [config/config.example.json](file:///C:/Users/SURYA/Documents/VICTOR/config/config.example.json).
+A template configuration matching `VoicePipelineConfig` and `WakeWordConfig` is provided at [config/config.example.json](file:///C:/Users/SURYA/Documents/VICTOR/config/config.example.json).
 
 ---
 
-## Running the Initial Core
+## Running the Core Check & Tests
 
-Execute the core health check directly from the project root:
+1. Execute the core health check from the project root:
 
 ```powershell
-python -m core.main
+.venv\Scripts\python.exe -m core.main
 ```
 
 Expected output:
@@ -80,8 +69,8 @@ Expected output:
 ==================================================
 {
   "app_name": "VICTOR",
-  "version": "0.1.0-alpha",
-  "phase": "0 - Foundation",
+  "version": "0.2.0-alpha",
+  "phase": "1.5D - Local Voice Engine & Offline Wake Word",
   "status": "healthy",
   "system": {
     "python_version": "3.11.9",
@@ -95,14 +84,10 @@ Expected output:
 Core health: HEALTHY
 ```
 
----
-
-## Running Tests
-
-Run the test suite using Python's built-in `unittest` framework:
+2. Run the full offline test suite (51 tests):
 
 ```powershell
-python -m unittest discover -s tests
+.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 ---
@@ -112,3 +97,4 @@ python -m unittest discover -s tests
 - [docs/ARCHITECTURE.md](file:///C:/Users/SURYA/Documents/VICTOR/docs/ARCHITECTURE.md) — System architecture, pipeline design, and component breakdown.
 - [docs/ROADMAP.md](file:///C:/Users/SURYA/Documents/VICTOR/docs/ROADMAP.md) — Phase-by-phase implementation plan from foundation to full ecosystem.
 - [docs/DECISIONS.md](file:///C:/Users/SURYA/Documents/VICTOR/docs/DECISIONS.md) — Architectural Decision Records (ADRs) explaining core technology choices.
+- [docs/architecture/WAKE_WORD_INTEGRATION.md](file:///C:/Users/SURYA/Documents/VICTOR/docs/architecture/WAKE_WORD_INTEGRATION.md) — Phase 1.5D wake-word config, required ONNX files, preflight, and manual live-microphone test guide.

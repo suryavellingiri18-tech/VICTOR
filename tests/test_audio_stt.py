@@ -40,6 +40,7 @@ class TestSTTContracts(unittest.TestCase):
         self.assertEqual(config.temperature, 0.0)
         self.assertTrue(config.fallback_to_cpu)
         self.assertTrue(config.local_files_only)
+        self.assertIn("Hey Victor", config.initial_prompt)
 
     def test_stt_result_immutability(self) -> None:
         """Verify STTResult is a frozen dataclass with all required fields."""

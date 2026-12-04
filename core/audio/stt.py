@@ -274,6 +274,7 @@ class FasterWhisperSTT(BaseSTT):
                 language=self.config.language,
                 beam_size=self.config.beam_size,
                 temperature=self.config.temperature,
+                initial_prompt=self.config.initial_prompt or None,
             )
             raw_text = " ".join([s.text.strip() for s in segments]).strip()
             inference_ms = (time.perf_counter() - t0) * 1000.0
@@ -301,6 +302,7 @@ class FasterWhisperSTT(BaseSTT):
                     language=self.config.language,
                     beam_size=self.config.beam_size,
                     temperature=self.config.temperature,
+                    initial_prompt=self.config.initial_prompt or None,
                 )
                 raw_text = " ".join([s.text.strip() for s in segments]).strip()
                 inference_ms = (time.perf_counter() - t0_retry) * 1000.0

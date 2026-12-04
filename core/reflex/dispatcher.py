@@ -97,10 +97,7 @@ class ReflexDispatcher:
             return ReflexResult(
                 handled=False,
                 intent=route_result.intent,
-                response_text=(
-                    "[Stage 3 LLM Stub] Conversational routing matched. "
-                    "Local/cloud AI reasoning is planned for Stage 3."
-                ),
+                response_text="AI conversation isn't connected yet. That arrives in Stage 3.",
                 data=dict(route_result.args),
             )
 

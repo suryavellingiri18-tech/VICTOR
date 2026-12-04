@@ -9,11 +9,11 @@ This roadmap outlines the phased development trajectory for **VICTOR**, progress
 ```
 Phase 0: Foundation (Complete)
    │
-Phase 1: Local Voice Engine & Wake Word (1.5D Input Complete; TTS Output Next)
+Phase 1: Local Voice Engine & Wake Word (Complete)
    │
-Stage 2: Reflexes, Safe AST Math, Window Control & 4-Route Router (Next)
+Stage 2: Router, Reflex Engine & Voiced Loop (Complete)
    │
-Phase 3: AI Model Routing & Reasoning
+Stage 3: Resident LLM Brain & Conversational Routing (Next)
    │
 Phase 4: Tool System & Automation
    │
@@ -44,17 +44,22 @@ Phase 8: Device & Mobile Ecosystem (Includes Multi-Device LiveKit Transport)
 - [x] Integrate local Speech-to-Text (STT) engine (`FasterWhisperSTT` `base.en` CUDA FP16 / CPU INT8 fallback in `core/audio/stt.py`).
 - [x] Asynchronous voice pipeline orchestrator (`VoicePipeline` in `core/audio/pipeline.py`).
 - [x] Offline custom `"Hey Victor"` ONNX wake-word detection (`OnnxWakeWord` using `models/hey_victor.onnx`, single-reader frame router, and overlap-aware gating in `core/audio/wake.py`).
-- [x] Runtime preflight verification (`scripts/voice_preflight.py`) and 51 passing unit tests across `tests/`.
-- [ ] Integrate low-latency offline Text-to-Speech (TTS) output engine with barge-in / interruption handling.
+- [x] Runtime preflight verification (`scripts/voice_preflight.py`) and offline regression suite.
+- [x] Local Windows SAPI Text-to-Speech (`WindowsSapiTTS`) with half-duplex echo suppression (`core/audio/tts.py`, `pipeline.py`, `segmenter.py`).
 - *(Note: Multi-device LiveKit Agents WebRTC transport is deferred to Phase 8.)*
 
 ---
 
-## Stage 2: Reflexes, Safe AST Math, Window Control & 4-Route Router (Next)
-- [ ] Build 4-Route Intent Router separating instant deterministic reflexes, safe math, OS/window control, and LLM reasoning.
-- [ ] Safe AST-based mathematical expression evaluator (no raw `eval()`).
-- [ ] Deterministic fast reflexes (time/date, battery/system status, audio/media keys).
-- [ ] Windows window management & application control (launch, focus, minimize/maximize, close).
+## Stage 2: Router, Reflex Engine & Voiced Loop (Complete)
+- [x] 4-Route Intent Classifier (`IntentRouter` -> `REFLEX`, `CONVERSATION`, `AMBIGUOUS`, `ERROR` in `core/router/`).
+- [x] Strict AST-based mathematical evaluator (`SafeMathEvaluator`) supporting symbolic & spoken math + `% of` (`core/reflex/math_eval.py`).
+- [x] Deterministic system reflexes (time, date, system status) and clean app/audio backend interfaces (`core/reflex/system_reflex.py`).
+- [x] Windows window takeover & control (`window.list`, `focus`, `minimize`, `maximize`, `restore`, `snap`, confirmation-gated `close` in `core/reflex/window_control.py`).
+- [x] Interactive `--text` and live `--voice [--wake|--no-wake]` assistant loops (`core/assistant.py`, `core/main.py`).
+
+---
+
+## Stage 3: Resident LLM Brain & Conversational Routing (Next)
 
 ---
 

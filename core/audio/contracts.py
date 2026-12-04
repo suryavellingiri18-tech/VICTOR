@@ -139,6 +139,11 @@ class STTConfig:
     temperature: float = 0.0
     fallback_to_cpu: bool = True
     local_files_only: bool = True
+    initial_prompt: str = (
+        "Hey Victor, snap Chrome left, snap right, focus Visual Studio Code, "
+        "minimize, maximize, restore, close, list windows, what time is it, "
+        "percent of, square root of."
+    )
 
 
 @dataclass(frozen=True)
@@ -172,6 +177,7 @@ class WakeWordConfig:
     melspec_model_path: str = ""
     embedding_model_path: str = ""
     threshold: float = 0.50
+    consecutive_hits: int = 2
     cooldown_s: float = 1.50
     activation_timeout_s: float = 5.00
     warmup_frames: int = 5

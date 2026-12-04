@@ -97,7 +97,8 @@ _EXPLICIT_MATH_PREFIX_RE = re.compile(
 )
 _SYMBOLIC_OR_SPOKEN_MATH_RE = re.compile(
     r"(?:\d\s*(?:[+\-*/%^]|\*\*|\bx\b)\s*[\d(])"
-    r"|(?:\b(?:plus|minus|times|multiplied\s+by|divided\s+by|square\s+root\s+of|percent\s+of|to\s+the\s+power\s+of)\b)"
+    r"|(?:\b\d+(?:\.\d+)?\s*(?:percent|%)\s+of\b)"
+    r"|(?:\b(?:plus|minus|times|multiplied\s+by|divided\s+by|square\s+root\s+of|to\s+the\s+power\s+of)\b)"
     r"|(?:\b(?:sqrt|abs|round|floor|ceil|pow|min|max)\s*\()",
     re.IGNORECASE,
 )

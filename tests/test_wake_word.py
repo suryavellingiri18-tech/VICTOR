@@ -159,7 +159,44 @@ class TestOnnxWakeWordPreprocessing(unittest.TestCase):
         self.assertEqual(self.detector.assembler.total_input_samples, 0)
         self.assertEqual(len(self.detector._raw_data_buffer), 0)
         self.assertEqual(self.detector._blocks_scored, 0)
+        self.assertEqual(self.detector._consecutive_hits, 0)
         self.assertEqual(self.detector._feature_buffer.shape, self.detector._baseline_features.shape)
+
+    def test_consecutive_hits_debounce_and_reset(self) -> None:
+        class _StubSession:
+            def __init__(self, scores: list[float]) -> None:
+                self._scores = list(scores)
+                self._idx = 0
+
+            def run(self, _outputs: Any, _inputs: Any) -> list[np.ndarray]:
+                val = self._scores[self._idx]
+                self._idx += 1
+                return [np.array([[val]], dtype=np.float32)]
+
+        det = OnnxWakeWord(
+            WakeWordConfig(
+                enabled=True,
+                model_path=self.detector.model_path,
+                threshold=0.50,
+                consecutive_hits=2,
+                warmup_frames=0,
+            )
+        )
+        try:
+            # Isolated single spike -> suppressed (0.0); next 2 consecutive hits -> triggers on 2nd
+            det._classifier_session = _StubSession([0.85, 0.10, 0.72, 0.91])  # type: ignore[assignment]
+            block = np.zeros(1280, dtype=np.int16)
+            self.assertEqual(det.process_chunk(block), 0.0)
+            self.assertEqual(det._consecutive_hits, 1)
+            self.assertEqual(det.process_chunk(block), 0.0)
+            self.assertEqual(det._consecutive_hits, 0)
+            self.assertEqual(det.process_chunk(block), 0.0)
+            self.assertEqual(det._consecutive_hits, 1)
+            self.assertAlmostEqual(det.process_chunk(block), 0.91, places=5)
+            det.reset()
+            self.assertEqual(det._consecutive_hits, 0)
+        finally:
+            det.close()
 
 
 class TestVoicePipelineWakeIntegration(unittest.TestCase):

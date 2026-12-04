@@ -161,6 +161,7 @@ class OnnxWakeWord(BaseWakeWord):
         )
         self._feature_buffer: np.ndarray = np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
         self._blocks_scored: int = 0
+        self._consecutive_hits: int = 0
         self._last_score: float = 0.0
         self._baseline_features: np.ndarray = self._build_baseline_features()
         self.reset()
@@ -292,6 +293,16 @@ class OnnxWakeWord(BaseWakeWord):
         score = float(np.asarray(raw_out).reshape(-1)[0])
 
         if self._blocks_scored <= self.config.warmup_frames:
+            self._consecutive_hits = 0
+            return 0.0
+
+        if score >= self.config.threshold:
+            self._consecutive_hits += 1
+        else:
+            self._consecutive_hits = 0
+
+        required_hits = max(1, int(self.config.consecutive_hits))
+        if self._consecutive_hits < required_hits:
             return 0.0
         return score
 
@@ -302,7 +313,7 @@ class OnnxWakeWord(BaseWakeWord):
 
         blocks = self.assembler.process_chunk(chunk_pcm16)
         if not blocks:
-            return self._last_score
+            return 0.0
 
         max_score = 0.0
         for block in blocks:
@@ -322,6 +333,7 @@ class OnnxWakeWord(BaseWakeWord):
         )
         self._feature_buffer = self._baseline_features.copy()
         self._blocks_scored = 0
+        self._consecutive_hits = 0
         self._last_score = 0.0
 
     def close(self) -> None:

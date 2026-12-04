@@ -191,7 +191,11 @@ class CloudOpenAILLM(BaseLLM):
         data = _post_json(
             url=url,
             payload=payload,
-            headers={"Authorization": f"Bearer {self.config.cloud_api_key}"},
+            headers={
+                "Authorization": f"Bearer {self.config.cloud_api_key}",
+                "User-Agent": "VICTOR/0.3.0",
+                "Accept": "application/json",
+            },
             timeout_s=self.config.cloud_timeout_s,
             urlopen_fn=self._urlopen,
         )

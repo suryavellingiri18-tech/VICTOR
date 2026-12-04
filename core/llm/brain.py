@@ -24,7 +24,7 @@ def load_dotenv_file(path: str = ".env", *, override: bool = False) -> int:
         return 0
 
     loaded = 0
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig") as fh:
         for raw_line in fh:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:

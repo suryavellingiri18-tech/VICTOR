@@ -125,6 +125,8 @@ class TestProvidersMockedHTTP(unittest.TestCase):
         def fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
             captured["url"] = req.full_url
             captured["auth"] = req.get_header("Authorization")
+            captured["user_agent"] = req.get_header("User-agent")
+            captured["accept"] = req.get_header("Accept")
             captured["payload"] = json.loads(req.data.decode("utf-8"))
             return _FakeHTTPResponse(
                 {"choices": [{"message": {"role": "assistant", "content": "Quantum tunneling lets particles cross barriers."}}]}
@@ -144,6 +146,8 @@ class TestProvidersMockedHTTP(unittest.TestCase):
         self.assertEqual(resp.provider, "cloud")
         self.assertEqual(captured["url"], "https://api.example.com/v1/chat/completions")
         self.assertEqual(captured["auth"], f"Bearer {dummy_secret}")
+        self.assertEqual(captured["user_agent"], "VICTOR/0.3.0")
+        self.assertEqual(captured["accept"], "application/json")
         self.assertEqual(resp.text, "Quantum tunneling lets particles cross barriers.")
 
         # Verify HTTP error never leaks the secret key
@@ -222,7 +226,9 @@ class TestHybridLLMBrainFailoverAndHistory(unittest.TestCase):
     def test_load_dotenv_file_parses_safely_without_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_path = os.path.join(tmp, ".env")
-            with open(env_path, "w", encoding="utf-8") as fh:
+            # Write with UTF-8 BOM (as PowerShell Out-File / Set-Content UTF8 does)
+            with open(env_path, "w", encoding="utf-8-sig") as fh:
+                fh.write("VICTOR_TEST_BOM_FIRST=first_val\n")
                 fh.write("# comment line\n")
                 fh.write("VICTOR_TEST_KEY_A=alpha\n")
                 fh.write('VICTOR_TEST_KEY_B="quoted value"\n')
@@ -232,11 +238,13 @@ class TestHybridLLMBrainFailoverAndHistory(unittest.TestCase):
             os.environ["VICTOR_TEST_EXISTING"] = "from_shell"
             try:
                 load_dotenv_file(env_path, override=False)
+                self.assertEqual(os.environ.get("VICTOR_TEST_BOM_FIRST"), "first_val")
+                self.assertIsNone(os.environ.get("\ufeffVICTOR_TEST_BOM_FIRST"))
                 self.assertEqual(os.environ.get("VICTOR_TEST_KEY_A"), "alpha")
                 self.assertEqual(os.environ.get("VICTOR_TEST_KEY_B"), "quoted value")
                 self.assertEqual(os.environ.get("VICTOR_TEST_EXISTING"), "from_shell")
             finally:
-                for k in ("VICTOR_TEST_KEY_A", "VICTOR_TEST_KEY_B"):
+                for k in ("VICTOR_TEST_BOM_FIRST", "VICTOR_TEST_KEY_A", "VICTOR_TEST_KEY_B"):
                     os.environ.pop(k, None)
                 if orig_existing is None:
                     os.environ.pop("VICTOR_TEST_EXISTING", None)

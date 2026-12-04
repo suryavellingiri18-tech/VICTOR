@@ -25,15 +25,26 @@ from core.audio.stt import MockSTT
 from core.audio.tts import MockTTS
 from core.audio.vad import MockVAD
 from core.llm import (
+    ALLOWLISTED_TOOL_NAMES,
+    ALLOWLISTED_TOOL_SCHEMAS,
+    AllowlistedToolExecutor,
     CloudOpenAILLM,
     HybridLLMBrain,
     LLMConfig,
     LLMMessage,
+    LLMToolCall,
     MockLLM,
     OllamaLLM,
     load_dotenv_file,
 )
-from core.reflex import ReflexDispatcher
+from core.reflex import (
+    MockSystemActionBackend,
+    MockWindowBackend,
+    ReflexDispatcher,
+    SafeMathEvaluator,
+    SystemReflexHandler,
+    WindowControlHandler,
+)
 from core.router import IntentRouter
 
 
@@ -309,6 +320,205 @@ class TestConversationWiringEndToEnd(unittest.TestCase):
         self.assertIsNotNone(assistant.last_turn)
         self.assertEqual(assistant.last_turn.route, "CONVERSATION")  # type: ignore[union-attr]
         self.assertEqual(assistant.last_turn.intent, "conversation.general")  # type: ignore[union-attr]
+
+
+class TestAllowlistedLLMToolCalling(unittest.TestCase):
+    """Verify allowlisted LLM tool schemas, provider parsing, bounded loops, and safety gates."""
+
+    def test_destructive_window_close_excluded_from_allowlist(self) -> None:
+        self.assertNotIn("close_window", ALLOWLISTED_TOOL_NAMES)
+        self.assertNotIn("window.close", ALLOWLISTED_TOOL_NAMES)
+        self.assertIn("snap_window", ALLOWLISTED_TOOL_NAMES)
+        self.assertIn("open_app", ALLOWLISTED_TOOL_NAMES)
+
+    def test_tool_executor_rejects_unlisted_and_executes_safe_tools(self) -> None:
+        sys_backend = MockSystemActionBackend()
+        win_backend = MockWindowBackend()
+        executor = AllowlistedToolExecutor(
+            math_evaluator=SafeMathEvaluator(),
+            system_handler=SystemReflexHandler(action_backend=sys_backend),
+            window_handler=WindowControlHandler(backend=win_backend),
+        )
+
+        blocked = executor(LLMToolCall(id="c1", name="close_window", arguments={"target": "notepad"}))
+        self.assertFalse(blocked["ok"])
+        self.assertIn("not allowlisted", blocked["error"])
+
+        math_res = executor(LLMToolCall(id="c2", name="evaluate_math", arguments={"expression": "20% of 150%"}))
+        self.assertTrue(math_res["ok"])
+        self.assertEqual(math_res["value"], 30)
+
+        snap_res = executor(LLMToolCall(id="c3", name="snap_window", arguments={"target": "chrome", "direction": "left"}))
+        self.assertTrue(snap_res["ok"])
+        self.assertEqual(win_backend.snapped.get(101), "left")
+
+        app_bad = executor(LLMToolCall(id="c4", name="open_app", arguments={"app": "arbitrary_binary"}))
+        self.assertFalse(app_bad["ok"])
+
+    def test_cloud_and_ollama_tool_call_parsing_and_serialization(self) -> None:
+        cloud_payloads: list[dict[str, Any]] = []
+
+        def fake_cloud_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            cloud_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_abc",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "evaluate_math",
+                                            "arguments": '{"expression": "12 * 12"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+
+        cloud = CloudOpenAILLM(
+            config=LLMConfig(
+                cloud_api_key="sk-test",
+                cloud_base_url="https://api.example.com/v1",
+                cloud_model="gpt-test",
+            ),
+            urlopen_fn=fake_cloud_urlopen,
+        )
+        c_resp = cloud.generate(
+            [LLMMessage(role="user", content="12 times 12")],
+            tools=ALLOWLISTED_TOOL_SCHEMAS,
+        )
+        self.assertEqual(c_resp.text, "")
+        self.assertEqual(len(c_resp.tool_calls), 1)
+        self.assertEqual(c_resp.tool_calls[0].name, "evaluate_math")
+        self.assertEqual(c_resp.tool_calls[0].arguments, {"expression": "12 * 12"})
+        self.assertEqual(len(cloud_payloads[0]["tools"]), len(ALLOWLISTED_TOOL_SCHEMAS))
+
+        ollama_payloads: list[dict[str, Any]] = []
+
+        def fake_ollama_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            ollama_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "get_time",
+                                    "arguments": {},
+                                }
+                            }
+                        ],
+                    }
+                }
+            )
+
+        ollama = OllamaLLM(
+            config=LLMConfig(),
+            urlopen_fn=fake_ollama_urlopen,
+            connect_probe_fn=lambda *_a, **_kw: _FakeSocket(),
+        )
+        o_resp = ollama.generate(
+            [LLMMessage(role="user", content="check time")],
+            tools=ALLOWLISTED_TOOL_SCHEMAS,
+        )
+        self.assertEqual(len(o_resp.tool_calls), 1)
+        self.assertEqual(o_resp.tool_calls[0].name, "get_time")
+        self.assertTrue(len(ollama_payloads[0]["tools"]) > 0)
+
+    def test_brain_executes_tools_with_max_rounds_cap_and_dispatcher(self) -> None:
+        sys_backend = MockSystemActionBackend()
+        win_backend = MockWindowBackend()
+        mock_llm = MockLLM(
+            provider_name="cloud",
+            model="tool-test-model",
+            responses=[
+                (
+                    "",
+                    [
+                        LLMToolCall(
+                            id="call_1",
+                            name="snap_window",
+                            arguments={"target": "chrome", "direction": "right"},
+                        )
+                    ],
+                ),
+                (
+                    "",
+                    [
+                        LLMToolCall(
+                            id="call_2",
+                            name="adjust_volume",
+                            arguments={"action": "down"},
+                        )
+                    ],
+                ),
+                "I snapped Chrome to the right and lowered your volume.",
+            ],
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("cloud",)),
+            providers={"cloud": mock_llm},
+        )
+        disp = ReflexDispatcher(
+            system_handler=SystemReflexHandler(action_backend=sys_backend),
+            window_handler=WindowControlHandler(backend=win_backend),
+            llm=brain,
+            voice_mode=True,
+        )
+        router = IntentRouter()
+        res = disp.dispatch(router.classify("get my screen ready for a movie and turn down the sound"))
+
+        self.assertTrue(res.handled)
+        self.assertEqual(res.response_text, "I snapped Chrome to the right and lowered your volume.")
+        self.assertEqual(win_backend.snapped.get(101), "right")
+        self.assertEqual(sys_backend.volume_actions, [("down", None)])
+        # Final third round must omit tools because max_tool_rounds=2
+        self.assertIsNotNone(mock_llm.received_tools[0])
+        self.assertIsNotNone(mock_llm.received_tools[1])
+        self.assertIsNone(mock_llm.received_tools[2])
+        # Rolling history stays clean with user/assistant text only
+        self.assertEqual(len(brain.history), 2)
+        self.assertEqual(brain.history[1].content, "I snapped Chrome to the right and lowered your volume.")
+
+    def test_brain_synthesizes_fallback_when_tool_rounds_exhausted(self) -> None:
+        sys_backend = MockSystemActionBackend()
+        looping_llm = MockLLM(
+            provider_name="cloud",
+            responses=[
+                ("", [LLMToolCall(id="c1", name="open_app", arguments={"app": "notepad"})]),
+                ("", [LLMToolCall(id="c2", name="open_app", arguments={"app": "calculator"})]),
+                ("", [LLMToolCall(id="c3", name="open_app", arguments={"app": "chrome"})]),
+            ],
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("cloud",)),
+            providers={"cloud": looping_llm},
+        )
+        executor = AllowlistedToolExecutor(
+            math_evaluator=SafeMathEvaluator(),
+            system_handler=SystemReflexHandler(action_backend=sys_backend),
+            window_handler=WindowControlHandler(backend=MockWindowBackend()),
+        )
+        resp = brain.ask(
+            "open tools forever",
+            tools=ALLOWLISTED_TOOL_SCHEMAS,
+            tool_executor=executor,
+            max_tool_rounds=2,
+        )
+        self.assertEqual(sys_backend.opened_apps, ["notepad", "calculator"])
+        self.assertIn("Opened Notepad.", resp.text)
+        self.assertIn("Opened Calculator.", resp.text)
+        self.assertEqual(len(resp.tool_results), 2)
 
 
 if __name__ == "__main__":

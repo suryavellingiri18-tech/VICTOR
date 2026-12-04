@@ -76,11 +76,44 @@ class Win32WindowBackend(WindowBackend):
     MONITOR_DEFAULTTONEAREST = 2
     SWP_NOZORDER = 0x0004
     SWP_SHOWWINDOW = 0x0040
+    DWMWA_CLOAKED = 14
+    _EXCLUDED_TITLES = frozenset(
+        {
+            "program manager",
+            "windows input experience",
+            "nvidia geforce overlay",
+            "microsoft text input application",
+        }
+    )
 
-    def __init__(self) -> None:
-        if sys.platform != "win32":
+    def __init__(self, user32: Any | None = None, dwmapi: Any | None = None) -> None:
+        if user32 is None and sys.platform != "win32":
             raise RuntimeError("Win32WindowBackend is only supported on Windows.")
-        self._user32 = ctypes.windll.user32
+        self._user32 = user32 if user32 is not None else ctypes.windll.user32
+        if dwmapi is not None:
+            self._dwmapi: Any | None = dwmapi
+        elif user32 is not None:
+            self._dwmapi = None
+        else:
+            try:
+                self._dwmapi = ctypes.windll.dwmapi
+            except (AttributeError, OSError):
+                self._dwmapi = None
+
+    def _is_cloaked(self, hwnd: int) -> bool:
+        if self._dwmapi is None:
+            return False
+        try:
+            cloaked = ctypes.c_int(0)
+            hr = self._dwmapi.DwmGetWindowAttribute(
+                hwnd,
+                self.DWMWA_CLOAKED,
+                ctypes.byref(cloaked),
+                ctypes.sizeof(cloaked),
+            )
+            return hr == 0 and cloaked.value != 0
+        except Exception:
+            return False
 
     def list_windows(self) -> list[WindowInfo]:
         windows: list[WindowInfo] = []
@@ -89,13 +122,15 @@ class Win32WindowBackend(WindowBackend):
         def _callback(hwnd: int, _lparam: int) -> bool:
             if not self._user32.IsWindowVisible(hwnd):
                 return True
+            if self._is_cloaked(hwnd):
+                return True
             length = self._user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             self._user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value.strip()
-            if not title or title == "Program Manager":
+            if not title or title.lower() in self._EXCLUDED_TITLES:
                 return True
             windows.append(
                 WindowInfo(
@@ -283,6 +318,38 @@ class WindowControlHandler:
         "terminal": ("powershell", "windows terminal", "cmd", "command prompt"),
     }
 
+    _KNOWN_SHORT_APPS = frozenset(
+        {
+            "google chrome",
+            "visual studio code",
+            "notepad",
+            "microsoft edge",
+            "brave",
+            "firefox",
+            "windows powershell",
+            "windows terminal",
+            "file explorer",
+            "calculator",
+            "settings",
+        }
+    )
+
+    @classmethod
+    def _short_title(cls, title: str) -> str:
+        """Return a concise window/app name suitable for spoken TTS confirmation."""
+        clean = " ".join(title.split())
+        if " - " in clean:
+            parts = [p.strip() for p in clean.split(" - ") if p.strip()]
+            if len(parts) >= 2:
+                tail = parts[-1]
+                if tail.lower() in cls._KNOWN_SHORT_APPS:
+                    return tail
+                if len(clean) > 36 and len(tail) <= 28:
+                    return tail
+        if len(clean) > 40:
+            return clean[:37].rstrip() + "..."
+        return clean
+
     def __init__(self, backend: WindowBackend | None = None) -> None:
         self.backend = backend or create_default_window_backend()
 
@@ -366,12 +433,14 @@ class WindowControlHandler:
         if err_res is not None or win is None:
             return err_res  # type: ignore[return-value]
 
+        label = self._short_title(win.title)
+
         if intent == "window.focus":
             ok = self.backend.focus_window(win.hwnd)
             return ReflexResult(
                 handled=ok,
                 intent=intent,
-                response_text=f"Focused '{win.title}'." if ok else f"Could not focus '{win.title}'.",
+                response_text=f"Focused {label}." if ok else f"Could not focus {label}.",
                 data={"hwnd": win.hwnd, "title": win.title},
                 error=None if ok else "focus_window failed",
             )
@@ -381,7 +450,7 @@ class WindowControlHandler:
             return ReflexResult(
                 handled=ok,
                 intent=intent,
-                response_text=f"Minimized '{win.title}'." if ok else f"Could not minimize '{win.title}'.",
+                response_text=f"Minimized {label}." if ok else f"Could not minimize {label}.",
                 data={"hwnd": win.hwnd, "title": win.title},
                 error=None if ok else "minimize_window failed",
             )
@@ -391,7 +460,7 @@ class WindowControlHandler:
             return ReflexResult(
                 handled=ok,
                 intent=intent,
-                response_text=f"Maximized '{win.title}'." if ok else f"Could not maximize '{win.title}'.",
+                response_text=f"Maximized {label}." if ok else f"Could not maximize {label}.",
                 data={"hwnd": win.hwnd, "title": win.title},
                 error=None if ok else "maximize_window failed",
             )
@@ -401,7 +470,7 @@ class WindowControlHandler:
             return ReflexResult(
                 handled=ok,
                 intent=intent,
-                response_text=f"Restored '{win.title}'." if ok else f"Could not restore '{win.title}'.",
+                response_text=f"Restored {label}." if ok else f"Could not restore {label}.",
                 data={"hwnd": win.hwnd, "title": win.title},
                 error=None if ok else "restore_window failed",
             )
@@ -420,9 +489,9 @@ class WindowControlHandler:
                 handled=ok,
                 intent=intent,
                 response_text=(
-                    f"Snapped '{win.title}' to the {direction}."
+                    f"Snapped {label} to the {direction}."
                     if ok
-                    else f"Could not snap '{win.title}'."
+                    else f"Could not snap {label}."
                 ),
                 data={"hwnd": win.hwnd, "title": win.title, "direction": direction},
                 error=None if ok else "snap_window failed",
@@ -434,7 +503,7 @@ class WindowControlHandler:
                 return ReflexResult(
                     handled=True,
                     intent=intent,
-                    response_text=f"Confirm closing window '{win.title}'? Reply 'yes' or 'no'.",
+                    response_text=f"Confirm closing {label}? Reply 'yes' or 'no'.",
                     data={"hwnd": win.hwnd, "title": win.title, "pending_action": "window.close"},
                     requires_confirmation=True,
                 )
@@ -442,7 +511,7 @@ class WindowControlHandler:
             return ReflexResult(
                 handled=ok,
                 intent=intent,
-                response_text=f"Closed '{win.title}'." if ok else f"Could not close '{win.title}'.",
+                response_text=f"Closed {label}." if ok else f"Could not close {label}.",
                 data={"hwnd": win.hwnd, "title": win.title},
                 error=None if ok else "close_window failed",
             )
@@ -456,11 +525,12 @@ class WindowControlHandler:
 
     def execute_confirmed_close(self, hwnd: int, title: str) -> ReflexResult:
         """Execute a previously confirmed window close operation."""
+        label = self._short_title(title)
         ok = self.backend.close_window(hwnd)
         return ReflexResult(
             handled=ok,
             intent="window.close",
-            response_text=f"Closed '{title}'." if ok else f"Could not close '{title}' (it may have already closed).",
+            response_text=f"Closed {label}." if ok else f"Could not close {label} (it may have already closed).",
             data={"hwnd": hwnd, "title": title},
             error=None if ok else "close_window failed",
         )

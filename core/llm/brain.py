@@ -7,15 +7,22 @@ prompting, bounded rolling conversation memory, and stdlib .env loading.
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import os
 import time
-from typing import Mapping
+from typing import Any, Callable, Mapping, Sequence
 
-from core.llm.contracts import LLMConfig, LLMMessage, LLMResponse
+from core.llm.contracts import LLMConfig, LLMMessage, LLMResponse, LLMToolCall
 from core.llm.providers import BaseLLM, CloudOpenAILLM, OllamaLLM
 
 logger = logging.getLogger("victor.llm.brain")
+
+_TOOL_SYSTEM_INSTRUCTION = (
+    "\n\nYou have access to strictly allowlisted local assistant tools. "
+    "Use them only when needed to inspect or control safe local state, never "
+    "invent unlisted tools, and give a concise final answer from tool outputs."
+)
 
 
 def load_dotenv_file(path: str = ".env", *, override: bool = False) -> int:
@@ -80,8 +87,26 @@ class HybridLLMBrain:
         """Clear all stored rolling conversation turns."""
         self._history.clear()
 
-    def ask(self, user_text: str, *, voice_mode: bool = True) -> LLMResponse:
-        """Query configured LLM providers in order with automatic failover."""
+    @staticmethod
+    def _synthesize_from_tool_results(tool_results: Sequence[dict[str, Any]]) -> str:
+        parts = [
+            str(r.get("message") or r.get("error") or "").strip()
+            for r in tool_results
+            if isinstance(r, dict)
+        ]
+        parts = [p for p in parts if p]
+        return " ".join(parts) if parts else "Done."
+
+    def ask(
+        self,
+        user_text: str,
+        *,
+        voice_mode: bool = True,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_executor: Callable[[LLMToolCall], dict[str, Any]] | None = None,
+        max_tool_rounds: int = 2,
+    ) -> LLMResponse:
+        """Query configured LLM providers in order with automatic failover and bounded tool calls."""
         prompt_text = (user_text or "").strip()
         if not prompt_text:
             return LLMResponse(
@@ -94,7 +119,11 @@ class HybridLLMBrain:
             )
 
         sys_prompt = self.config.voice_system_prompt if voice_mode else self.config.text_system_prompt
-        messages: list[LLMMessage] = [
+        active_tools = list(tools) if (tools and tool_executor is not None) else None
+        if active_tools:
+            sys_prompt = f"{sys_prompt}{_TOOL_SYSTEM_INSTRUCTION}"
+
+        base_messages: list[LLMMessage] = [
             LLMMessage(role="system", content=sys_prompt),
             *list(self._history),
             LLMMessage(role="user", content=prompt_text),
@@ -102,6 +131,7 @@ class HybridLLMBrain:
 
         t0 = time.perf_counter()
         errors: list[str] = []
+        rounds_limit = max(0, int(max_tool_rounds))
 
         for idx, name in enumerate(self.config.provider_order):
             provider = self.providers.get(name)
@@ -109,28 +139,92 @@ class HybridLLMBrain:
                 errors.append(f"{name}: unknown provider")
                 continue
 
+            turn_messages = list(base_messages)
+            collected_results: list[dict[str, Any]] = []
+            provider_t0 = time.perf_counter()
+
             try:
-                raw_resp = provider.generate(
-                    messages,
-                    temperature=self.config.temperature,
-                    max_tokens=self.config.max_tokens,
-                )
+                raw_resp: LLMResponse | None = None
+                for round_idx in range(rounds_limit + 1):
+                    round_tools = active_tools if (active_tools and round_idx < rounds_limit) else None
+                    if round_tools:
+                        raw_resp = provider.generate(
+                            turn_messages,
+                            temperature=self.config.temperature,
+                            max_tokens=self.config.max_tokens,
+                            tools=round_tools,
+                        )
+                    else:
+                        raw_resp = provider.generate(
+                            turn_messages,
+                            temperature=self.config.temperature,
+                            max_tokens=self.config.max_tokens,
+                        )
+
+                    if not raw_resp.tool_calls or tool_executor is None or round_idx >= rounds_limit:
+                        break
+
+                    turn_messages.append(
+                        LLMMessage(
+                            role="assistant",
+                            content=raw_resp.text,
+                            tool_calls=raw_resp.tool_calls,
+                        )
+                    )
+                    for tc in raw_resp.tool_calls:
+                        try:
+                            tool_out = tool_executor(tc)
+                        except Exception as tool_exc:
+                            tool_out = {
+                                "ok": False,
+                                "tool": tc.name,
+                                "error": str(tool_exc),
+                            }
+                        collected_results.append(tool_out)
+                        turn_messages.append(
+                            LLMMessage(
+                                role="tool",
+                                content=json.dumps(tool_out),
+                                tool_call_id=tc.id,
+                                name=tc.name,
+                            )
+                        )
+
+                assert raw_resp is not None
+                final_text = raw_resp.text.strip()
+                if not final_text and collected_results:
+                    final_text = self._synthesize_from_tool_results(collected_results)
+
                 used_fallback = idx > 0
                 if self._history.maxlen:
                     self._history.append(LLMMessage(role="user", content=prompt_text))
-                    self._history.append(LLMMessage(role="assistant", content=raw_resp.text))
+                    self._history.append(LLMMessage(role="assistant", content=final_text))
+
+                total_provider_ms = (time.perf_counter() - provider_t0) * 1000.0
                 return LLMResponse(
                     provider=raw_resp.provider,
                     model=raw_resp.model,
-                    text=raw_resp.text,
-                    latency_ms=raw_resp.latency_ms,
+                    text=final_text,
+                    latency_ms=round(total_provider_ms, 2) if collected_results else raw_resp.latency_ms,
                     used_fallback=used_fallback,
                     error=None,
+                    tool_results=tuple(collected_results),
                 )
             except Exception as exc:
                 err_msg = f"{name}: {exc}"
                 errors.append(err_msg)
                 logger.warning("[HybridLLMBrain] Provider '%s' failed (%s); trying next.", name, exc)
+                if collected_results:
+                    total_provider_ms = (time.perf_counter() - provider_t0) * 1000.0
+                    return LLMResponse(
+                        provider=name,
+                        model=provider.model_name,
+                        text=self._synthesize_from_tool_results(collected_results),
+                        latency_ms=round(total_provider_ms, 2),
+                        used_fallback=idx > 0,
+                        error=err_msg,
+                        tool_results=tuple(collected_results),
+                    )
 
         total_ms = (time.perf_counter() - t0) * 1000.0
         summary = "; ".join(errors) if errors else "No LLM providers configured."

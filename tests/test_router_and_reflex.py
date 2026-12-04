@@ -14,10 +14,13 @@ import unittest
 
 from core.main import run_text_cli
 from core.reflex import (
+    MockSystemActionBackend,
     MockWindowBackend,
     ReflexDispatcher,
     SafeMathEvaluator,
     SystemReflexHandler,
+    Win32SystemActionBackend,
+    Win32WindowBackend,
     WindowControlHandler,
     WindowInfo,
 )
@@ -198,6 +201,148 @@ class TestInteractiveTextCLI(unittest.TestCase):
         self.assertIn("The result is 30.", joined)
         self.assertIn("Open windows (4):", joined)
         self.assertIn("[CONVERSATION | conversation.general", joined)
+
+
+class TestStage3BSystemAndUXPolish(unittest.TestCase):
+    """Verify Win32/Mock system backends, cloaked window filtering, short titles, and math % polish."""
+
+    def test_double_percent_and_modulo_non_regression(self) -> None:
+        ev = SafeMathEvaluator()
+        self.assertEqual(ev.evaluate("20% of 150%"), 30)
+        self.assertEqual(ev.evaluate("what is 20 percent of 150%"), 30)
+        self.assertEqual(ev.evaluate("20% of 150% + 10"), 40)
+        self.assertEqual(ev.evaluate("10 % 3"), 1)
+        self.assertEqual(ev.evaluate("20% of 150 % 7"), 2)
+
+    def test_short_window_confirmation_preserves_full_data_title(self) -> None:
+        long_title = "Very Long Tab Title With Many Words - Workspace - Google Chrome"
+        backend = MockWindowBackend(windows=[WindowInfo(hwnd=11, title=long_title)])
+        handler = WindowControlHandler(backend=backend)
+        res = handler.handle("window.snap", {"target": "chrome", "direction": "left"})
+        self.assertTrue(res.handled)
+        self.assertEqual(res.response_text, "Snapped Google Chrome to the left.")
+        self.assertEqual(res.data["title"], long_title)
+
+    def test_win32_window_backend_filters_cloaked_and_overlays(self) -> None:
+        fake_windows = {
+            1: ("Program Manager", False),
+            2: ("Windows Input Experience", False),
+            3: ("NVIDIA GeForce Overlay", False),
+            4: ("Hidden Cloaked Settings", True),
+            5: ("Visual Studio Code", False),
+        }
+
+        class _FakeUser32:
+            def IsWindowVisible(self, _hwnd: int) -> int:
+                return 1
+
+            def GetWindowTextLengthW(self, hwnd: int) -> int:
+                return len(fake_windows[hwnd][0])
+
+            def GetWindowTextW(self, hwnd: int, buf: Any, _maxlen: int) -> int:
+                title = fake_windows[hwnd][0]
+                buf.value = title
+                return len(title)
+
+            def IsIconic(self, _hwnd: int) -> int:
+                return 0
+
+            def IsZoomed(self, _hwnd: int) -> int:
+                return 0
+
+            def EnumWindows(self, cb: Any, lparam: int) -> int:
+                for hwnd in fake_windows:
+                    cb(hwnd, lparam)
+                return 1
+
+        class _FakeDwmapi:
+            def DwmGetWindowAttribute(self, hwnd: int, attr: int, ptr: Any, _size: int) -> int:
+                import ctypes
+
+                if attr == Win32WindowBackend.DWMWA_CLOAKED and fake_windows[hwnd][1]:
+                    ctypes.cast(ptr, ctypes.POINTER(ctypes.c_int))[0] = 1
+                return 0
+
+        backend = Win32WindowBackend(user32=_FakeUser32(), dwmapi=_FakeDwmapi())
+        listed = backend.list_windows()
+        self.assertEqual([w.title for w in listed], ["Visual Studio Code"])
+
+    def test_mock_system_backend_allowlist_and_volume(self) -> None:
+        mock_backend = MockSystemActionBackend()
+        handler = SystemReflexHandler(action_backend=mock_backend)
+
+        ok_res = handler.handle("app.open", {"app": "visual studio code"})
+        self.assertTrue(ok_res.handled)
+        self.assertEqual(mock_backend.opened_apps, ["vscode"])
+
+        bad_res = handler.handle("app.open", {"app": "powershell -enc abc"})
+        self.assertFalse(bad_res.handled)
+        self.assertIn("not in the allowlisted", bad_res.response_text)
+
+        up_res = handler.handle("audio.volume", {"action": "up"})
+        self.assertTrue(up_res.handled)
+        set_res = handler.handle("audio.volume", {"action": "set", "level": 50})
+        self.assertFalse(set_res.handled)
+        self.assertIn("volume up", set_res.response_text)
+
+    def test_win32_system_backend_keybd_and_popen_allowlist(self) -> None:
+        vk_events: list[tuple[int, int]] = []
+        spawned: list[tuple[Any, bool]] = []
+
+        class _FakeUser32:
+            def keybd_event(self, vk: int, _scan: int, flags: int, _extra: int) -> None:
+                vk_events.append((vk, flags))
+
+        def fake_popen(cmd: Any, *, shell: bool = True) -> object:
+            spawned.append((cmd, shell))
+            return object()
+
+        def fake_which(exe: str) -> str | None:
+            if exe in ("notepad.exe", "explorer.exe"):
+                return f"C:\\Windows\\System32\\{exe}"
+            return None
+
+        backend = Win32SystemActionBackend(
+            user32=_FakeUser32(),
+            popen_fn=fake_popen,
+            which_fn=fake_which,
+            exists_fn=lambda _p: False,
+            volume_steps=2,
+        )
+
+        self.assertTrue(backend.adjust_volume("up")[0])
+        self.assertTrue(backend.adjust_volume("down")[0])
+        self.assertTrue(backend.set_mute(True)[0])
+        self.assertFalse(backend.adjust_volume("set", 40)[0])
+
+        expected_vks = [
+            (Win32SystemActionBackend.VK_VOLUME_UP, 0),
+            (Win32SystemActionBackend.VK_VOLUME_UP, Win32SystemActionBackend.KEYEVENTF_KEYUP),
+            (Win32SystemActionBackend.VK_VOLUME_UP, 0),
+            (Win32SystemActionBackend.VK_VOLUME_UP, Win32SystemActionBackend.KEYEVENTF_KEYUP),
+            (Win32SystemActionBackend.VK_VOLUME_DOWN, 0),
+            (Win32SystemActionBackend.VK_VOLUME_DOWN, Win32SystemActionBackend.KEYEVENTF_KEYUP),
+            (Win32SystemActionBackend.VK_VOLUME_DOWN, 0),
+            (Win32SystemActionBackend.VK_VOLUME_DOWN, Win32SystemActionBackend.KEYEVENTF_KEYUP),
+            (Win32SystemActionBackend.VK_VOLUME_MUTE, 0),
+            (Win32SystemActionBackend.VK_VOLUME_MUTE, Win32SystemActionBackend.KEYEVENTF_KEYUP),
+        ]
+        self.assertEqual(vk_events, expected_vks)
+
+        ok_notepad, _ = backend.open_app("notepad")
+        ok_settings, _ = backend.open_app("settings")
+        ok_evil, msg_evil = backend.open_app("evil_unknown_tool")
+        self.assertTrue(ok_notepad)
+        self.assertTrue(ok_settings)
+        self.assertFalse(ok_evil)
+        self.assertIn("not in the allowlisted", msg_evil)
+        self.assertEqual(
+            spawned,
+            [
+                (["C:\\Windows\\System32\\notepad.exe"], False),
+                (["C:\\Windows\\System32\\explorer.exe", "ms-settings:"], False),
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -15,7 +15,96 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from core.llm.contracts import LLMConfig, LLMMessage, LLMResponse
+from core.llm.contracts import LLMConfig, LLMMessage, LLMResponse, LLMToolCall
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    """Normalize provider tool arguments (JSON string or dict) into a dict."""
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}
+        try:
+            parsed = json.loads(stripped)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _extract_tool_calls(raw_calls: Any) -> tuple[LLMToolCall, ...]:
+    """Parse OpenAI/Ollama JSON tool_calls into immutable LLMToolCall tuples."""
+    if not isinstance(raw_calls, list):
+        return ()
+    calls: list[LLMToolCall] = []
+    for idx, item in enumerate(raw_calls):
+        if not isinstance(item, dict):
+            continue
+        fn_obj = item.get("function")
+        if not isinstance(fn_obj, dict):
+            continue
+        name = str(fn_obj.get("name", "")).strip()
+        if not name:
+            continue
+        call_id = str(item.get("id") or f"call_{idx}")
+        args = _parse_tool_arguments(fn_obj.get("arguments"))
+        calls.append(LLMToolCall(id=call_id, name=name, arguments=args))
+    return tuple(calls)
+
+
+def _serialize_ollama_messages(messages: Sequence[LLMMessage]) -> list[dict[str, Any]]:
+    serialized: list[dict[str, Any]] = []
+    for msg in messages:
+        entry: dict[str, Any] = {"role": msg.role, "content": msg.content}
+        if msg.role == "assistant" and msg.tool_calls:
+            entry["tool_calls"] = [
+                {
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": dict(tc.arguments)},
+                }
+                for tc in msg.tool_calls
+            ]
+        elif msg.role == "tool" and msg.name:
+            entry["tool_name"] = msg.name
+        serialized.append(entry)
+    return serialized
+
+
+def _serialize_openai_messages(messages: Sequence[LLMMessage]) -> list[dict[str, Any]]:
+    serialized: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.role == "assistant" and msg.tool_calls:
+            serialized.append(
+                {
+                    "role": "assistant",
+                    "content": msg.content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments),
+                            },
+                        }
+                        for tc in msg.tool_calls
+                    ],
+                }
+            )
+        elif msg.role == "tool":
+            entry: dict[str, Any] = {
+                "role": "tool",
+                "content": msg.content,
+                "tool_call_id": msg.tool_call_id or "",
+            }
+            if msg.name:
+                entry["name"] = msg.name
+            serialized.append(entry)
+        else:
+            serialized.append({"role": msg.role, "content": msg.content})
+    return serialized
 
 
 class BaseLLM(ABC):
@@ -36,6 +125,7 @@ class BaseLLM(ABC):
         *,
         temperature: float = 0.4,
         max_tokens: int = 220,
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         """Generate an assistant completion or raise RuntimeError/OSError on failure."""
         raise NotImplementedError
@@ -110,6 +200,7 @@ class OllamaLLM(BaseLLM):
         *,
         temperature: float = 0.4,
         max_tokens: int = 220,
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         if not self.config.ollama_base_url or not self.config.ollama_model:
             raise RuntimeError("Ollama base URL or model is not configured.")
@@ -118,15 +209,18 @@ class OllamaLLM(BaseLLM):
         self._probe_reachable()
 
         url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.ollama_model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": _serialize_ollama_messages(messages),
             "stream": False,
             "options": {
                 "temperature": temperature,
                 "num_predict": max_tokens,
             },
         }
+        if tools:
+            payload["tools"] = list(tools)
+
         data = _post_json(
             url=url,
             payload=payload,
@@ -135,8 +229,9 @@ class OllamaLLM(BaseLLM):
             urlopen_fn=self._urlopen,
         )
         msg = data.get("message")
-        text = msg.get("content", "").strip() if isinstance(msg, dict) else ""
-        if not text:
+        text = str(msg.get("content", "") or "").strip() if isinstance(msg, dict) else ""
+        tool_calls = _extract_tool_calls(msg.get("tool_calls") if isinstance(msg, dict) else None)
+        if not text and not tool_calls:
             raise RuntimeError("Ollama returned an empty response.")
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -146,6 +241,7 @@ class OllamaLLM(BaseLLM):
             text=text,
             latency_ms=round(latency_ms, 2),
             used_fallback=False,
+            tool_calls=tool_calls,
         )
 
 
@@ -172,6 +268,7 @@ class CloudOpenAILLM(BaseLLM):
         *,
         temperature: float = 0.4,
         max_tokens: int = 220,
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         if not self.config.cloud_api_key or not self.config.cloud_base_url or not self.config.cloud_model:
             raise RuntimeError(
@@ -182,12 +279,15 @@ class CloudOpenAILLM(BaseLLM):
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
         t0 = time.perf_counter()
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.cloud_model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": _serialize_openai_messages(messages),
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if tools:
+            payload["tools"] = list(tools)
+
         data = _post_json(
             url=url,
             payload=payload,
@@ -202,11 +302,15 @@ class CloudOpenAILLM(BaseLLM):
 
         choices = data.get("choices")
         text = ""
+        tool_calls: tuple[LLMToolCall, ...] = ()
         if isinstance(choices, list) and choices:
             first = choices[0]
             if isinstance(first, dict) and isinstance(first.get("message"), dict):
-                text = str(first["message"].get("content", "")).strip()
-        if not text:
+                msg_obj = first["message"]
+                raw_content = msg_obj.get("content")
+                text = str(raw_content).strip() if raw_content is not None else ""
+                tool_calls = _extract_tool_calls(msg_obj.get("tool_calls"))
+        if not text and not tool_calls:
             raise RuntimeError("Cloud LLM returned an empty completion.")
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -216,6 +320,7 @@ class CloudOpenAILLM(BaseLLM):
             text=text,
             latency_ms=round(latency_ms, 2),
             used_fallback=False,
+            tool_calls=tool_calls,
         )
 
 
@@ -226,7 +331,7 @@ class MockLLM(BaseLLM):
         self,
         provider_name: str = "mock",
         model: str = "mock-model",
-        responses: Sequence[str] | None = None,
+        responses: Sequence[str | LLMResponse | tuple[str, Sequence[LLMToolCall]]] | None = None,
         error_to_raise: Exception | None = None,
     ) -> None:
         self.provider_name = provider_name
@@ -235,6 +340,7 @@ class MockLLM(BaseLLM):
         self._idx = 0
         self.error_to_raise = error_to_raise
         self.received_messages: list[list[LLMMessage]] = []
+        self.received_tools: list[list[dict[str, Any]] | None] = []
 
     @property
     def model_name(self) -> str:
@@ -246,19 +352,34 @@ class MockLLM(BaseLLM):
         *,
         temperature: float = 0.4,
         max_tokens: int = 220,
+        tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         self.received_messages.append(list(messages))
+        self.received_tools.append(list(tools) if tools is not None else None)
         if self.error_to_raise is not None:
             raise self.error_to_raise
 
-        text = self._responses[self._idx] if self._idx < len(self._responses) else self._responses[-1]
+        item = self._responses[self._idx] if self._idx < len(self._responses) else self._responses[-1]
         if self._idx < len(self._responses) - 1:
             self._idx += 1
+
+        if isinstance(item, LLMResponse):
+            return item
+        if isinstance(item, tuple):
+            text, calls = item
+            return LLMResponse(
+                provider=self.provider_name,
+                model=self._model,
+                text=text,
+                latency_ms=1.0,
+                used_fallback=False,
+                tool_calls=tuple(calls),
+            )
 
         return LLMResponse(
             provider=self.provider_name,
             model=self._model,
-            text=text,
+            text=item,
             latency_ms=1.0,
             used_fallback=False,
         )

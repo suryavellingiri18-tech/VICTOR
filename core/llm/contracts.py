@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+from typing import Any
 
 DEFAULT_VOICE_SYSTEM_PROMPT = (
     "You are VICTOR, a concise, helpful personal AI assistant. "
@@ -22,11 +23,23 @@ DEFAULT_TEXT_SYSTEM_PROMPT = (
 
 
 @dataclass(frozen=True)
+class LLMToolCall:
+    """Single function/tool invocation requested by an LLM."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class LLMMessage:
-    """Single conversational turn message passed to LLM providers."""
+    """Single conversational turn or tool message passed to LLM providers."""
 
     role: str
-    content: str
+    content: str = ""
+    tool_calls: tuple[LLMToolCall, ...] = ()
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,3 +89,5 @@ class LLMResponse:
     latency_ms: float
     used_fallback: bool = False
     error: str | None = None
+    tool_calls: tuple[LLMToolCall, ...] = ()
+    tool_results: tuple[dict[str, Any], ...] = ()

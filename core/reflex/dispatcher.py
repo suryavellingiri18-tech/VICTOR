@@ -7,9 +7,11 @@ and window reflexes, managing explicit confirmation state for destructive action
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import time
 from typing import Any, Callable
 
+from core.llm.tools import ALLOWLISTED_TOOL_SCHEMAS, AllowlistedToolExecutor
 from core.reflex.contracts import ReflexResult
 from core.reflex.math_eval import SafeMathEvaluator
 from core.reflex.system_reflex import SystemReflexHandler
@@ -45,6 +47,11 @@ class ReflexDispatcher:
         self.confirmation_ttl_s = confirmation_ttl_s
         self._clock = clock_fn or time.perf_counter
         self._pending_close: _PendingClose | None = None
+        self._tool_executor = AllowlistedToolExecutor(
+            math_evaluator=self.math_evaluator,
+            system_handler=self.system_handler,
+            window_handler=self.window_handler,
+        )
 
     @property
     def has_pending_confirmation(self) -> bool:
@@ -107,7 +114,23 @@ class ReflexDispatcher:
                 )
 
             query = str(route_result.args.get("query", route_result.normalized_text))
-            llm_resp = self.llm.ask(query, voice_mode=self.voice_mode)
+            ask_params = inspect.signature(self.llm.ask).parameters
+            supports_tools = (
+                "tools" in ask_params and "tool_executor" in ask_params
+            ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
+
+            if supports_tools:
+                llm_resp = self.llm.ask(
+                    query,
+                    voice_mode=self.voice_mode,
+                    tools=ALLOWLISTED_TOOL_SCHEMAS,
+                    tool_executor=self._tool_executor,
+                    max_tool_rounds=2,
+                )
+            else:
+                llm_resp = self.llm.ask(query, voice_mode=self.voice_mode)
+
+            tool_results = getattr(llm_resp, "tool_results", ())
             data = {
                 **dict(route_result.args),
                 "provider": llm_resp.provider,
@@ -115,6 +138,8 @@ class ReflexDispatcher:
                 "used_fallback": llm_resp.used_fallback,
                 "llm_latency_ms": llm_resp.latency_ms,
             }
+            if tool_results:
+                data["tool_results"] = list(tool_results)
             return ReflexResult(
                 handled=llm_resp.error is None,
                 intent=route_result.intent,

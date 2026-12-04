@@ -198,9 +198,9 @@ class TestVictorAssistantEndToEnd(unittest.TestCase):
             self.tts.spoken_texts,
             [
                 "The result is 30.",
-                "Snapped 'Google Chrome' to the left.",
-                "Confirm closing window 'Untitled - Notepad'? Reply 'yes' or 'no'.",
-                "Closed 'Untitled - Notepad'.",
+                "Snapped Google Chrome to the left.",
+                "Confirm closing Notepad? Reply 'yes' or 'no'.",
+                "Closed Notepad.",
             ],
         )
         self.assertEqual(self.window_backend.snapped.get(101), "left")

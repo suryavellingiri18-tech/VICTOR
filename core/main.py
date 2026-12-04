@@ -49,13 +49,22 @@ def run_text_cli(
 ) -> int:
     """Run an interactive terminal loop over IntentRouter and ReflexDispatcher."""
     from core.llm import HybridLLMBrain
-    from core.reflex import ReflexDispatcher
+    from core.reflex import (
+        ReflexDispatcher,
+        SystemReflexHandler,
+        create_default_system_backend,
+    )
     from core.router import IntentRouter
 
     router = IntentRouter()
     if dispatcher is None:
         brain = HybridLLMBrain.from_env()
-        active_dispatcher = ReflexDispatcher(llm=brain, voice_mode=False)
+        system_handler = SystemReflexHandler(action_backend=create_default_system_backend())
+        active_dispatcher = ReflexDispatcher(
+            system_handler=system_handler,
+            llm=brain,
+            voice_mode=False,
+        )
     else:
         active_dispatcher = dispatcher
 
@@ -104,8 +113,18 @@ def run_voice_cli(
 
     if assistant is None:
         from core.llm import HybridLLMBrain
+        from core.reflex import (
+            ReflexDispatcher,
+            SystemReflexHandler,
+            create_default_system_backend,
+        )
 
         brain = HybridLLMBrain.from_env()
+        live_dispatcher = ReflexDispatcher(
+            system_handler=SystemReflexHandler(action_backend=create_default_system_backend()),
+            llm=brain,
+            voice_mode=True,
+        )
         pipeline_cfg = VoicePipelineConfig(
             wake=WakeWordConfig(
                 enabled=wake_enabled,
@@ -123,6 +142,7 @@ def run_voice_cli(
         )
         active_assistant = VictorAssistant(
             pipeline=pipeline,
+            dispatcher=live_dispatcher,
             llm=brain,
             pipeline_config=pipeline_cfg,
             tts_config=pipeline_cfg.tts,

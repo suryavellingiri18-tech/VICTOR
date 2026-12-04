@@ -13,8 +13,14 @@ from core.llm.contracts import (
     LLMConfig,
     LLMMessage,
     LLMResponse,
+    LLMToolCall,
 )
 from core.llm.providers import BaseLLM, CloudOpenAILLM, MockLLM, OllamaLLM
+from core.llm.tools import (
+    ALLOWLISTED_TOOL_NAMES,
+    ALLOWLISTED_TOOL_SCHEMAS,
+    AllowlistedToolExecutor,
+)
 
 __all__ = [
     "DEFAULT_TEXT_SYSTEM_PROMPT",
@@ -22,10 +28,14 @@ __all__ = [
     "LLMConfig",
     "LLMMessage",
     "LLMResponse",
+    "LLMToolCall",
     "BaseLLM",
     "OllamaLLM",
     "CloudOpenAILLM",
     "MockLLM",
     "HybridLLMBrain",
     "load_dotenv_file",
+    "ALLOWLISTED_TOOL_NAMES",
+    "ALLOWLISTED_TOOL_SCHEMAS",
+    "AllowlistedToolExecutor",
 ]

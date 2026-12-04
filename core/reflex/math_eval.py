@@ -66,7 +66,8 @@ _UNSAFE_TOKENS = (
 
 _NUMBER_OR_GROUP = r"(\([^()]+\)|-?\d+(?:\.\d+)?)"
 _SPOKEN_PERCENT_RE = re.compile(
-    rf"\b(\d+(?:\.\d+)?)\s*(?:percent|%)\s+of\s+{_NUMBER_OR_GROUP}",
+    rf"\b(\d+(?:\.\d+)?)\s*(?:percent|%)\s+of\s+{_NUMBER_OR_GROUP}"
+    r"(?:\s*(?:percent|%)(?!\s*(?:\d|\(|pi\b|e\b|(?:sqrt|abs|round|floor|ceil|min|max|pow)\s*\()))?",
     re.IGNORECASE,
 )
 _SPOKEN_SQRT_RE = re.compile(

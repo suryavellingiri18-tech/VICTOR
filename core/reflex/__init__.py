@@ -9,9 +9,14 @@ from core.reflex.contracts import ReflexResult
 from core.reflex.dispatcher import ReflexDispatcher
 from core.reflex.math_eval import SafeMathEvaluator, normalize_math_expression
 from core.reflex.system_reflex import (
+    ALLOWLISTED_APPS,
+    MockSystemActionBackend,
     PlaceholderSystemActionBackend,
     SystemActionBackend,
     SystemReflexHandler,
+    Win32SystemActionBackend,
+    create_default_system_backend,
+    resolve_allowlisted_app,
 )
 from core.reflex.window_control import (
     MockWindowBackend,
@@ -27,8 +32,13 @@ __all__ = [
     "ReflexDispatcher",
     "SafeMathEvaluator",
     "normalize_math_expression",
+    "ALLOWLISTED_APPS",
+    "resolve_allowlisted_app",
     "SystemActionBackend",
     "PlaceholderSystemActionBackend",
+    "MockSystemActionBackend",
+    "Win32SystemActionBackend",
+    "create_default_system_backend",
     "SystemReflexHandler",
     "WindowInfo",
     "WindowBackend",

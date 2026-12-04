@@ -90,12 +90,33 @@ def run_text_cli(
     return 0
 
 
+def _default_esc_pressed() -> bool:
+    """Non-blocking Windows console poll returning True when Esc is pressed."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import msvcrt
+    except ImportError:
+        return False
+
+    pressed = False
+    while msvcrt.kbhit():
+        ch = msvcrt.getch()
+        if ch in (b"\x00", b"\xe0") and msvcrt.kbhit():
+            _ = msvcrt.getch()
+        elif ch == b"\x1b":
+            pressed = True
+    return pressed
+
+
 def run_voice_cli(
     wake_enabled: bool = True,
     threshold: float = 0.50,
     voice_name: str = "",
     output_fn: Callable[[str], None] = print,
     assistant: Any | None = None,
+    stop_key_checker: Callable[[], bool] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> int:
     """Run the live voice assistant loop until Ctrl+C with clean shutdown."""
     from core.assistant import TurnMetrics, VictorAssistant
@@ -154,12 +175,22 @@ def run_voice_cli(
             active_assistant.on_turn = _on_turn
 
     mode_label = "WAKE-WORD ('Hey Victor')" if wake_enabled else "DIRECT VAD (--no-wake)"
-    output_fn(f"{__app_name__} v{__version__} Voice Mode [{mode_label}] — Press Ctrl+C to stop.")
+    output_fn(
+        f"{__app_name__} v{__version__} Voice Mode [{mode_label}] — "
+        "Press Esc to stop TTS, Ctrl+C to exit."
+    )
+    key_poll = stop_key_checker or _default_esc_pressed
 
     try:
         active_assistant.start()
         while True:
-            time.sleep(0.2)
+            if key_poll():
+                try:
+                    active_assistant.tts.stop()
+                    output_fn("[TTS] Playback stopped (Esc).")
+                except Exception as stop_err:
+                    output_fn(f"[ERROR] Could not stop TTS playback: {stop_err}")
+            (sleep_fn or time.sleep)(0.05)
     except KeyboardInterrupt:
         output_fn("\nStopping VICTOR voice assistant...")
     finally:

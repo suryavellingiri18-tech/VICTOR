@@ -76,8 +76,18 @@ class SystemActionBackend(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def adjust_volume(self, action: str, level: int | None = None) -> tuple[bool, str]:
-        """Adjust system volume ('up', 'down', or 'set' with optional level)."""
+    def get_volume(self) -> tuple[bool, int | None, str]:
+        """Query current system master volume percentage (0-100)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def adjust_volume(
+        self,
+        action: str,
+        level: int | None = None,
+        delta: int | None = None,
+    ) -> tuple[bool, str]:
+        """Adjust system volume ('up', 'down', 'set', or 'get')."""
         raise NotImplementedError
 
 
@@ -91,16 +101,28 @@ class PlaceholderSystemActionBackend(SystemActionBackend):
         state = "mute" if mute else "unmute"
         return True, f"[Placeholder] Audio {state} requested."
 
-    def adjust_volume(self, action: str, level: int | None = None) -> tuple[bool, str]:
-        detail = f"to {level}%" if level is not None else action
+    def get_volume(self) -> tuple[bool, int | None, str]:
+        return True, 50, "[Placeholder] Volume query requested."
+
+    def adjust_volume(
+        self,
+        action: str,
+        level: int | None = None,
+        delta: int | None = None,
+    ) -> tuple[bool, str]:
+        if action == "get":
+            return True, "[Placeholder] Volume query requested."
+        detail = f"to {level}%" if level is not None else (f"{action} by {delta}%" if delta is not None else action)
         return True, f"[Placeholder] Volume {detail} requested."
 
 
 class MockSystemActionBackend(SystemActionBackend):
     """Deterministic recording backend enforcing app allowlists for unit tests."""
 
-    def __init__(self, installed_apps: set[str] | None = None) -> None:
+    def __init__(self, installed_apps: set[str] | None = None, initial_volume: int = 50) -> None:
         self.installed_apps: set[str] | None = installed_apps
+        self.current_volume: int = max(0, min(100, int(initial_volume)))
+        self.is_muted: bool = False
         self.opened_apps: list[str] = []
         self.mute_actions: list[bool] = []
         self.volume_actions: list[tuple[str, int | None]] = []
@@ -117,21 +139,38 @@ class MockSystemActionBackend(SystemActionBackend):
 
     def set_mute(self, mute: bool) -> tuple[bool, str]:
         state = bool(mute)
+        self.is_muted = state
         self.mute_actions.append(state)
         return True, "Muted audio." if state else "Unmuted audio."
 
-    def adjust_volume(self, action: str, level: int | None = None) -> tuple[bool, str]:
+    def get_volume(self) -> tuple[bool, int | None, str]:
+        return True, self.current_volume, f"Current volume is {self.current_volume}%."
+
+    def adjust_volume(
+        self,
+        action: str,
+        level: int | None = None,
+        delta: int | None = None,
+    ) -> tuple[bool, str]:
         act = action.strip().lower()
-        if act == "up":
+        if act == "get":
+            ok, vol, msg = self.get_volume()
+            self.volume_actions.append((act, vol))
+            return ok, msg
+        if act in ("up", "down"):
+            if delta is not None:
+                step = max(0, min(100, int(delta)))
+                new_vol = self.current_volume + step if act == "up" else self.current_volume - step
+                self.current_volume = max(0, min(100, new_vol))
+                self.volume_actions.append((act, self.current_volume))
+                return True, f"Set volume to {self.current_volume}%."
             self.volume_actions.append((act, level))
-            return True, "Turned volume up."
-        if act == "down":
-            self.volume_actions.append((act, level))
-            return True, "Turned volume down."
+            return True, "Turned volume up." if act == "up" else "Turned volume down."
         if act == "set":
             if level is None:
                 return False, "Please specify a target volume percentage between 0 and 100."
             clamped = max(0, min(100, int(level)))
+            self.current_volume = clamped
             self.volume_actions.append((act, clamped))
             return True, f"Set volume to {clamped}%."
         self.volume_actions.append((act, level))
@@ -236,6 +275,25 @@ class Win32CoreAudioEndpoint:
                 raise OSError(f"SetMasterVolumeLevelScalar failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
 
         self._run_on_endpoint(_apply)
+
+    def get_master_volume_scalar(self) -> float:
+        """Read current master endpoint volume scalar in [0.0, 1.0]."""
+        holder: list[float] = [0.0]
+
+        def _read(p_ep: ctypes.c_void_p) -> None:
+            get_scalar_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_float),
+            )(self._vtbl(p_ep)[9])
+            val = ctypes.c_float()
+            hr = get_scalar_fn(p_ep, ctypes.byref(val))
+            if hr < 0:
+                raise OSError(f"GetMasterVolumeLevelScalar failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
+            holder[0] = float(val.value)
+
+        self._run_on_endpoint(_read)
+        return max(0.0, min(1.0, holder[0]))
 
     def set_mute(self, mute: bool) -> None:
         """Set explicit endpoint mute state."""
@@ -371,14 +429,42 @@ class Win32SystemActionBackend(SystemActionBackend):
         self._tap_vk(self.VK_VOLUME_MUTE, times=1)
         return True, "Toggled audio mute."
 
-    def adjust_volume(self, action: str, level: int | None = None) -> tuple[bool, str]:
+    def get_volume(self) -> tuple[bool, int | None, str]:
+        if self._audio_endpoint is None:
+            return False, None, "Core Audio endpoint control is unavailable."
+        try:
+            scalar = self._audio_endpoint.get_master_volume_scalar()
+        except (OSError, RuntimeError) as exc:
+            return False, None, f"Could not read current volume: {exc}"
+        pct = max(0, min(100, round(float(scalar) * 100)))
+        return True, pct, f"Current volume is {pct}%."
+
+    def adjust_volume(
+        self,
+        action: str,
+        level: int | None = None,
+        delta: int | None = None,
+    ) -> tuple[bool, str]:
         act = (action or "").strip().lower()
-        if act == "up":
-            self._tap_vk(self.VK_VOLUME_UP, times=self._volume_steps)
-            return True, "Turned volume up."
-        if act == "down":
-            self._tap_vk(self.VK_VOLUME_DOWN, times=self._volume_steps)
-            return True, "Turned volume down."
+        if act == "get":
+            ok, _pct, msg = self.get_volume()
+            return ok, msg
+        if act in ("up", "down"):
+            if delta is not None:
+                ok, current_pct, msg = self.get_volume()
+                if not ok or current_pct is None:
+                    return False, msg
+                step = max(0, min(100, int(delta)))
+                target = current_pct + step if act == "up" else current_pct - step
+                clamped = max(0, min(100, target))
+                try:
+                    self._audio_endpoint.set_master_volume_scalar(clamped / 100.0)
+                except (OSError, RuntimeError) as exc:
+                    return False, f"Could not set volume to {clamped}%: {exc}"
+                return True, f"Set volume to {clamped}%."
+            vk = self.VK_VOLUME_UP if act == "up" else self.VK_VOLUME_DOWN
+            self._tap_vk(vk, times=self._volume_steps)
+            return True, "Turned volume up." if act == "up" else "Turned volume down."
         if act == "set":
             if level is None:
                 return False, "Please specify a target volume percentage between 0 and 100."
@@ -477,12 +563,21 @@ class SystemReflexHandler:
         if intent == "audio.volume":
             action = str(args.get("action", "up"))
             level = args.get("level")
-            ok, msg = self.action_backend.adjust_volume(action, level=level)
+            delta = args.get("delta")
+            if action == "get":
+                ok, pct, msg = self.action_backend.get_volume()
+                return ReflexResult(
+                    handled=ok,
+                    intent=intent,
+                    response_text=msg,
+                    data={"action": "get", "level": pct},
+                )
+            ok, msg = self.action_backend.adjust_volume(action, level=level, delta=delta)
             return ReflexResult(
                 handled=ok,
                 intent=intent,
                 response_text=msg,
-                data={"action": action, "level": level},
+                data={"action": action, "level": level, "delta": delta},
             )
 
         return ReflexResult(

@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from core.assistant import TurnMetrics, VictorAssistant
+from core.assistant import TurnMetrics, VictorAssistant, sanitize_for_tts
 from core.audio.contracts import (
     AudioSegment,
     CaptureTelemetry,
@@ -389,6 +389,105 @@ class TestVoiceCLIMode(unittest.TestCase):
         self.assertTrue(dummy.started)
         self.assertTrue(dummy.closed)
         self.assertTrue(any("DIRECT VAD (--no-wake)" in line for line in outputs))
+
+    def test_run_voice_cli_esc_stops_tts_without_exiting(self) -> None:
+        class _DummyTTS:
+            def __init__(self) -> None:
+                self.stop_calls = 0
+
+            def stop(self) -> None:
+                self.stop_calls += 1
+
+        class _DummyAssistant:
+            def __init__(self) -> None:
+                self.tts = _DummyTTS()
+                self.on_turn = None
+                self.closed = False
+
+            def start(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        dummy = _DummyAssistant()
+        outputs: list[str] = []
+        polls = iter([True, False])
+        sleep_calls = [0]
+
+        def fake_sleep(_sec: float) -> None:
+            sleep_calls[0] += 1
+            if sleep_calls[0] >= 2:
+                raise KeyboardInterrupt()
+
+        rc = run_voice_cli(
+            wake_enabled=False,
+            output_fn=outputs.append,
+            assistant=dummy,
+            stop_key_checker=lambda: next(polls, False),
+            sleep_fn=fake_sleep,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(dummy.tts.stop_calls, 1)
+        self.assertTrue(dummy.closed)
+        self.assertTrue(any("Playback stopped (Esc)" in line for line in outputs))
+
+
+class TestTTSSanitizer(unittest.TestCase):
+    """Verify markdown/code sanitization for TTS preserves raw terminal text."""
+
+    def test_sanitize_for_tts_strips_markdown_and_code_blocks(self) -> None:
+        raw = (
+            "## Answer\n"
+            "- **Fast**: call `compute_value()`.\n"
+            "See [docs](https://example.com) and __important__ details.\n"
+            "```python\nprint('hello')\n```\n"
+        )
+        sanitized = sanitize_for_tts(raw)
+        self.assertNotIn("**", sanitized)
+        self.assertNotIn("__", sanitized)
+        self.assertNotIn("`", sanitized)
+        self.assertNotIn("##", sanitized)
+        self.assertNotIn("print('hello')", sanitized)
+        self.assertIn("I've printed the code in the terminal.", sanitized)
+        self.assertIn("Fast: call compute_value().", sanitized)
+
+    def test_assistant_speaks_sanitized_text_keeps_raw_metrics(self) -> None:
+        from core.llm import HybridLLMBrain, LLMConfig, MockLLM
+
+        capture = _FakeCapture()
+        pipeline = VoicePipeline(
+            config=VoicePipelineConfig(drain_on_shutdown=False),
+            capture=capture,  # type: ignore[arg-type]
+            segmenter=AudioSegmenter(capture=capture, vad=MockVAD([0.1])),  # type: ignore[arg-type]
+            stt=MockSTT(),
+        )
+        raw_reply = "Here is **example**:\n```python\nx = 1\n```"
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("cloud",)),
+            providers={"cloud": MockLLM(provider_name="cloud", responses=[raw_reply])},
+        )
+        tts = MockTTS()
+        assistant = VictorAssistant(
+            pipeline=pipeline,
+            llm=brain,
+            tts=tts,
+            tts_config=TTSConfig(post_tts_cooldown_s=0.01),
+        )
+        assistant._handle_transcript(
+            STTResult(
+                segment_id="seg_md",
+                raw_text="explain python hello world",
+                cleaned_text="explain python hello world",
+                language="en",
+                language_probability=0.99,
+                inference_duration_ms=10.0,
+                device_used="cpu",
+                compute_type_used="int8",
+            )
+        )
+        self.assertEqual(assistant.last_turn.response_text, raw_reply)  # type: ignore[union-attr]
+        self.assertEqual(tts.spoken_texts, ["Here is example: I've printed the code in the terminal."])
 
 
 if __name__ == "__main__":

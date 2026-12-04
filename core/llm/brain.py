@@ -132,6 +132,7 @@ class HybridLLMBrain:
         t0 = time.perf_counter()
         errors: list[str] = []
         rounds_limit = max(0, int(max_tool_rounds))
+        effective_max_tokens = self.config.voice_max_tokens if voice_mode else self.config.max_tokens
 
         for idx, name in enumerate(self.config.provider_order):
             provider = self.providers.get(name)
@@ -151,14 +152,14 @@ class HybridLLMBrain:
                         raw_resp = provider.generate(
                             turn_messages,
                             temperature=self.config.temperature,
-                            max_tokens=self.config.max_tokens,
+                            max_tokens=effective_max_tokens,
                             tools=round_tools,
                         )
                     else:
                         raw_resp = provider.generate(
                             turn_messages,
                             temperature=self.config.temperature,
-                            max_tokens=self.config.max_tokens,
+                            max_tokens=effective_max_tokens,
                         )
 
                     if not raw_resp.tool_calls or tool_executor is None or round_idx >= rounds_limit:

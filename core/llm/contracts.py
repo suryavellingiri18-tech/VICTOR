@@ -58,6 +58,7 @@ class LLMConfig:
     max_history_turns: int = 8
     temperature: float = 0.4
     max_tokens: int = 220
+    voice_max_tokens: int = 140
     voice_system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT
     text_system_prompt: str = DEFAULT_TEXT_SYSTEM_PROMPT
 
@@ -69,6 +70,14 @@ class LLMConfig:
         if not order:
             order = ("ollama", "cloud")
 
+        voice_max_tokens = 140
+        raw_vmt = os.environ.get("VICTOR_VOICE_MAX_TOKENS", "").strip()
+        if raw_vmt:
+            try:
+                voice_max_tokens = max(32, int(raw_vmt))
+            except ValueError:
+                pass
+
         return cls(
             provider_order=order,
             ollama_base_url=os.environ.get("VICTOR_OLLAMA_BASE_URL", "http://localhost:11434").strip(),
@@ -76,6 +85,7 @@ class LLMConfig:
             cloud_api_key=os.environ.get("VICTOR_CLOUD_API_KEY", "").strip(),
             cloud_base_url=os.environ.get("VICTOR_CLOUD_BASE_URL", "").strip(),
             cloud_model=os.environ.get("VICTOR_CLOUD_MODEL", "").strip(),
+            voice_max_tokens=voice_max_tokens,
         )
 
 

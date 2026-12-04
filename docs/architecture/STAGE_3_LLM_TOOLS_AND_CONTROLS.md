@@ -75,3 +75,16 @@ When `ReflexDispatcher` handles a `CONVERSATION` turn with an active LLM, it sup
 1. **Wake-Word v3 Retrain Pending:** `models/hey_victor.onnx` still exhibits sensitivity to non-target conversational speech (`WakeWordConfig.consecutive_hits = 2` mitigates single-frame spikes, while full negative-sample retraining waits).
 2. **STT GPU `cublas64_12.dll` Fallback:** Missing CUDA 12 `cublas64_12.dll` causes `FasterWhisperSTT` to fall back to CPU `int8` execution on affected machines instead of GPU `float16`.
 3. **Robotic Windows SAPI TTS:** `WindowsSapiTTS` provides zero-dependency local speech today, but sounds mechanical compared to neural local TTS backends (Piper/Kokoro planned for later upgrade).
+
+---
+
+## 6. Stage 3C Hardening & Resilience Upgrades
+
+1. **TTS Markdown & Code Sanitizer (`core/assistant.py`):** `sanitize_for_tts()` strips markdown headings, bullets, links, emphasis markers, and inline backticks, replacing fenced code blocks with `"I've printed the code in the terminal."` while preserving full formatted text in console output and `TurnMetrics`.
+2. **Relative Numeric Volume & Volume Query (`system_reflex.py`, `classifier.py`, `tools.py`):** Added Core Audio `get_volume()` (`GetMasterVolumeLevelScalar`), routed `"what is my volume"` (`get`) and `"increase volume by 20"` / `"lower volume by 15%"` (`up`/`down` with clamped `delta`), and exposed both in `adjust_volume`.
+3. **Spoken Number-Word Normalization (`classifier.py`):** Pure-Python `normalize_number_words()` converts English number words (`zero`–`thousand` scale, including hyphenated forms like `"fifty-five"`) in `normalize_utterance()` while guarding ambiguous pronouns/phrases (`"which one"`, `"the first one"`, `"someone"`).
+4. **Pending Window Disambiguation (`dispatcher.py`, `window_control.py`, `classifier.py`):** Multi-match window commands emit numbered choices and arm a 30s TTL disambiguation state; replying `"1"`–`"9"` or `"first"`..`"ninth"` executes the pending action while preserving the confirmation gate on `window.close`.
+5. **Reliable `AttachThreadInput` Window Focus (`window_control.py`):** `Win32WindowBackend.focus_window()` restores minimized windows and falls back to `AttachThreadInput` + `BringWindowToTop` + `SetFocus` (always detaching in `finally`) when Windows blocks `SetForegroundWindow`.
+6. **Launch-Then-Snap Window Wait (`core/llm/tools.py`):** Multi-tool LLM turns that execute `open_app` followed by a window command poll briefly (`app_launch_wait_s=1.5` in `0.15s` steps) until the newly spawned window appears.
+7. **Non-Fatal `Esc` TTS Stop Key & Concise Voice `max_tokens` (`main.py`, `llm/contracts.py`, `llm/brain.py`):** Pressing `Esc` in `--voice` mode stops active TTS playback without exiting VICTOR, and `voice_mode=True` uses `voice_max_tokens = 140` (`VICTOR_VOICE_MAX_TOKENS`).
+8. **Audio Device Disconnect Recovery (`capture.py`, `segmenter.py`, `pipeline.py`):** Detects unexpected PortAudio stream termination/callback errors and runs a bounded asynchronous `VictorReconnectWorker` restart (`reconnect_backoff_s = 1.0`, `max_reconnect_attempts = 3`) off the audio threads with cancellation on `stop()`.

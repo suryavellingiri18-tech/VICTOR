@@ -341,6 +341,7 @@ class MockLLM(BaseLLM):
         self.error_to_raise = error_to_raise
         self.received_messages: list[list[LLMMessage]] = []
         self.received_tools: list[list[dict[str, Any]] | None] = []
+        self.received_max_tokens: list[int] = []
 
     @property
     def model_name(self) -> str:
@@ -356,6 +357,7 @@ class MockLLM(BaseLLM):
     ) -> LLMResponse:
         self.received_messages.append(list(messages))
         self.received_tools.append(list(tools) if tools is not None else None)
+        self.received_max_tokens.append(max_tokens)
         if self.error_to_raise is not None:
             raise self.error_to_raise
 

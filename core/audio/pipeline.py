@@ -74,6 +74,11 @@ class VoicePipeline:
         # Lifecycle synchronization
         self._status = PipelineStatus.STOPPED
         self._status_lock = threading.Lock()
+        self._reconnect_lock = threading.Lock()
+        self._reconnect_thread: threading.Thread | None = None
+        self._reconnect_cancel_event = threading.Event()
+        self._reconnecting = False
+        self._manual_stop = False
 
         # Inter-thread queues
         self._stt_queue: queue.Queue[Any] = queue.Queue(maxsize=self.config.stt_queue_size)
@@ -212,6 +217,8 @@ class VoicePipeline:
             self._status = PipelineStatus.STARTING
             logger.info("[VoicePipeline] Starting voice pipeline components...")
 
+            self._manual_stop = False
+            self._reconnect_cancel_event.clear()
             self.telemetry.start_time_mono = time.perf_counter()
             self.telemetry.stop_time_mono = 0.0
             self._stt_stop_event.clear()
@@ -234,9 +241,9 @@ class VoicePipeline:
             if self.config.wake.enabled:
                 _ = self.wake_detector
             self._reset_wake_state()
-        with self._input_suppression_lock:
-            self._input_suppressed = False
-            self._input_suppressed_until_mono = 0.0
+            with self._input_suppression_lock:
+                self._input_suppressed = False
+                self._input_suppressed_until_mono = 0.0
 
             # 2. Launch sequential STT worker thread
             self._stt_worker_thread = threading.Thread(
@@ -248,6 +255,7 @@ class VoicePipeline:
 
             # 3. Connect segmenter callback + half-duplex suppression and start frame routing
             self.segmenter.on_segment_callback = self._on_segment_finalized
+            self.segmenter.on_stream_error = self._schedule_reconnect
             if self.segmenter.should_suppress_frame is None:
                 self.segmenter.should_suppress_frame = lambda: self.is_input_suppressed
             if self.segmenter.on_frame_suppressed is None:
@@ -280,6 +288,12 @@ class VoicePipeline:
         high_water = max(1, int(self.config.capture.queue_size * 0.8))
 
         while not self._frame_router_stop_event.is_set():
+            if getattr(capture, "has_stream_error", False):
+                msg = getattr(capture, "last_stream_error", None) or "Audio capture stream disconnected."
+                logger.warning("[VoicePipeline] Frame router detected stream error: %s", msg)
+                self._schedule_reconnect(RuntimeError(msg))
+                break
+
             qsize = frame_queue.qsize()
             if qsize >= high_water:
                 self.telemetry.frame_dispatcher_lag_warnings += 1
@@ -298,6 +312,70 @@ class VoicePipeline:
             self.process_wake_frame(frame)
 
         logger.info("[VoicePipeline] Wake frame router thread terminated.")
+
+    def _schedule_reconnect(self, error: Exception) -> None:
+        """Trigger bounded asynchronous pipeline restart on audio capture disconnect."""
+        with self._reconnect_lock:
+            if self._manual_stop or self._reconnecting:
+                return
+            self._reconnecting = True
+            self._reconnect_thread = threading.Thread(
+                target=self._reconnect_worker_loop,
+                args=(error,),
+                name="VictorReconnectWorker",
+                daemon=True,
+            )
+            self._reconnect_thread.start()
+
+    def _reconnect_worker_loop(self, initial_error: Exception) -> None:
+        """Restart pipeline off the frame thread with bounded backoff and retry cap."""
+        last_err: Exception = initial_error
+        max_attempts = max(0, int(self.config.max_reconnect_attempts))
+        backoff_s = max(0.0, float(self.config.reconnect_backoff_s))
+
+        try:
+            for attempt in range(1, max_attempts + 1):
+                if self._manual_stop or self._reconnect_cancel_event.wait(backoff_s):
+                    return
+
+                self.telemetry.device_reconnect_attempts += 1
+                logger.warning(
+                    "[VoicePipeline] Audio device disconnect detected; attempting restart (%d/%d)...",
+                    attempt,
+                    max_attempts,
+                )
+                try:
+                    self._stop_internal(from_reconnect=True)
+                    if self._manual_stop:
+                        return
+                    self.start()
+                    self.telemetry.device_reconnect_successes += 1
+                    logger.info("[VoicePipeline] Audio capture recovered on attempt %d/%d.", attempt, max_attempts)
+                    return
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning(
+                        "[VoicePipeline] Reconnect attempt %d/%d failed: %s",
+                        attempt,
+                        max_attempts,
+                        exc,
+                    )
+
+            with self._status_lock:
+                self._status = PipelineStatus.ERROR
+            logger.error(
+                "[VoicePipeline] Exhausted %d audio reconnect attempts; entering ERROR state: %s",
+                max_attempts,
+                last_err,
+            )
+            if self.on_error is not None:
+                try:
+                    self.on_error(last_err)
+                except Exception as cb_err:
+                    logger.error("[VoicePipeline] Exception in on_error callback: %s", cb_err, exc_info=True)
+        finally:
+            with self._reconnect_lock:
+                self._reconnecting = False
 
     def _check_wake_timeout(self, now_mono: float) -> None:
         """Expire wake activation if activation_timeout_s elapsed and no speech segment is in progress."""
@@ -525,14 +603,22 @@ class VoicePipeline:
         logger.info("[VoicePipeline] Sequential STT worker thread terminated.")
 
     def stop(self) -> None:
-        """Stop all pipeline components in deterministic order.
+        """Stop all pipeline components in deterministic order."""
+        self._manual_stop = True
+        self._reconnect_cancel_event.set()
+        reconnect_thread: threading.Thread | None = None
+        with self._reconnect_lock:
+            reconnect_thread = self._reconnect_thread
+        if (
+            reconnect_thread is not None
+            and reconnect_thread.is_alive()
+            and threading.current_thread() is not reconnect_thread
+        ):
+            reconnect_thread.join(timeout=1.0)
+        self._stop_internal(from_reconnect=False)
 
-        Deterministic Stop Sequence:
-        1. Stop segmenter (halts PortAudio stream & VAD worker).
-        2. Handle queued segments according to drain_on_shutdown policy.
-        3. Terminate sequential STT worker thread within timeout.
-        4. Transition state to STOPPED.
-        """
+    def _stop_internal(self, *, from_reconnect: bool = False) -> None:
+        """Internal deterministic teardown shared by stop() and reconnect recovery."""
         with self._status_lock:
             if self._status in (PipelineStatus.STOPPED, PipelineStatus.STOPPING):
                 return
@@ -542,7 +628,11 @@ class VoicePipeline:
 
         # 1. Stop wake frame router, segmenter, and capture stream first
         self._frame_router_stop_event.set()
-        if self._frame_router_thread is not None and self._frame_router_thread.is_alive():
+        if (
+            self._frame_router_thread is not None
+            and self._frame_router_thread.is_alive()
+            and threading.current_thread() is not self._frame_router_thread
+        ):
             self._frame_router_thread.join(timeout=1.0)
             self._frame_router_thread = None
 
@@ -554,8 +644,8 @@ class VoicePipeline:
             self._input_suppressed = False
             self._input_suppressed_until_mono = 0.0
 
-        # 2. Shutdown STT worker according to policy
-        if self.config.drain_on_shutdown:
+        # 2. Shutdown STT worker according to policy (skip slow drain on reconnect)
+        if self.config.drain_on_shutdown and not from_reconnect:
             logger.info("[VoicePipeline] Draining remaining queued segments before STT shutdown...")
             try:
                 # Put None sentinel and wait for queue drain with timeout

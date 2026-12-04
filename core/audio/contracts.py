@@ -231,6 +231,8 @@ class PipelineTelemetry:
     wake_timeouts: int = 0
     frame_dispatcher_lag_warnings: int = 0
     frames_suppressed_tts: int = 0
+    device_reconnect_attempts: int = 0
+    device_reconnect_successes: int = 0
     start_time_mono: float = 0.0
     stop_time_mono: float = 0.0
 
@@ -264,6 +266,8 @@ class PipelineTelemetry:
             "wake_timeouts": self.wake_timeouts,
             "frame_dispatcher_lag_warnings": self.frame_dispatcher_lag_warnings,
             "frames_suppressed_tts": self.frames_suppressed_tts,
+            "device_reconnect_attempts": self.device_reconnect_attempts,
+            "device_reconnect_successes": self.device_reconnect_successes,
             "uptime_seconds": round(self.uptime_seconds, 2),
         }
 
@@ -282,5 +286,7 @@ class VoicePipelineConfig:
     drain_on_shutdown: bool = True  # Drain remaining queued segments upon stop
     shutdown_drain_timeout_s: float = 3.0  # Maximum seconds to wait during shutdown drain
     stt_worker_join_timeout_s: float = 2.0  # Maximum seconds to wait for worker thread join
+    reconnect_backoff_s: float = 1.0  # Delay before restarting after audio device disconnect
+    max_reconnect_attempts: int = 3  # Cap device reconnect attempts before entering ERROR state
 
 

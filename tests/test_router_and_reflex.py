@@ -25,6 +25,7 @@ from core.reflex import (
     WindowInfo,
 )
 from core.router import IntentRouter, RouteResult, RouteType
+from core.router.classifier import normalize_number_words
 
 
 class TestRoutingCorpus(unittest.TestCase):
@@ -385,6 +386,161 @@ class TestStage3BSystemAndUXPolish(unittest.TestCase):
                 (["C:\\Windows\\System32\\explorer.exe", "ms-settings:"], False),
             ],
         )
+
+
+class TestStage3CHardening(unittest.TestCase):
+    """Verify Stage 3C number-word normalization, relative/get volume, disambiguation, and Win32 focus."""
+
+    def test_number_word_normalization_without_prose_corruption(self) -> None:
+        self.assertEqual(normalize_number_words("set volume to fifty five"), "set volume to 55")
+        self.assertEqual(normalize_number_words("twenty-five times four"), "25 times 4")
+        self.assertEqual(normalize_number_words("one hundred twenty"), "120")
+        self.assertEqual(normalize_number_words("zero"), "0")
+        self.assertEqual(normalize_number_words("which one should I pick"), "which one should I pick")
+        self.assertEqual(normalize_number_words("someone called today"), "someone called today")
+
+    def test_relative_delta_and_get_volume_clamping(self) -> None:
+        class _StatefulEndpoint:
+            def __init__(self, scalar: float) -> None:
+                self.scalar = scalar
+
+            def get_master_volume_scalar(self) -> float:
+                return self.scalar
+
+            def set_master_volume_scalar(self, scalar: float) -> None:
+                self.scalar = scalar
+
+            def set_mute(self, _mute: bool) -> None:
+                pass
+
+        class _NoopUser32:
+            def keybd_event(self, *_a: Any) -> None:
+                pass
+
+        win_backend = Win32SystemActionBackend(
+            user32=_NoopUser32(),
+            audio_endpoint=_StatefulEndpoint(0.50),
+        )
+        ok_get, vol, msg_get = win_backend.get_volume()
+        self.assertTrue(ok_get)
+        self.assertEqual(vol, 50)
+        self.assertEqual(msg_get, "Current volume is 50%.")
+
+        ok_up, msg_up = win_backend.adjust_volume("up", delta=20)
+        self.assertTrue(ok_up)
+        self.assertEqual(msg_up, "Set volume to 70%.")
+
+        ok_down, msg_down = win_backend.adjust_volume("down", delta=85)
+        self.assertTrue(ok_down)
+        self.assertEqual(msg_down, "Set volume to 0%.")
+
+        mock_backend = MockSystemActionBackend(initial_volume=90)
+        self.assertEqual(mock_backend.adjust_volume("up", delta=25), (True, "Set volume to 100%."))
+        self.assertEqual(mock_backend.get_volume(), (True, 100, "Current volume is 100%."))
+
+    def test_pending_window_disambiguation_and_close_gate(self) -> None:
+        now = [100.0]
+        backend = MockWindowBackend(
+            windows=[
+                WindowInfo(hwnd=11, title="Google Chrome - Docs"),
+                WindowInfo(hwnd=12, title="Google Chrome - YouTube"),
+                WindowInfo(hwnd=13, title="Untitled - Notepad"),
+            ]
+        )
+        router = IntentRouter()
+        disp = ReflexDispatcher(
+            window_handler=WindowControlHandler(backend=backend),
+            confirmation_ttl_s=30.0,
+            clock_fn=lambda: now[0],
+        )
+
+        # Bare number when nothing is pending
+        no_pending = disp.dispatch(router.classify("1"))
+        self.assertFalse(no_pending.handled)
+
+        # Ambiguous snap prompts numbered options and stores TTL disambiguation
+        res1 = disp.dispatch(router.classify("snap chrome left"))
+        self.assertFalse(res1.handled)
+        self.assertTrue(disp.has_pending_disambiguation)
+        self.assertIn("1)", res1.response_text)
+
+        # Out-of-range keeps disambiguation alive
+        bad_pick = disp.dispatch(router.classify("9"))
+        self.assertFalse(bad_pick.handled)
+        self.assertTrue(disp.has_pending_disambiguation)
+
+        # Reply "second" snaps candidate #2 cleanly
+        res2 = disp.dispatch(router.classify("second"))
+        self.assertTrue(res2.handled)
+        self.assertEqual(backend.snapped.get(12), "left")
+        self.assertFalse(disp.has_pending_disambiguation)
+
+        # Close disambiguation preserves confirmation gate!
+        c1 = disp.dispatch(router.classify("close chrome"))
+        self.assertFalse(c1.handled)
+        self.assertTrue(disp.has_pending_disambiguation)
+
+        c2 = disp.dispatch(router.classify("1"))
+        self.assertTrue(c2.handled)
+        self.assertTrue(c2.requires_confirmation)
+        self.assertTrue(disp.has_pending_confirmation)
+        self.assertIn(11, backend.windows)
+
+        c3 = disp.dispatch(router.classify("yes"))
+        self.assertTrue(c3.handled)
+        self.assertNotIn(11, backend.windows)
+
+    def test_win32_focus_attachthreadinput_fallback_restores_and_detaches(self) -> None:
+        calls: list[tuple[Any, ...]] = []
+        set_fg_attempts = 0
+
+        class _FakeUser32:
+            def IsWindow(self, _hwnd: int) -> int:
+                return 1
+
+            def IsIconic(self, _hwnd: int) -> int:
+                return 1
+
+            def ShowWindow(self, hwnd: int, cmd: int) -> int:
+                calls.append(("ShowWindow", hwnd, cmd))
+                return 1
+
+            def SetForegroundWindow(self, hwnd: int) -> int:
+                nonlocal set_fg_attempts
+                set_fg_attempts += 1
+                calls.append(("SetForegroundWindow", hwnd, set_fg_attempts))
+                return 0 if set_fg_attempts == 1 else 1
+
+            def GetForegroundWindow(self) -> int:
+                return 999
+
+            def GetWindowThreadProcessId(self, hwnd: int, _pid: Any) -> int:
+                return 200 if hwnd == 999 else 300
+
+            def AttachThreadInput(self, id1: int, id2: int, attach: bool) -> int:
+                calls.append(("AttachThreadInput", id1, id2, attach))
+                return 1
+
+            def BringWindowToTop(self, hwnd: int) -> int:
+                calls.append(("BringWindowToTop", hwnd))
+                return 1
+
+            def SetFocus(self, hwnd: int) -> int:
+                calls.append(("SetFocus", hwnd))
+                return 1
+
+        class _FakeKernel32:
+            def GetCurrentThreadId(self) -> int:
+                return 100
+
+        backend = Win32WindowBackend(user32=_FakeUser32(), kernel32=_FakeKernel32())
+        self.assertTrue(backend.focus_window(555))
+        self.assertIn(("ShowWindow", 555, Win32WindowBackend.SW_RESTORE), calls)
+        self.assertIn(("AttachThreadInput", 100, 200, True), calls)
+        self.assertIn(("AttachThreadInput", 100, 300, True), calls)
+        self.assertIn(("BringWindowToTop", 555), calls)
+        self.assertIn(("AttachThreadInput", 100, 200, False), calls)
+        self.assertIn(("AttachThreadInput", 100, 300, False), calls)
 
 
 if __name__ == "__main__":

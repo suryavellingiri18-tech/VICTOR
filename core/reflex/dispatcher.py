@@ -15,7 +15,7 @@ from core.llm.tools import ALLOWLISTED_TOOL_SCHEMAS, AllowlistedToolExecutor
 from core.reflex.contracts import ReflexResult
 from core.reflex.math_eval import SafeMathEvaluator
 from core.reflex.system_reflex import SystemReflexHandler
-from core.reflex.window_control import WindowControlHandler
+from core.reflex.window_control import WindowControlHandler, WindowInfo
 from core.router.contracts import RouteResult, RouteType
 
 
@@ -23,6 +23,14 @@ from core.router.contracts import RouteResult, RouteType
 class _PendingClose:
     hwnd: int
     title: str
+    expires_at_mono: float
+
+
+@dataclass(frozen=True)
+class _PendingDisambiguation:
+    intent: str
+    args: dict[str, Any]
+    candidates: tuple[WindowInfo, ...]
     expires_at_mono: float
 
 
@@ -37,6 +45,7 @@ class ReflexDispatcher:
         llm: Any | None = None,
         voice_mode: bool = False,
         confirmation_ttl_s: float = 30.0,
+        app_launch_wait_s: float = 1.5,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
@@ -47,10 +56,13 @@ class ReflexDispatcher:
         self.confirmation_ttl_s = confirmation_ttl_s
         self._clock = clock_fn or time.perf_counter
         self._pending_close: _PendingClose | None = None
+        self._pending_disambiguation: _PendingDisambiguation | None = None
         self._tool_executor = AllowlistedToolExecutor(
             math_evaluator=self.math_evaluator,
             system_handler=self.system_handler,
             window_handler=self.window_handler,
+            app_launch_wait_s=app_launch_wait_s,
+            clock_fn=self._clock,
         )
 
     @property
@@ -63,9 +75,20 @@ class ReflexDispatcher:
             return False
         return True
 
+    @property
+    def has_pending_disambiguation(self) -> bool:
+        """Return True if an unexpired multi-window selection awaits user choice."""
+        if self._pending_disambiguation is None:
+            return False
+        if self._clock() > self._pending_disambiguation.expires_at_mono:
+            self._pending_disambiguation = None
+            return False
+        return True
+
     def clear_pending_confirmation(self) -> None:
-        """Clear any pending confirmation state."""
+        """Clear any pending close or disambiguation state."""
         self._pending_close = None
+        self._pending_disambiguation = None
 
     def dispatch(self, route_result: RouteResult) -> ReflexResult:
         """Dispatch a classified RouteResult and measure handler latency."""
@@ -84,7 +107,7 @@ class ReflexDispatcher:
 
     def _dispatch_inner(self, route_result: RouteResult, now_mono: float) -> ReflexResult:
         if route_result.route == RouteType.ERROR:
-            self._pending_close = None
+            self.clear_pending_confirmation()
             msg = route_result.error or "Invalid request."
             return ReflexResult(
                 handled=False,
@@ -94,7 +117,7 @@ class ReflexDispatcher:
             )
 
         if route_result.route == RouteType.AMBIGUOUS:
-            self._pending_close = None
+            self.clear_pending_confirmation()
             prompt = str(route_result.args.get("prompt", "Could you clarify what you want me to do?"))
             return ReflexResult(
                 handled=False,
@@ -104,7 +127,7 @@ class ReflexDispatcher:
             )
 
         if route_result.route == RouteType.CONVERSATION:
-            self._pending_close = None
+            self.clear_pending_confirmation()
             if self.llm is None:
                 return ReflexResult(
                     handled=False,
@@ -150,8 +173,43 @@ class ReflexDispatcher:
 
         intent = route_result.intent
 
+        # Handle numbered / ordinal choice against active pending window disambiguation
+        if intent == "confirm.select":
+            self._pending_close = None
+            if not self.has_pending_disambiguation or self._pending_disambiguation is None:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="There is no pending window selection.",
+                    error="No pending disambiguation.",
+                )
+            pending_dis = self._pending_disambiguation
+            idx = int(route_result.args.get("index", 0))
+            if not (1 <= idx <= len(pending_dis.candidates)):
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text=f"Please choose a number between 1 and {len(pending_dis.candidates)}.",
+                    error="Selection out of range.",
+                )
+            self._pending_disambiguation = None
+            chosen = pending_dis.candidates[idx - 1]
+            res = self.window_handler.execute_window_action(
+                pending_dis.intent,
+                chosen,
+                pending_dis.args,
+            )
+            if res.requires_confirmation and "hwnd" in res.data and "title" in res.data:
+                self._pending_close = _PendingClose(
+                    hwnd=int(res.data["hwnd"]),
+                    title=str(res.data["title"]),
+                    expires_at_mono=now_mono + self.confirmation_ttl_s,
+                )
+            return res
+
         # Handle confirmation responses against active pending close
         if intent == "confirm.yes":
+            self._pending_disambiguation = None
             if not self.has_pending_confirmation or self._pending_close is None:
                 return ReflexResult(
                     handled=False,
@@ -165,21 +223,28 @@ class ReflexDispatcher:
         if intent == "confirm.no":
             if self.has_pending_confirmation and self._pending_close is not None:
                 title = self._pending_close.title
-                self._pending_close = None
+                self.clear_pending_confirmation()
                 return ReflexResult(
                     handled=True,
                     intent=intent,
                     response_text=f"Cancelled closing '{title}'.",
                 )
-            self._pending_close = None
+            if self.has_pending_disambiguation:
+                self.clear_pending_confirmation()
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text="Cancelled window selection.",
+                )
+            self.clear_pending_confirmation()
             return ReflexResult(
                 handled=True,
                 intent=intent,
                 response_text="Cancelled.",
             )
 
-        # Any new non-confirmation reflex clears stale pending confirmation
-        self._pending_close = None
+        # Any new non-confirmation reflex clears stale pending confirmation or disambiguation
+        self.clear_pending_confirmation()
 
         if intent == "math.evaluate":
             expr = str(route_result.args.get("expression", route_result.normalized_text))
@@ -209,6 +274,22 @@ class ReflexDispatcher:
                 self._pending_close = _PendingClose(
                     hwnd=int(res.data["hwnd"]),
                     title=str(res.data["title"]),
+                    expires_at_mono=now_mono + self.confirmation_ttl_s,
+                )
+            elif (
+                not res.handled
+                and res.error == "Ambiguous window target."
+                and isinstance(res.data.get("candidates"), list)
+                and res.data["candidates"]
+            ):
+                candidates = tuple(
+                    WindowInfo(hwnd=int(c["hwnd"]), title=str(c["title"]))
+                    for c in res.data["candidates"]
+                )
+                self._pending_disambiguation = _PendingDisambiguation(
+                    intent=intent,
+                    args=dict(route_result.args),
+                    candidates=candidates,
                     expires_at_mono=now_mono + self.confirmation_ttl_s,
                 )
             return res

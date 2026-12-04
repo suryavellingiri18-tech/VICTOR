@@ -8,7 +8,9 @@ are explicitly excluded.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import math
+import time
+from typing import TYPE_CHECKING, Any, Callable
 
 from core.llm.contracts import LLMToolCall
 
@@ -180,20 +182,26 @@ ALLOWLISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "type": "function",
         "function": {
             "name": "adjust_volume",
-            "description": "Raise, lower, or set system audio volume (0-100%).",
+            "description": "Get, raise, lower, or set system audio volume (0-100%).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["up", "down", "set"],
-                        "description": "Volume action: 'up', 'down', or 'set' (with 'level').",
+                        "enum": ["up", "down", "set", "get"],
+                        "description": "Volume action: 'get', 'up', 'down' (optional 'delta'), or 'set' (requires 'level').",
                     },
                     "level": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 100,
                         "description": "Target volume percentage (0-100) when action is 'set'.",
+                    },
+                    "delta": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Optional percentage delta (1-100) when action is 'up' or 'down'.",
                     },
                 },
                 "required": ["action"],
@@ -242,10 +250,19 @@ class AllowlistedToolExecutor:
         math_evaluator: Any,
         system_handler: Any,
         window_handler: Any,
+        app_launch_wait_s: float = 1.5,
+        poll_interval_s: float = 0.15,
+        sleep_fn: Callable[[float], None] | None = None,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator
         self.system_handler = system_handler
         self.window_handler = window_handler
+        self._app_launch_wait_s = max(0.0, float(app_launch_wait_s))
+        self._poll_interval_s = max(0.01, float(poll_interval_s))
+        self._sleep = sleep_fn or time.sleep
+        self._clock = clock_fn or time.perf_counter
+        self._recent_launch_until_mono: float = 0.0
 
     @staticmethod
     def _from_reflex(tool_name: str, res: ReflexResult) -> dict[str, Any]:
@@ -306,12 +323,26 @@ class AllowlistedToolExecutor:
             app_name = str(args.get("app", "")).strip()
             if not app_name:
                 return {"ok": False, "tool": name, "error": "Missing 'app' argument."}
-            return self._from_reflex(name, self.system_handler.handle("app.open", {"app": app_name}))
+            reflex_res = self.system_handler.handle("app.open", {"app": app_name})
+            if reflex_res.handled and self._app_launch_wait_s > 0.0:
+                self._recent_launch_until_mono = self._clock() + self._app_launch_wait_s
+            return self._from_reflex(name, reflex_res)
 
         if name == "adjust_volume":
             action = str(args.get("action", "")).strip().lower()
+            if action == "get":
+                return self._from_reflex(name, self.system_handler.handle("audio.volume", {"action": "get"}))
             if action in ("up", "down"):
-                return self._from_reflex(name, self.system_handler.handle("audio.volume", {"action": action}))
+                raw_delta = args.get("delta")
+                vol_args: dict[str, Any] = {"action": action}
+                if raw_delta is not None:
+                    if isinstance(raw_delta, bool):
+                        return {"ok": False, "tool": name, "error": "Parameter 'delta' must be an integer 1-100."}
+                    try:
+                        vol_args["delta"] = max(0, min(100, int(raw_delta)))
+                    except (TypeError, ValueError):
+                        return {"ok": False, "tool": name, "error": "Parameter 'delta' must be an integer 1-100."}
+                return self._from_reflex(name, self.system_handler.handle("audio.volume", vol_args))
             if action == "set":
                 raw_level = args.get("level")
                 if raw_level is None or isinstance(raw_level, bool):
@@ -335,7 +366,7 @@ class AllowlistedToolExecutor:
             return {
                 "ok": False,
                 "tool": name,
-                "error": "Parameter 'action' must be 'up', 'down', or 'set'.",
+                "error": "Parameter 'action' must be 'get', 'up', 'down', or 'set'.",
             }
 
         if name == "mute_audio":
@@ -359,6 +390,21 @@ class AllowlistedToolExecutor:
                         "error": "Parameter 'direction' must be 'left' or 'right'.",
                     }
                 win_args["direction"] = direction
-            return self._from_reflex(name, self.window_handler.handle(intent, win_args))
+            win_res = self.window_handler.handle(intent, win_args)
+            max_polls = max(1, int(math.ceil(self._app_launch_wait_s / self._poll_interval_s)) + 1)
+            polls = 0
+            while (
+                not win_res.handled
+                and (win_res.error or "").startswith("Window not found")
+                and self._clock() < self._recent_launch_until_mono
+                and polls < max_polls
+            ):
+                remaining = max(0.0, self._recent_launch_until_mono - self._clock())
+                step = min(self._poll_interval_s, remaining)
+                if step > 0.0:
+                    self._sleep(step)
+                polls += 1
+                win_res = self.window_handler.handle(intent, win_args)
+            return self._from_reflex(name, win_res)
 
         return {"ok": False, "tool": name, "error": f"Unhandled allowlisted tool '{name}'."}

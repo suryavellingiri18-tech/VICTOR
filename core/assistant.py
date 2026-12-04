@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import re
 import threading
 import time
 from typing import Callable
@@ -21,6 +22,32 @@ from core.reflex import ReflexDispatcher, ReflexResult
 from core.router import IntentRouter, RouteResult
 
 logger = logging.getLogger("victor.assistant")
+
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?(?:```|$)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_BOLD_RE = re.compile(r"\*\*([^\n*]+?)\*\*|__([^\n_]+?)__")
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+?)\*(?!\*)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
+_LINE_PREFIX_RE = re.compile(r"(?m)^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)")
+
+
+def sanitize_for_tts(text: str) -> str:
+    """Strip markdown formatting and fenced code blocks for clean spoken TTS output."""
+    if not text or not text.strip():
+        return ""
+
+    cleaned = _FENCED_CODE_RE.sub(" I've printed the code in the terminal. ", text)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
+    cleaned = cleaned.replace("`", "")
+    cleaned = _LINE_PREFIX_RE.sub("", cleaned)
+    cleaned = _BOLD_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), cleaned)
+    cleaned = _ITALIC_STAR_RE.sub(r"\1", cleaned)
+    cleaned = _ITALIC_UNDER_RE.sub(r"\1", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -123,13 +150,14 @@ class VictorAssistant:
         reflex_res = self.dispatcher.dispatch(route_res)
         reflex_ms = reflex_res.latency_ms
 
-        # 3. Half-Duplex TTS Output with echo/self-trigger guard
+        # 3. Half-Duplex TTS Output with echo/self-trigger guard + markdown sanitization
         tts_ms = 0.0
         response = (reflex_res.response_text or "").strip()
-        if response and not self._stopping:
+        tts_text = sanitize_for_tts(response)
+        if tts_text and not self._stopping:
             self.pipeline.set_input_suppressed(True)
             try:
-                tts_ms = self.tts.speak(response)
+                tts_ms = self.tts.speak(tts_text)
             except Exception as exc:
                 logger.error("[VictorAssistant] TTS playback error: %s", exc, exc_info=True)
             finally:

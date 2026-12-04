@@ -46,12 +46,33 @@ class MicrophoneCapture:
         self._frame_queue: queue.Queue[Any] = queue.Queue(maxsize=self.config.queue_size)
         self._stream: Any = None
         self._is_running = False
+        self._stream_disconnected = False
+        self._last_stream_error: str | None = None
+        self._consecutive_callback_errors = 0
+        self._max_consecutive_callback_errors = 5
         self._lock = threading.Lock()
 
     @property
     def is_running(self) -> bool:
         """Return True if audio capture stream is actively running."""
         return self._is_running
+
+    @property
+    def has_stream_error(self) -> bool:
+        """Return True if the capture stream unexpectedly disconnected or stopped."""
+        if self._stream_disconnected:
+            return True
+        if self._is_running and self._stream is not None and hasattr(self._stream, "active"):
+            try:
+                return not bool(self._stream.active)
+            except Exception:
+                return True
+        return False
+
+    @property
+    def last_stream_error(self) -> str | None:
+        """Return description of the most recent unexpected stream failure, if any."""
+        return self._last_stream_error
 
     @property
     def queue(self) -> queue.Queue[Any]:
@@ -99,6 +120,10 @@ class MicrophoneCapture:
                 except queue.Empty:
                     break
 
+            self._stream_disconnected = False
+            self._last_stream_error = None
+            self._consecutive_callback_errors = 0
+
             logger.info(
                 "Opening PortAudio InputStream: device=%s, rate=%d Hz, ch=%d, blocksize=%d",
                 self.config.device_index,
@@ -114,11 +139,19 @@ class MicrophoneCapture:
                 blocksize=self.config.frame_samples,
                 device=self.config.device_index,
                 callback=self._audio_callback,
+                finished_callback=self._on_stream_finished,
             )
 
             self._stream.start()
             self._is_running = True
             logger.info("Microphone capture stream successfully started.")
+
+    def _on_stream_finished(self) -> None:
+        """PortAudio stream-finished hook detecting unexpected hardware disconnects."""
+        if self._is_running:
+            self._stream_disconnected = True
+            self._last_stream_error = "PortAudio capture stream ended unexpectedly (audio device disconnected)."
+            logger.warning(self._last_stream_error)
 
     def _audio_callback(
         self,
@@ -135,8 +168,15 @@ class MicrophoneCapture:
         if status:
             if status.input_overflow:
                 self.telemetry.callback_overflows += 1
+                self._consecutive_callback_errors = 0
             else:
                 self.telemetry.callback_errors += 1
+                self._consecutive_callback_errors += 1
+                if self._consecutive_callback_errors >= self._max_consecutive_callback_errors:
+                    self._stream_disconnected = True
+                    self._last_stream_error = f"Repeated PortAudio stream callback errors: {status}"
+        else:
+            self._consecutive_callback_errors = 0
 
         # Track capture statistics
         self.telemetry.frames_captured += 1

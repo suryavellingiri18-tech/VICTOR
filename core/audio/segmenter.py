@@ -87,6 +87,7 @@ class AudioSegmenter:
         self._worker_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self.on_stream_error: Callable[[Exception], None] | None = None
 
     @property
     def state(self) -> VADState:
@@ -141,6 +142,14 @@ class AudioSegmenter:
         frame_queue = self.capture.queue
 
         while not self._stop_event.is_set():
+            if getattr(self.capture, "has_stream_error", False):
+                msg = getattr(self.capture, "last_stream_error", None) or "Audio capture stream disconnected."
+                err = RuntimeError(msg)
+                logger.warning("AudioSegmenter detected stream error: %s", msg)
+                if self.on_stream_error is not None:
+                    self.on_stream_error(err)
+                break
+
             try:
                 frame = frame_queue.get(timeout=0.05)
             except queue.Empty:

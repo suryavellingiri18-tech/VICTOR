@@ -44,6 +44,7 @@ from core.reflex import (
     SafeMathEvaluator,
     SystemReflexHandler,
     WindowControlHandler,
+    WindowInfo,
 )
 from core.router import IntentRouter
 
@@ -527,6 +528,69 @@ class TestAllowlistedLLMToolCalling(unittest.TestCase):
         self.assertIn("Opened Notepad.", resp.text)
         self.assertIn("Opened Calculator.", resp.text)
         self.assertEqual(len(resp.tool_results), 2)
+
+    def test_launch_then_snap_window_polls_without_real_sleep(self) -> None:
+        fake_now = [0.0]
+        sleeps: list[float] = []
+        list_calls = [0]
+
+        class _DelayedWindowBackend(MockWindowBackend):
+            def __init__(self) -> None:
+                super().__init__(windows=[])
+
+            def list_windows(self) -> list[WindowInfo]:
+                list_calls[0] += 1
+                if list_calls[0] >= 3 and 201 not in self.windows:
+                    self.windows[201] = WindowInfo(hwnd=201, title="Untitled - Notepad")
+                return list(self.windows.values())
+
+        def fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            fake_now[0] += dt
+
+        win_backend = _DelayedWindowBackend()
+        sys_backend = MockSystemActionBackend(initial_volume=40)
+        executor = AllowlistedToolExecutor(
+            math_evaluator=SafeMathEvaluator(),
+            system_handler=SystemReflexHandler(action_backend=sys_backend),
+            window_handler=WindowControlHandler(backend=win_backend),
+            app_launch_wait_s=1.5,
+            poll_interval_s=0.15,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: fake_now[0],
+        )
+
+        # Without recent open_app, missing window returns immediately with zero polling
+        missing = executor(LLMToolCall(id="w0", name="snap_window", arguments={"target": "notepad", "direction": "right"}))
+        self.assertFalse(missing["ok"])
+        self.assertEqual(sleeps, [])
+
+        list_calls[0] = 0
+        open_res = executor(LLMToolCall(id="o1", name="open_app", arguments={"app": "notepad"}))
+        self.assertTrue(open_res["ok"])
+
+        snap_res = executor(LLMToolCall(id="w1", name="snap_window", arguments={"target": "notepad", "direction": "right"}))
+        self.assertTrue(snap_res["ok"])
+        self.assertEqual(win_backend.snapped.get(201), "right")
+        self.assertEqual(len(sleeps), 2)
+
+        # Relative delta and get volume through tool executor
+        delta_res = executor(LLMToolCall(id="v1", name="adjust_volume", arguments={"action": "up", "delta": 25}))
+        self.assertTrue(delta_res["ok"])
+        self.assertEqual(delta_res["message"], "Set volume to 65%.")
+        get_res = executor(LLMToolCall(id="v2", name="adjust_volume", arguments={"action": "get"}))
+        self.assertTrue(get_res["ok"])
+        self.assertEqual(get_res["data"]["level"], 65)
+
+    def test_voice_mode_uses_concise_max_tokens(self) -> None:
+        mock_llm = MockLLM(provider_name="cloud", responses=["Short voice answer.", "Longer text answer."])
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("cloud",), max_tokens=220, voice_max_tokens=140),
+            providers={"cloud": mock_llm},
+        )
+        brain.ask("voice query", voice_mode=True)
+        brain.ask("text query", voice_mode=False)
+        self.assertEqual(mock_llm.received_max_tokens, [140, 220])
 
 
 if __name__ == "__main__":

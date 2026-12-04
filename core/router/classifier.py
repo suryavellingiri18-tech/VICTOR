@@ -34,6 +34,157 @@ _VOLUME_SET_RE = re.compile(
 
 _CONFIRM_YES = frozenset({"yes", "y", "confirm", "do it", "go ahead", "proceed", "sure", "ok", "okay"})
 _CONFIRM_NO = frozenset({"no", "n", "cancel", "stop", "abort", "never mind", "nevermind", "dont", "don't"})
+_ORDINAL_SELECT = {
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+    "sixth": 6,
+    "seventh": 7,
+    "eighth": 8,
+    "ninth": 9,
+}
+
+_NUM_UNITS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_NUM_TENS = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_NUM_SCALES = {"hundred": 100, "thousand": 1000}
+_ONE_BLOCK_PREV = frozenset(
+    {
+        "which",
+        "this",
+        "that",
+        "each",
+        "every",
+        "any",
+        "no",
+        "some",
+        "the",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "last",
+        "other",
+        "another",
+        "good",
+        "bad",
+        "new",
+        "old",
+        "only",
+    }
+)
+_HYPHEN_NUM_RE = re.compile(
+    r"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)-(one|two|three|four|five|six|seven|eight|nine)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_number_words(text: str) -> str:
+    """Convert spoken English integers (zero..thousand scale) into digits cleanly."""
+    if not text:
+        return text
+
+    prepped = _HYPHEN_NUM_RE.sub(r"\1 \2", text)
+    raw_tokens = prepped.split(" ")
+    out_tokens: list[str] = []
+    idx = 0
+    n = len(raw_tokens)
+
+    while idx < n:
+        tok = raw_tokens[idx]
+        low = tok.lower()
+        next_low = raw_tokens[idx + 1].lower() if idx + 1 < n else ""
+        prev_low = out_tokens[-1].lower() if out_tokens else ""
+
+        is_one_blocked = (
+            low == "one"
+            and prev_low in _ONE_BLOCK_PREV
+            and next_low not in _NUM_SCALES
+        )
+        is_num_start = (
+            (low in _NUM_UNITS or low in _NUM_TENS)
+            and not is_one_blocked
+        )
+        if not is_num_start:
+            out_tokens.append(tok)
+            idx += 1
+            continue
+
+        total = 0
+        current = 0
+        consumed = 0
+        j = idx
+        while j < n:
+            w = raw_tokens[j].lower()
+            if w == "and" and current > 0 and (j + 1 < n) and (raw_tokens[j + 1].lower() in _NUM_UNITS or raw_tokens[j + 1].lower() in _NUM_TENS):
+                j += 1
+                continue
+            if w in _NUM_UNITS:
+                if w == "zero" and consumed > 0:
+                    break
+                if current >= 10 and (current % 10 != 0 or _NUM_UNITS[w] >= 10) and current < 100:
+                    break
+                current += _NUM_UNITS[w]
+                consumed += 1
+                j += 1
+            elif w in _NUM_TENS:
+                if current % 100 != 0 and current < 100:
+                    break
+                current += _NUM_TENS[w]
+                consumed += 1
+                j += 1
+            elif w == "hundred":
+                current = (current if current > 0 else 1) * 100
+                consumed += 1
+                j += 1
+            elif w == "thousand":
+                total += (current if current > 0 else 1) * 1000
+                current = 0
+                consumed += 1
+                j += 1
+            else:
+                break
+
+        if consumed > 0:
+            out_tokens.append(str(total + current))
+            idx = j
+        else:
+            out_tokens.append(tok)
+            idx += 1
+
+    return " ".join(out_tokens)
 
 _WINDOW_VERB_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -124,6 +275,7 @@ def normalize_utterance(raw_text: str) -> str:
     text = text.rstrip("?.!,").strip()
     text = _TRAILING_POLITE_RE.sub("", text).strip()
     text = text.rstrip("?.!,").strip()
+    text = normalize_number_words(text)
     return text
 
 
@@ -178,6 +330,31 @@ class IntentRouter:
                 route=RouteType.REFLEX,
                 intent="confirm.no",
                 confidence=1.0,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        num_sel = re.fullmatch(r"(?:(?:number|option|choice)\s+|#)?([1-9])", lowered)
+        if num_sel:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="confirm.select",
+                args={"index": int(num_sel.group(1))},
+                confidence=0.98,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        ord_sel = re.fullmatch(
+            r"(?:the\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)(?:\s+(?:one|option|window|choice))?",
+            lowered,
+        )
+        if ord_sel:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="confirm.select",
+                args={"index": _ORDINAL_SELECT[ord_sel.group(1)]},
+                confidence=0.97,
                 normalized_text=normalized,
                 raw_text=raw_text,
             )
@@ -316,6 +493,49 @@ class IntentRouter:
                 route=RouteType.REFLEX,
                 intent="audio.mute",
                 args={"mute": False},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:what(?:'s|\s+is)\s+(?:my|the)\s+(?:current\s+)?volume|(?:check|get|current|show)\s+(?:my\s+|the\s+)?volume|volume\s+level)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.volume",
+                args={"action": "get"},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        vol_up_delta = re.fullmatch(
+            r"(?:(?:turn\s+up|increase|raise)\s+(?:the\s+)?volume|turn\s+(?:the\s+)?volume\s+up|volume\s+up)\s+by\s+(\d{1,3})\s*(?:%|percent)?",
+            lowered,
+        )
+        if vol_up_delta:
+            delta = max(0, min(100, int(vol_up_delta.group(1))))
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.volume",
+                args={"action": "up", "delta": delta},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        vol_down_delta = re.fullmatch(
+            r"(?:(?:turn\s+down|decrease|lower)\s+(?:the\s+)?volume|turn\s+(?:the\s+)?volume\s+down|volume\s+down)\s+by\s+(\d{1,3})\s*(?:%|percent)?",
+            lowered,
+        )
+        if vol_down_delta:
+            delta = max(0, min(100, int(vol_down_delta.group(1))))
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.volume",
+                args={"action": "down", "delta": delta},
                 confidence=0.95,
                 normalized_text=normalized,
                 raw_text=raw_text,

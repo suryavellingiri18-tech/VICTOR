@@ -86,10 +86,20 @@ class Win32WindowBackend(WindowBackend):
         }
     )
 
-    def __init__(self, user32: Any | None = None, dwmapi: Any | None = None) -> None:
+    def __init__(
+        self,
+        user32: Any | None = None,
+        dwmapi: Any | None = None,
+        kernel32: Any | None = None,
+    ) -> None:
         if user32 is None and sys.platform != "win32":
             raise RuntimeError("Win32WindowBackend is only supported on Windows.")
         self._user32 = user32 if user32 is not None else ctypes.windll.user32
+        self._kernel32 = (
+            kernel32
+            if kernel32 is not None
+            else (ctypes.windll.kernel32 if user32 is None else None)
+        )
         if dwmapi is not None:
             self._dwmapi: Any | None = dwmapi
         elif user32 is not None:
@@ -151,12 +161,38 @@ class Win32WindowBackend(WindowBackend):
             return False
         if self._user32.IsIconic(hwnd):
             self._user32.ShowWindow(hwnd, self.SW_RESTORE)
-        ok = bool(self._user32.SetForegroundWindow(hwnd))
-        if not ok:
+        if self._user32.SetForegroundWindow(hwnd):
+            return True
+
+        fg_hwnd = self._user32.GetForegroundWindow()
+        fg_tid = int(self._user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+        target_tid = int(self._user32.GetWindowThreadProcessId(hwnd, None))
+        cur_tid = int(self._kernel32.GetCurrentThreadId()) if self._kernel32 is not None else 0
+
+        attached_fg = False
+        attached_target = False
+        try:
+            if cur_tid and fg_tid and fg_tid != cur_tid and hasattr(self._user32, "AttachThreadInput"):
+                attached_fg = bool(self._user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if (
+                cur_tid
+                and target_tid
+                and target_tid not in (cur_tid, fg_tid)
+                and hasattr(self._user32, "AttachThreadInput")
+            ):
+                attached_target = bool(self._user32.AttachThreadInput(cur_tid, target_tid, True))
+
             self._user32.ShowWindow(hwnd, self.SW_SHOW)
             self._user32.BringWindowToTop(hwnd)
             ok = bool(self._user32.SetForegroundWindow(hwnd))
-        return ok
+            if hasattr(self._user32, "SetFocus"):
+                self._user32.SetFocus(hwnd)
+            return ok
+        finally:
+            if attached_target and cur_tid and target_tid:
+                self._user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg and cur_tid and fg_tid:
+                self._user32.AttachThreadInput(cur_tid, fg_tid, False)
 
     def minimize_window(self, hwnd: int) -> bool:
         if not self._user32.IsWindow(hwnd):
@@ -228,12 +264,13 @@ class MockWindowBackend(WindowBackend):
 
     def __init__(self, windows: list[WindowInfo] | None = None) -> None:
         self.windows: dict[int, WindowInfo] = {}
-        for w in windows or [
+        default_windows = [
             WindowInfo(hwnd=101, title="Google Chrome"),
             WindowInfo(hwnd=102, title="Visual Studio Code"),
             WindowInfo(hwnd=103, title="Untitled - Notepad"),
             WindowInfo(hwnd=104, title="Windows PowerShell"),
-        ]:
+        ]
+        for w in (windows if windows is not None else default_windows):
             self.windows[w.hwnd] = w
         self.focused_hwnd: int | None = None
         self.snapped: dict[int, str] = {}
@@ -393,12 +430,20 @@ class WindowControlHandler:
             )
 
         if len(matches) > 1:
-            titles = [m.title for m in matches[:5]]
+            candidates = matches[:5]
+            titles = [m.title for m in candidates]
+            numbered = ", ".join(
+                f"{idx}) {self._short_title(m.title)}" for idx, m in enumerate(candidates, 1)
+            )
             return None, ReflexResult(
                 handled=False,
                 intent=intent,
-                response_text=f"Multiple windows match '{target}': {', '.join(titles)}. Which one?",
-                data={"target": target, "matches": titles},
+                response_text=f"Multiple windows match '{target}': {numbered}. Reply with 1-{len(candidates)}.",
+                data={
+                    "target": target,
+                    "matches": titles,
+                    "candidates": [{"hwnd": m.hwnd, "title": m.title} for m in candidates],
+                },
                 error="Ambiguous window target.",
             )
 
@@ -433,6 +478,16 @@ class WindowControlHandler:
         if err_res is not None or win is None:
             return err_res  # type: ignore[return-value]
 
+        return self.execute_window_action(intent, win, args)
+
+    def execute_window_action(
+        self,
+        intent: str,
+        win: WindowInfo,
+        args: dict[str, Any] | None = None,
+    ) -> ReflexResult:
+        """Execute a resolved window intent directly on a target WindowInfo."""
+        action_args = args or {}
         label = self._short_title(win.title)
 
         if intent == "window.focus":
@@ -476,7 +531,7 @@ class WindowControlHandler:
             )
 
         if intent == "window.snap":
-            direction = str(args.get("direction", "")).lower()
+            direction = str(action_args.get("direction", "")).lower()
             if direction not in ("left", "right"):
                 return ReflexResult(
                     handled=False,
@@ -498,7 +553,7 @@ class WindowControlHandler:
             )
 
         if intent == "window.close":
-            confirmed = bool(args.get("confirmed", False))
+            confirmed = bool(action_args.get("confirmed", False))
             if not confirmed:
                 return ReflexResult(
                     handled=True,

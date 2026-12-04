@@ -501,5 +501,88 @@ class TestPipelineEdgeCasesAndShutdown(unittest.TestCase):
         self.assertIs(stt_ref_2, mock_stt)
 
 
+class TestAudioDisconnectRecovery(unittest.TestCase):
+    """Verify bounded async VoicePipeline restart on audio capture stream disconnect."""
+
+    def test_reconnects_on_stream_disconnect_without_deadlock(self) -> None:
+        class _RecoverableCapture(MockCaptureStub):
+            def __init__(self) -> None:
+                super().__init__()
+                self.start_count = 0
+                self.has_stream_error = False
+                self.last_stream_error: str | None = None
+
+            def start(self) -> None:
+                self.start_count += 1
+                self.has_stream_error = False
+                self.last_stream_error = None
+                self.is_running = True
+
+        cap = _RecoverableCapture()
+        cfg = VoicePipelineConfig(
+            drain_on_shutdown=False,
+            reconnect_backoff_s=0.02,
+            max_reconnect_attempts=2,
+        )
+        pipeline = VoicePipeline(config=cfg, capture=cap, stt=MockSTT())  # type: ignore[arg-type]
+        pipeline.start()
+        try:
+            self.assertEqual(cap.start_count, 1)
+            cap.last_stream_error = "Simulated Bluetooth headset unplug"
+            cap.has_stream_error = True
+
+            deadline = time.perf_counter() + 2.0
+            while pipeline.telemetry.device_reconnect_successes < 1 and time.perf_counter() < deadline:
+                time.sleep(0.02)
+
+            self.assertGreaterEqual(pipeline.telemetry.device_reconnect_attempts, 1)
+            self.assertEqual(pipeline.telemetry.device_reconnect_successes, 1)
+            self.assertEqual(pipeline.status, PipelineStatus.RUNNING)
+            self.assertEqual(cap.start_count, 2)
+        finally:
+            pipeline.stop()
+
+    def test_exhausted_reconnect_attempts_enter_error_state(self) -> None:
+        class _FailingAfterFirstCapture(MockCaptureStub):
+            def __init__(self) -> None:
+                super().__init__()
+                self.start_count = 0
+                self.has_stream_error = False
+                self.last_stream_error = "Hardware removed"
+
+            def start(self) -> None:
+                self.start_count += 1
+                if self.start_count > 1:
+                    raise RuntimeError("No audio input device available")
+                self.is_running = True
+
+        errors: list[Exception] = []
+        cap = _FailingAfterFirstCapture()
+        cfg = VoicePipelineConfig(
+            drain_on_shutdown=False,
+            reconnect_backoff_s=0.02,
+            max_reconnect_attempts=2,
+        )
+        pipeline = VoicePipeline(
+            config=cfg,
+            capture=cap,  # type: ignore[arg-type]
+            stt=MockSTT(),
+            on_error=errors.append,
+        )
+        pipeline.start()
+        try:
+            cap.has_stream_error = True
+            deadline = time.perf_counter() + 2.0
+            while pipeline.status != PipelineStatus.ERROR and time.perf_counter() < deadline:
+                time.sleep(0.02)
+
+            self.assertEqual(pipeline.status, PipelineStatus.ERROR)
+            self.assertEqual(pipeline.telemetry.device_reconnect_attempts, 2)
+            self.assertEqual(pipeline.telemetry.device_reconnect_successes, 0)
+            self.assertTrue(errors)
+        finally:
+            pipeline.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

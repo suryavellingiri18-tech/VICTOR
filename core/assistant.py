@@ -16,6 +16,7 @@ from typing import Callable
 from core.audio.contracts import STTResult, TTSConfig, VoicePipelineConfig
 from core.audio.pipeline import VoicePipeline
 from core.audio.tts import BaseTTS, WindowsSapiTTS
+from core.llm import HybridLLMBrain
 from core.reflex import ReflexDispatcher, ReflexResult
 from core.router import IntentRouter, RouteResult
 
@@ -47,6 +48,7 @@ class VictorAssistant:
         router: IntentRouter | None = None,
         dispatcher: ReflexDispatcher | None = None,
         tts: BaseTTS | None = None,
+        llm: HybridLLMBrain | None = None,
         pipeline_config: VoicePipelineConfig | None = None,
         tts_config: TTSConfig | None = None,
         on_turn: Callable[[TurnMetrics, RouteResult, ReflexResult], None] | None = None,
@@ -54,7 +56,7 @@ class VictorAssistant:
         self.config = pipeline_config or (pipeline.config if pipeline is not None else VoicePipelineConfig())
         self.tts_config = tts_config or self.config.tts
         self.router = router or IntentRouter()
-        self.dispatcher = dispatcher or ReflexDispatcher()
+        self.dispatcher = dispatcher or ReflexDispatcher(llm=llm, voice_mode=True)
         self.tts: BaseTTS = tts or WindowsSapiTTS(config=self.tts_config)
         self.on_turn = on_turn
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from core.reflex.contracts import ReflexResult
 from core.reflex.math_eval import SafeMathEvaluator
@@ -32,12 +32,16 @@ class ReflexDispatcher:
         math_evaluator: SafeMathEvaluator | None = None,
         system_handler: SystemReflexHandler | None = None,
         window_handler: WindowControlHandler | None = None,
+        llm: Any | None = None,
+        voice_mode: bool = False,
         confirmation_ttl_s: float = 30.0,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
         self.window_handler = window_handler or WindowControlHandler()
+        self.llm = llm
+        self.voice_mode = voice_mode
         self.confirmation_ttl_s = confirmation_ttl_s
         self._clock = clock_fn or time.perf_counter
         self._pending_close: _PendingClose | None = None
@@ -94,11 +98,29 @@ class ReflexDispatcher:
 
         if route_result.route == RouteType.CONVERSATION:
             self._pending_close = None
+            if self.llm is None:
+                return ReflexResult(
+                    handled=False,
+                    intent=route_result.intent,
+                    response_text="AI conversation isn't connected yet. That arrives in Stage 3.",
+                    data=dict(route_result.args),
+                )
+
+            query = str(route_result.args.get("query", route_result.normalized_text))
+            llm_resp = self.llm.ask(query, voice_mode=self.voice_mode)
+            data = {
+                **dict(route_result.args),
+                "provider": llm_resp.provider,
+                "model": llm_resp.model,
+                "used_fallback": llm_resp.used_fallback,
+                "llm_latency_ms": llm_resp.latency_ms,
+            }
             return ReflexResult(
-                handled=False,
+                handled=llm_resp.error is None,
                 intent=route_result.intent,
-                response_text="AI conversation isn't connected yet. That arrives in Stage 3.",
-                data=dict(route_result.args),
+                response_text=llm_resp.text,
+                data=data,
+                error=llm_resp.error,
             )
 
         intent = route_result.intent

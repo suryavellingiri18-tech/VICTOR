@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import ctypes
+from ctypes import wintypes
 from datetime import datetime
 import os
 import re
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 from typing import Any, Callable, Sequence
+import uuid
 
 from core import __app_name__, __phase__, __version__
 from core.main import get_system_status
@@ -114,26 +116,147 @@ class MockSystemActionBackend(SystemActionBackend):
         return True, f"Opened {_APP_DISPLAY_NAMES[canonical]}."
 
     def set_mute(self, mute: bool) -> tuple[bool, str]:
-        self.mute_actions.append(bool(mute))
-        return True, "Toggled audio mute."
+        state = bool(mute)
+        self.mute_actions.append(state)
+        return True, "Muted audio." if state else "Unmuted audio."
 
     def adjust_volume(self, action: str, level: int | None = None) -> tuple[bool, str]:
         act = action.strip().lower()
-        self.volume_actions.append((act, level))
         if act == "up":
+            self.volume_actions.append((act, level))
             return True, "Turned volume up."
         if act == "down":
+            self.volume_actions.append((act, level))
             return True, "Turned volume down."
         if act == "set":
-            return (
-                False,
-                "Exact percentage volume setting isn't supported yet. Please say 'volume up', 'volume down', or 'mute'.",
-            )
+            if level is None:
+                return False, "Please specify a target volume percentage between 0 and 100."
+            clamped = max(0, min(100, int(level)))
+            self.volume_actions.append((act, clamped))
+            return True, f"Set volume to {clamped}%."
+        self.volume_actions.append((act, level))
         return False, f"Unsupported volume action: {action}."
 
 
+def _guid_bytes(guid_str: str) -> ctypes.Array[ctypes.c_ubyte]:
+    return (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID(guid_str).bytes_le)
+
+
+class Win32CoreAudioEndpoint:
+    """Pure-ctypes Windows Core Audio IAudioEndpointVolume COM controller."""
+
+    _CLSID_MMDEVICE_ENUMERATOR = "{BCDE0395-E52F-467C-8E3D-C4579291692E}"
+    _IID_IMMDEVICE_ENUMERATOR = "{A95664D2-9614-4F35-A746-DE8DB63617E6}"
+    _IID_IAUDIO_ENDPOINT_VOLUME = "{5CDF2C82-841E-4546-9722-0CF74078229A}"
+    _CLSCTX_ALL = 23
+    _E_RENDER = 0
+    _E_MULTIMEDIA = 1
+    _COINIT_MULTITHREADED = 0x0
+
+    @staticmethod
+    def _vtbl(ptr: ctypes.c_void_p) -> Any:
+        return ctypes.cast(
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0],
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+
+    @classmethod
+    def _release(cls, ptr: ctypes.c_void_p | None) -> None:
+        if ptr and ptr.value:
+            release_fn = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(cls._vtbl(ptr)[2])
+            release_fn(ptr)
+
+    @classmethod
+    def _run_on_endpoint(cls, callback: Callable[[ctypes.c_void_p], None]) -> None:
+        ole32 = ctypes.windll.ole32
+        hr_init = ole32.CoInitializeEx(None, cls._COINIT_MULTITHREADED)
+        should_uninit = hr_init in (0, 1)
+
+        p_enum = ctypes.c_void_p()
+        p_dev = ctypes.c_void_p()
+        p_ep = ctypes.c_void_p()
+        try:
+            clsid = _guid_bytes(cls._CLSID_MMDEVICE_ENUMERATOR)
+            iid_enum = _guid_bytes(cls._IID_IMMDEVICE_ENUMERATOR)
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(clsid),
+                None,
+                cls._CLSCTX_ALL,
+                ctypes.byref(iid_enum),
+                ctypes.byref(p_enum),
+            )
+            if hr < 0:
+                raise OSError(f"CoCreateInstance failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
+
+            get_default_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(cls._vtbl(p_enum)[4])
+            hr = get_default_fn(p_enum, cls._E_RENDER, cls._E_MULTIMEDIA, ctypes.byref(p_dev))
+            if hr < 0:
+                raise OSError(f"GetDefaultAudioEndpoint failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
+
+            iid_ep = _guid_bytes(cls._IID_IAUDIO_ENDPOINT_VOLUME)
+            activate_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(cls._vtbl(p_dev)[3])
+            hr = activate_fn(p_dev, ctypes.byref(iid_ep), cls._CLSCTX_ALL, None, ctypes.byref(p_ep))
+            if hr < 0:
+                raise OSError(f"IMMDevice.Activate failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
+
+            callback(p_ep)
+        finally:
+            cls._release(p_ep)
+            cls._release(p_dev)
+            cls._release(p_enum)
+            if should_uninit:
+                ole32.CoUninitialize()
+
+    def set_master_volume_scalar(self, scalar: float) -> None:
+        """Set master endpoint volume scalar in [0.0, 1.0]."""
+        level = max(0.0, min(1.0, float(scalar)))
+
+        def _apply(p_ep: ctypes.c_void_p) -> None:
+            set_scalar_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            )(self._vtbl(p_ep)[7])
+            hr = set_scalar_fn(p_ep, ctypes.c_float(level), None)
+            if hr < 0:
+                raise OSError(f"SetMasterVolumeLevelScalar failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
+
+        self._run_on_endpoint(_apply)
+
+    def set_mute(self, mute: bool) -> None:
+        """Set explicit endpoint mute state."""
+        flag = 1 if mute else 0
+
+        def _apply(p_ep: ctypes.c_void_p) -> None:
+            set_mute_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                wintypes.BOOL,
+                ctypes.c_void_p,
+            )(self._vtbl(p_ep)[14])
+            hr = set_mute_fn(p_ep, flag, None)
+            if hr < 0:
+                raise OSError(f"SetMute failed: HRESULT=0x{hr & 0xFFFFFFFF:08X}")
+
+        self._run_on_endpoint(_apply)
+
+
 class Win32SystemActionBackend(SystemActionBackend):
-    """Production Windows app-launch and media-key volume backend (100% Python stdlib)."""
+    """Production Windows app-launch, media-key, and Core Audio volume backend (100% Python stdlib)."""
 
     VK_VOLUME_MUTE = 0xAD
     VK_VOLUME_DOWN = 0xAE
@@ -144,6 +267,7 @@ class Win32SystemActionBackend(SystemActionBackend):
         self,
         *,
         user32: Any | None = None,
+        audio_endpoint: Any | None = None,
         popen_fn: Callable[..., Any] | None = None,
         which_fn: Callable[[str], str | None] | None = None,
         exists_fn: Callable[[str], bool] | None = None,
@@ -152,6 +276,11 @@ class Win32SystemActionBackend(SystemActionBackend):
         if user32 is None and sys.platform != "win32":
             raise RuntimeError("Win32SystemActionBackend is only supported on Windows.")
         self._user32 = user32 if user32 is not None else ctypes.windll.user32
+        self._audio_endpoint = (
+            audio_endpoint
+            if audio_endpoint is not None
+            else (Win32CoreAudioEndpoint() if user32 is None else None)
+        )
         self._popen = popen_fn or subprocess.Popen
         self._which = which_fn or shutil.which
         self._exists = exists_fn or os.path.isfile
@@ -232,6 +361,13 @@ class Win32SystemActionBackend(SystemActionBackend):
         return True, f"Opened {label}."
 
     def set_mute(self, mute: bool) -> tuple[bool, str]:
+        state = bool(mute)
+        if self._audio_endpoint is not None:
+            try:
+                self._audio_endpoint.set_mute(state)
+                return True, "Muted audio." if state else "Unmuted audio."
+            except (OSError, RuntimeError):
+                pass
         self._tap_vk(self.VK_VOLUME_MUTE, times=1)
         return True, "Toggled audio mute."
 
@@ -244,10 +380,16 @@ class Win32SystemActionBackend(SystemActionBackend):
             self._tap_vk(self.VK_VOLUME_DOWN, times=self._volume_steps)
             return True, "Turned volume down."
         if act == "set":
-            return (
-                False,
-                "Exact percentage volume setting isn't supported yet. Please say 'volume up', 'volume down', or 'mute'.",
-            )
+            if level is None:
+                return False, "Please specify a target volume percentage between 0 and 100."
+            clamped = max(0, min(100, int(level)))
+            if self._audio_endpoint is None:
+                return False, "Core Audio endpoint control is unavailable."
+            try:
+                self._audio_endpoint.set_master_volume_scalar(clamped / 100.0)
+            except (OSError, RuntimeError) as exc:
+                return False, f"Could not set volume to {clamped}%: {exc}"
+            return True, f"Set volume to {clamped}%."
         return False, f"Unsupported volume action: {action}."
 
 

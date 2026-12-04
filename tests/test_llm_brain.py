@@ -355,6 +355,14 @@ class TestAllowlistedLLMToolCalling(unittest.TestCase):
         app_bad = executor(LLMToolCall(id="c4", name="open_app", arguments={"app": "arbitrary_binary"}))
         self.assertFalse(app_bad["ok"])
 
+        vol_set = executor(LLMToolCall(id="c5", name="adjust_volume", arguments={"action": "set", "level": 55}))
+        self.assertTrue(vol_set["ok"])
+        self.assertEqual(vol_set["message"], "Set volume to 55%.")
+        self.assertEqual(sys_backend.volume_actions, [("set", 55)])
+
+        vol_missing = executor(LLMToolCall(id="c6", name="adjust_volume", arguments={"action": "set"}))
+        self.assertFalse(vol_missing["ok"])
+
     def test_cloud_and_ollama_tool_call_parsing_and_serialization(self) -> None:
         cloud_payloads: list[dict[str, Any]] = []
 

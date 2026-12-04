@@ -23,6 +23,15 @@ _POLITE_PREFIX_RE = re.compile(
 )
 _TRAILING_POLITE_RE = re.compile(r"[\s,]+\bplease\b$", re.IGNORECASE)
 
+_VOLUME_SET_RE = re.compile(
+    r"^(?:"
+    r"(?:set|change|adjust)\s+(?:the\s+)?volume(?:\s+to)?\s+(\d{1,3})"
+    r"|(?:turn|bring|put)\s+(?:up|down)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})"
+    r"|(?:turn|bring|put|raise|increase|lower|decrease)\s+(?:the\s+)?volume(?:\s+(?:up|down))?\s+(?:to\s+)?(\d{1,3})"
+    r"|volume(?:\s+(?:up|down))?(?:\s+to)?\s+(\d{1,3})"
+    r")\s*(?:%|percent)?$"
+)
+
 _CONFIRM_YES = frozenset({"yes", "y", "confirm", "do it", "go ahead", "proceed", "sure", "ok", "okay"})
 _CONFIRM_NO = frozenset({"no", "n", "cancel", "stop", "abort", "never mind", "nevermind", "dont", "don't"})
 
@@ -312,14 +321,15 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
-        vol_set = re.fullmatch(r"set\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?", lowered)
+        vol_set = _VOLUME_SET_RE.fullmatch(lowered)
         if vol_set:
-            level = max(0, min(100, int(vol_set.group(1))))
+            raw_num = next(g for g in vol_set.groups() if g is not None)
+            level = max(0, min(100, int(raw_num)))
             return RouteResult(
                 route=RouteType.REFLEX,
                 intent="audio.volume",
                 args={"action": "set", "level": level},
-                confidence=0.93,
+                confidence=0.95,
                 normalized_text=normalized,
                 raw_text=raw_text,
             )

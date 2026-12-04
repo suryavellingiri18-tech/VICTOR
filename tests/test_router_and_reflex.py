@@ -281,17 +281,39 @@ class TestStage3BSystemAndUXPolish(unittest.TestCase):
 
         up_res = handler.handle("audio.volume", {"action": "up"})
         self.assertTrue(up_res.handled)
-        set_res = handler.handle("audio.volume", {"action": "set", "level": 50})
-        self.assertFalse(set_res.handled)
-        self.assertIn("volume up", set_res.response_text)
+        set_res = handler.handle("audio.volume", {"action": "set", "level": 55})
+        self.assertTrue(set_res.handled)
+        self.assertEqual(set_res.response_text, "Set volume to 55%.")
+        clamp_res = handler.handle("audio.volume", {"action": "set", "level": 120})
+        self.assertTrue(clamp_res.handled)
+        self.assertEqual(clamp_res.response_text, "Set volume to 100%.")
+        mute_res = handler.handle("audio.mute", {"mute": True})
+        self.assertTrue(mute_res.handled)
+        self.assertEqual(mute_res.response_text, "Muted audio.")
 
-    def test_win32_system_backend_keybd_and_popen_allowlist(self) -> None:
+    def test_win32_system_backend_keybd_coreaudio_and_popen_allowlist(self) -> None:
         vk_events: list[tuple[int, int]] = []
         spawned: list[tuple[Any, bool]] = []
+        scalars: list[float] = []
+        mutes: list[bool] = []
 
         class _FakeUser32:
             def keybd_event(self, vk: int, _scan: int, flags: int, _extra: int) -> None:
                 vk_events.append((vk, flags))
+
+        class _FakeAudioEndpoint:
+            def set_master_volume_scalar(self, scalar: float) -> None:
+                scalars.append(scalar)
+
+            def set_mute(self, mute: bool) -> None:
+                mutes.append(mute)
+
+        class _FailingAudioEndpoint:
+            def set_master_volume_scalar(self, _scalar: float) -> None:
+                raise OSError("No audio device")
+
+            def set_mute(self, _mute: bool) -> None:
+                raise OSError("No audio device")
 
         def fake_popen(cmd: Any, *, shell: bool = True) -> object:
             spawned.append((cmd, shell))
@@ -304,6 +326,7 @@ class TestStage3BSystemAndUXPolish(unittest.TestCase):
 
         backend = Win32SystemActionBackend(
             user32=_FakeUser32(),
+            audio_endpoint=_FakeAudioEndpoint(),
             popen_fn=fake_popen,
             which_fn=fake_which,
             exists_fn=lambda _p: False,
@@ -312,8 +335,27 @@ class TestStage3BSystemAndUXPolish(unittest.TestCase):
 
         self.assertTrue(backend.adjust_volume("up")[0])
         self.assertTrue(backend.adjust_volume("down")[0])
-        self.assertTrue(backend.set_mute(True)[0])
-        self.assertFalse(backend.adjust_volume("set", 40)[0])
+        ok_mute, msg_mute = backend.set_mute(True)
+        ok_unmute, msg_unmute = backend.set_mute(False)
+        ok_set, msg_set = backend.adjust_volume("set", 55)
+        self.assertTrue(ok_mute)
+        self.assertEqual(msg_mute, "Muted audio.")
+        self.assertTrue(ok_unmute)
+        self.assertEqual(msg_unmute, "Unmuted audio.")
+        self.assertTrue(ok_set)
+        self.assertEqual(msg_set, "Set volume to 55%.")
+        self.assertAlmostEqual(scalars[0], 0.55, places=4)
+        self.assertEqual(mutes, [True, False])
+
+        # Fallback to VK_VOLUME_MUTE when CoreAudio endpoint raises OSError
+        failing_backend = Win32SystemActionBackend(
+            user32=_FakeUser32(),
+            audio_endpoint=_FailingAudioEndpoint(),
+        )
+        ok_fb_mute, msg_fb_mute = failing_backend.set_mute(True)
+        self.assertTrue(ok_fb_mute)
+        self.assertEqual(msg_fb_mute, "Toggled audio mute.")
+        self.assertFalse(failing_backend.adjust_volume("set", 40)[0])
 
         expected_vks = [
             (Win32SystemActionBackend.VK_VOLUME_UP, 0),

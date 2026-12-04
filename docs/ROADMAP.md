@@ -13,15 +13,15 @@ Phase 1: Local Voice Engine & Wake Word (Complete)
    │
 Stage 2: Router, Reflex Engine & Voiced Loop (Complete)
    │
-Stage 3: Resident LLM Brain & Conversational Routing (Next)
+Stage 3: Hybrid LLM Brain, Tool Calling & Windows Controls (Complete)
    │
-Phase 4: Tool System & Automation
+Stage 4: Tauri/React HUD + MediaPipe Hand Gestures (Next)
    │
 Phase 5: Memory & Context
    │
-Phase 6: Futuristic HUD (React + Tauri)
+Phase 6: Expanded Automation & Research Workers
    │
-Phase 7: Gestures & Vision
+Phase 7: Vision-Language Screen Intelligence
    │
 Phase 8: Device & Mobile Ecosystem (Includes Multi-Device LiveKit Transport)
 ```
@@ -59,25 +59,21 @@ Phase 8: Device & Mobile Ecosystem (Includes Multi-Device LiveKit Transport)
 
 ---
 
-## Stage 3: Resident LLM Brain & Conversational Routing (Next)
+## Stage 3: Hybrid LLM Brain, Tool Calling & Windows Controls (Complete)
+- [x] Zero-dependency `HybridLLMBrain` (`OllamaLLM` local `/api/chat` + `CloudOpenAILLM` `/chat/completions`) with ordered failover, secret masking, and bounded rolling history (`core/llm/`).
+- [x] BOM-safe stdlib `.env` loader (`utf-8-sig`) and Cloudflare-friendly HTTP headers (`User-Agent`, `Accept`).
+- [x] Allowlisted LLM function/tool calling (`ALLOWLISTED_TOOL_SCHEMAS`, `AllowlistedToolExecutor`, `max_tool_rounds=2`, destructive `window.close` excluded).
+- [x] Real Windows desktop controls (`Win32SystemActionBackend`): allowlisted `open_app` (`shell=False`), media-key relative volume, and `ctypes` COM `IAudioEndpointVolume` exact `0–100%` volume & mute.
+- [x] Live-test polish: `DWMWA_CLOAKED` & overlay window filtering, concise spoken window confirmations, and STT double-percent math handling (`"20% of 150%"`).
 
 ---
 
-## Phase 3: AI Model Routing & Reasoning
-- [ ] Design unified LLM abstraction interface.
-- [ ] Local model integration (Ollama / vLLM / llama.cpp).
-- [ ] Cloud model integration (Google Gemini / Anthropic Claude / OpenAI GPT).
-- [ ] Dynamic fallback routing (Local -> Cloud -> Cached error response).
-- [ ] Contextual prompt engineering for academic study, math problem solving, and coding.
-
----
-
-## Phase 4: Tool System & Automation
-- [ ] Tool registry and execution sandbox.
-- [ ] Windows desktop automation (PowerShell wrappers, window positioning, keystroke generation).
-- [ ] Automated web research worker (search queries, content extraction, citation summarization).
-- [ ] Python code execution sandbox for mathematical problem solving and scripting.
-- [ ] Study assistant workflows (flashcard generator, concept explainer, semester exam planner).
+## Stage 4: Tauri/React HUD & MediaPipe Hand Gestures (Next)
+- [ ] Initialize TypeScript + React frontend application inside a lightweight Tauri desktop shell.
+- [ ] Cybernetic telemetry HUD widgets (CPU/RAM metrics, pipeline state, active LLM provider/latency, live transcript/response stream).
+- [ ] WebSocket / local IPC bridge connecting the Tauri HUD with Python VICTOR core.
+- [ ] MediaPipe real-time webcam hand tracking and gesture-to-reflex mapping (volume swipe, mute/pause fist, confirm/cancel).
+- [ ] Optional wake-word `hey_victor.onnx` v3 retrain and upgraded local neural TTS (Piper/Kokoro) alongside CUDA cuBLAS setup.
 
 ---
 
@@ -90,18 +86,14 @@ Phase 8: Device & Mobile Ecosystem (Includes Multi-Device LiveKit Transport)
 
 ---
 
-## Phase 6: Futuristic HUD
-- [ ] Initialize TypeScript + React frontend application.
-- [ ] Package desktop client with Tauri shell for low-overhead performance.
-- [ ] Real-time audio waveform and visualizer components.
-- [ ] Cybernetic telemetry HUD widgets (CPU/RAM metrics, active model status, response latency).
-- [ ] WebSocket / IPC communication bridge connecting Tauri UI with Python core.
+## Phase 6: Expanded Automation & Research Workers
+- [ ] Automated web research worker (search queries, content extraction, citation summarization).
+- [ ] Python code execution sandbox for mathematical problem solving and scripting.
+- [ ] Study assistant workflows (flashcard generator, concept explainer, semester exam planner).
 
 ---
 
-## Phase 7: Gestures & Vision
-- [ ] MediaPipe integration for real-time webcam hand tracking and gesture recognition.
-- [ ] Gesture-based command mapping (e.g., swipe for volume, fist to pause/mute).
+## Phase 7: Vision-Language Screen Intelligence
 - [ ] Desktop screen capture and OCR utility.
 - [ ] Vision-language model integration for troubleshooting on-screen errors and diagrams.
 

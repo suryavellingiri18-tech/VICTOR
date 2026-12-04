@@ -180,15 +180,21 @@ ALLOWLISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "type": "function",
         "function": {
             "name": "adjust_volume",
-            "description": "Raise or lower system audio volume.",
+            "description": "Raise, lower, or set system audio volume (0-100%).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["up", "down"],
-                        "description": "Relative volume direction: 'up' or 'down'.",
-                    }
+                        "enum": ["up", "down", "set"],
+                        "description": "Volume action: 'up', 'down', or 'set' (with 'level').",
+                    },
+                    "level": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "Target volume percentage (0-100) when action is 'set'.",
+                    },
                 },
                 "required": ["action"],
             },
@@ -304,13 +310,33 @@ class AllowlistedToolExecutor:
 
         if name == "adjust_volume":
             action = str(args.get("action", "")).strip().lower()
-            if action not in ("up", "down"):
-                return {
-                    "ok": False,
-                    "tool": name,
-                    "error": "Only relative 'up' or 'down' volume actions are supported.",
-                }
-            return self._from_reflex(name, self.system_handler.handle("audio.volume", {"action": action}))
+            if action in ("up", "down"):
+                return self._from_reflex(name, self.system_handler.handle("audio.volume", {"action": action}))
+            if action == "set":
+                raw_level = args.get("level")
+                if raw_level is None or isinstance(raw_level, bool):
+                    return {
+                        "ok": False,
+                        "tool": name,
+                        "error": "Parameter 'level' (integer 0-100) is required when action is 'set'.",
+                    }
+                try:
+                    level = max(0, min(100, int(raw_level)))
+                except (TypeError, ValueError):
+                    return {
+                        "ok": False,
+                        "tool": name,
+                        "error": "Parameter 'level' must be an integer between 0 and 100.",
+                    }
+                return self._from_reflex(
+                    name,
+                    self.system_handler.handle("audio.volume", {"action": "set", "level": level}),
+                )
+            return {
+                "ok": False,
+                "tool": name,
+                "error": "Parameter 'action' must be 'up', 'down', or 'set'.",
+            }
 
         if name == "mute_audio":
             mute = bool(args.get("mute", True))

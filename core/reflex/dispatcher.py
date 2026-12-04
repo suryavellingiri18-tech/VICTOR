@@ -1,0 +1,177 @@
+"""VICTOR — Deterministic Reflex Dispatcher.
+
+Stage 2A: Coordinates execution of RouteResult objects across math, system,
+and window reflexes, managing explicit confirmation state for destructive actions.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+from typing import Callable
+
+from core.reflex.contracts import ReflexResult
+from core.reflex.math_eval import SafeMathEvaluator
+from core.reflex.system_reflex import SystemReflexHandler
+from core.reflex.window_control import WindowControlHandler
+from core.router.contracts import RouteResult, RouteType
+
+
+@dataclass(frozen=True)
+class _PendingClose:
+    hwnd: int
+    title: str
+    expires_at_mono: float
+
+
+class ReflexDispatcher:
+    """Dispatches RouteResult outputs cleanly with sub-millisecond reflex latency."""
+
+    def __init__(
+        self,
+        math_evaluator: SafeMathEvaluator | None = None,
+        system_handler: SystemReflexHandler | None = None,
+        window_handler: WindowControlHandler | None = None,
+        confirmation_ttl_s: float = 30.0,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.math_evaluator = math_evaluator or SafeMathEvaluator()
+        self.system_handler = system_handler or SystemReflexHandler()
+        self.window_handler = window_handler or WindowControlHandler()
+        self.confirmation_ttl_s = confirmation_ttl_s
+        self._clock = clock_fn or time.perf_counter
+        self._pending_close: _PendingClose | None = None
+
+    @property
+    def has_pending_confirmation(self) -> bool:
+        """Return True if an unexpired destructive action awaits user confirmation."""
+        if self._pending_close is None:
+            return False
+        if self._clock() > self._pending_close.expires_at_mono:
+            self._pending_close = None
+            return False
+        return True
+
+    def clear_pending_confirmation(self) -> None:
+        """Clear any pending confirmation state."""
+        self._pending_close = None
+
+    def dispatch(self, route_result: RouteResult) -> ReflexResult:
+        """Dispatch a classified RouteResult and measure handler latency."""
+        t0 = self._clock()
+        result = self._dispatch_inner(route_result, t0)
+        latency_ms = round(max(0.0, (self._clock() - t0) * 1000.0), 4)
+        return ReflexResult(
+            handled=result.handled,
+            intent=result.intent,
+            response_text=result.response_text,
+            data=result.data,
+            requires_confirmation=result.requires_confirmation,
+            latency_ms=latency_ms,
+            error=result.error,
+        )
+
+    def _dispatch_inner(self, route_result: RouteResult, now_mono: float) -> ReflexResult:
+        if route_result.route == RouteType.ERROR:
+            self._pending_close = None
+            msg = route_result.error or "Invalid request."
+            return ReflexResult(
+                handled=False,
+                intent=route_result.intent,
+                response_text=f"Error: {msg}",
+                error=msg,
+            )
+
+        if route_result.route == RouteType.AMBIGUOUS:
+            self._pending_close = None
+            prompt = str(route_result.args.get("prompt", "Could you clarify what you want me to do?"))
+            return ReflexResult(
+                handled=False,
+                intent=route_result.intent,
+                response_text=prompt,
+                data=dict(route_result.args),
+            )
+
+        if route_result.route == RouteType.CONVERSATION:
+            self._pending_close = None
+            return ReflexResult(
+                handled=False,
+                intent=route_result.intent,
+                response_text=(
+                    "[Stage 3 LLM Stub] Conversational routing matched. "
+                    "Local/cloud AI reasoning is planned for Stage 3."
+                ),
+                data=dict(route_result.args),
+            )
+
+        intent = route_result.intent
+
+        # Handle confirmation responses against active pending close
+        if intent == "confirm.yes":
+            if not self.has_pending_confirmation or self._pending_close is None:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="There is no pending action to confirm.",
+                )
+            pending = self._pending_close
+            self._pending_close = None
+            return self.window_handler.execute_confirmed_close(pending.hwnd, pending.title)
+
+        if intent == "confirm.no":
+            if self.has_pending_confirmation and self._pending_close is not None:
+                title = self._pending_close.title
+                self._pending_close = None
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=f"Cancelled closing '{title}'.",
+                )
+            self._pending_close = None
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text="Cancelled.",
+            )
+
+        # Any new non-confirmation reflex clears stale pending confirmation
+        self._pending_close = None
+
+        if intent == "math.evaluate":
+            expr = str(route_result.args.get("expression", route_result.normalized_text))
+            try:
+                value = self.math_evaluator.evaluate(expr)
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=f"The result is {value}.",
+                    data={"expression": expr, "value": value},
+                )
+            except ValueError as exc:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text=f"Math error: {exc}",
+                    data={"expression": expr},
+                    error=str(exc),
+                )
+
+        if intent.startswith(("system.", "app.", "audio.")):
+            return self.system_handler.handle(intent, route_result.args)
+
+        if intent.startswith("window."):
+            res = self.window_handler.handle(intent, route_result.args)
+            if res.requires_confirmation and "hwnd" in res.data and "title" in res.data:
+                self._pending_close = _PendingClose(
+                    hwnd=int(res.data["hwnd"]),
+                    title=str(res.data["title"]),
+                    expires_at_mono=now_mono + self.confirmation_ttl_s,
+                )
+            return res
+
+        return ReflexResult(
+            handled=False,
+            intent=intent,
+            response_text=f"No reflex handler registered for '{intent}'.",
+            error=f"Unhandled intent: {intent}",
+        )

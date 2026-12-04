@@ -1,0 +1,466 @@
+"""VICTOR — Windows Window Takeover & Control Subsystem.
+
+Stage 2A: Deterministic window listing, focusing, minimizing, maximizing,
+restoring, left/right snapping, and confirmation-gated closing behind a
+clean WindowBackend interface (Win32WindowBackend + MockWindowBackend).
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import ctypes
+from dataclasses import dataclass
+import sys
+from typing import Any
+
+from core.reflex.contracts import ReflexResult
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    """Immutable metadata describing a top-level desktop window."""
+
+    hwnd: int
+    title: str
+    is_minimized: bool = False
+    is_maximized: bool = False
+
+
+class WindowBackend(ABC):
+    """Abstract interface for desktop window management."""
+
+    @abstractmethod
+    def list_windows(self) -> list[WindowInfo]:
+        """Return visible top-level titled windows."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def focus_window(self, hwnd: int) -> bool:
+        """Restore if minimized and bring target window to foreground."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def minimize_window(self, hwnd: int) -> bool:
+        """Minimize target window."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def maximize_window(self, hwnd: int) -> bool:
+        """Maximize target window."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def restore_window(self, hwnd: int) -> bool:
+        """Restore target window from minimized/maximized state."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def snap_window(self, hwnd: int, direction: str) -> bool:
+        """Snap target window to 'left' or 'right' half of its active monitor work area."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def close_window(self, hwnd: int) -> bool:
+        """Request graceful closure of target window (WM_CLOSE)."""
+        raise NotImplementedError
+
+
+class Win32WindowBackend(WindowBackend):
+    """Production Win32 window control backend via ctypes.windll.user32."""
+
+    SW_MAXIMIZE = 3
+    SW_SHOW = 5
+    SW_MINIMIZE = 6
+    SW_RESTORE = 9
+    WM_CLOSE = 0x0010
+    MONITOR_DEFAULTTONEAREST = 2
+    SWP_NOZORDER = 0x0004
+    SWP_SHOWWINDOW = 0x0040
+
+    def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("Win32WindowBackend is only supported on Windows.")
+        self._user32 = ctypes.windll.user32
+
+    def list_windows(self) -> list[WindowInfo]:
+        windows: list[WindowInfo] = []
+        enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            if not self._user32.IsWindowVisible(hwnd):
+                return True
+            length = self._user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            self._user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if not title or title == "Program Manager":
+                return True
+            windows.append(
+                WindowInfo(
+                    hwnd=int(hwnd),
+                    title=title,
+                    is_minimized=bool(self._user32.IsIconic(hwnd)),
+                    is_maximized=bool(self._user32.IsZoomed(hwnd)),
+                )
+            )
+            return True
+
+        cb = enum_proc_type(_callback)
+        self._user32.EnumWindows(cb, 0)
+        return windows
+
+    def focus_window(self, hwnd: int) -> bool:
+        if not self._user32.IsWindow(hwnd):
+            return False
+        if self._user32.IsIconic(hwnd):
+            self._user32.ShowWindow(hwnd, self.SW_RESTORE)
+        ok = bool(self._user32.SetForegroundWindow(hwnd))
+        if not ok:
+            self._user32.ShowWindow(hwnd, self.SW_SHOW)
+            self._user32.BringWindowToTop(hwnd)
+            ok = bool(self._user32.SetForegroundWindow(hwnd))
+        return ok
+
+    def minimize_window(self, hwnd: int) -> bool:
+        if not self._user32.IsWindow(hwnd):
+            return False
+        self._user32.ShowWindow(hwnd, self.SW_MINIMIZE)
+        return True
+
+    def maximize_window(self, hwnd: int) -> bool:
+        if not self._user32.IsWindow(hwnd):
+            return False
+        self._user32.ShowWindow(hwnd, self.SW_MAXIMIZE)
+        return True
+
+    def restore_window(self, hwnd: int) -> bool:
+        if not self._user32.IsWindow(hwnd):
+            return False
+        self._user32.ShowWindow(hwnd, self.SW_RESTORE)
+        return True
+
+    def snap_window(self, hwnd: int, direction: str) -> bool:
+        if direction not in ("left", "right"):
+            raise ValueError(f"Unsupported snap direction: {direction}")
+        if not self._user32.IsWindow(hwnd):
+            return False
+
+        from ctypes import wintypes
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        hmon = self._user32.MonitorFromWindow(hwnd, self.MONITOR_DEFAULTTONEAREST)
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not self._user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return False
+
+        work = info.rcWork
+        total_w = work.right - work.left
+        total_h = work.bottom - work.top
+        half_w = total_w // 2
+        x = work.left if direction == "left" else work.left + half_w
+
+        self._user32.ShowWindow(hwnd, self.SW_RESTORE)
+        return bool(
+            self._user32.SetWindowPos(
+                hwnd,
+                0,
+                x,
+                work.top,
+                half_w,
+                total_h,
+                self.SWP_NOZORDER | self.SWP_SHOWWINDOW,
+            )
+        )
+
+    def close_window(self, hwnd: int) -> bool:
+        if not self._user32.IsWindow(hwnd):
+            return False
+        return bool(self._user32.PostMessageW(hwnd, self.WM_CLOSE, 0, 0))
+
+
+class MockWindowBackend(WindowBackend):
+    """Deterministic in-memory window backend for unit and integration testing."""
+
+    def __init__(self, windows: list[WindowInfo] | None = None) -> None:
+        self.windows: dict[int, WindowInfo] = {}
+        for w in windows or [
+            WindowInfo(hwnd=101, title="Google Chrome"),
+            WindowInfo(hwnd=102, title="Visual Studio Code"),
+            WindowInfo(hwnd=103, title="Untitled - Notepad"),
+            WindowInfo(hwnd=104, title="Windows PowerShell"),
+        ]:
+            self.windows[w.hwnd] = w
+        self.focused_hwnd: int | None = None
+        self.snapped: dict[int, str] = {}
+        self.actions: list[tuple[str, int, Any]] = []
+
+    def list_windows(self) -> list[WindowInfo]:
+        return list(self.windows.values())
+
+    def focus_window(self, hwnd: int) -> bool:
+        if hwnd not in self.windows:
+            return False
+        w = self.windows[hwnd]
+        self.windows[hwnd] = WindowInfo(
+            hwnd=w.hwnd, title=w.title, is_minimized=False, is_maximized=w.is_maximized
+        )
+        self.focused_hwnd = hwnd
+        self.actions.append(("focus", hwnd, None))
+        return True
+
+    def minimize_window(self, hwnd: int) -> bool:
+        if hwnd not in self.windows:
+            return False
+        w = self.windows[hwnd]
+        self.windows[hwnd] = WindowInfo(
+            hwnd=w.hwnd, title=w.title, is_minimized=True, is_maximized=False
+        )
+        self.actions.append(("minimize", hwnd, None))
+        return True
+
+    def maximize_window(self, hwnd: int) -> bool:
+        if hwnd not in self.windows:
+            return False
+        w = self.windows[hwnd]
+        self.windows[hwnd] = WindowInfo(
+            hwnd=w.hwnd, title=w.title, is_minimized=False, is_maximized=True
+        )
+        self.actions.append(("maximize", hwnd, None))
+        return True
+
+    def restore_window(self, hwnd: int) -> bool:
+        if hwnd not in self.windows:
+            return False
+        w = self.windows[hwnd]
+        self.windows[hwnd] = WindowInfo(
+            hwnd=w.hwnd, title=w.title, is_minimized=False, is_maximized=False
+        )
+        self.actions.append(("restore", hwnd, None))
+        return True
+
+    def snap_window(self, hwnd: int, direction: str) -> bool:
+        if direction not in ("left", "right"):
+            raise ValueError(f"Unsupported snap direction: {direction}")
+        if hwnd not in self.windows:
+            return False
+        self.snapped[hwnd] = direction
+        self.actions.append(("snap", hwnd, direction))
+        return True
+
+    def close_window(self, hwnd: int) -> bool:
+        if hwnd not in self.windows:
+            return False
+        del self.windows[hwnd]
+        self.actions.append(("close", hwnd, None))
+        return True
+
+
+def create_default_window_backend() -> WindowBackend:
+    """Return Win32WindowBackend on Windows, or empty MockWindowBackend elsewhere."""
+    if sys.platform == "win32":
+        return Win32WindowBackend()
+    return MockWindowBackend(windows=[])
+
+
+class WindowControlHandler:
+    """Deterministic window-action dispatcher with ambiguity checks and close confirmation."""
+
+    _ALIASES: dict[str, tuple[str, ...]] = {
+        "vscode": ("visual studio code", "code"),
+        "vs code": ("visual studio code", "code"),
+        "code": ("visual studio code",),
+        "browser": ("chrome", "edge", "firefox", "brave"),
+        "terminal": ("powershell", "windows terminal", "cmd", "command prompt"),
+    }
+
+    def __init__(self, backend: WindowBackend | None = None) -> None:
+        self.backend = backend or create_default_window_backend()
+
+    def _find_matches(self, query: str) -> list[WindowInfo]:
+        needle = query.strip().lower()
+        if not needle:
+            return []
+
+        windows = self.backend.list_windows()
+        exact = [w for w in windows if w.title.lower() == needle]
+        if exact:
+            return exact
+
+        search_terms = (needle,) + self._ALIASES.get(needle, ())
+        matches: list[WindowInfo] = []
+        seen: set[int] = set()
+        for term in search_terms:
+            for win in windows:
+                if win.hwnd not in seen and term in win.title.lower():
+                    matches.append(win)
+                    seen.add(win.hwnd)
+        return matches
+
+    def _resolve_unique_target(self, intent: str, target: str) -> tuple[WindowInfo | None, ReflexResult | None]:
+        if not target.strip():
+            return None, ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text="Please specify which window title to target.",
+                error="Empty window target.",
+            )
+
+        matches = self._find_matches(target)
+        if not matches:
+            return None, ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text=f"No open window matched '{target}'.",
+                data={"target": target, "matches": []},
+                error=f"Window not found: {target}",
+            )
+
+        if len(matches) > 1:
+            titles = [m.title for m in matches[:5]]
+            return None, ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text=f"Multiple windows match '{target}': {', '.join(titles)}. Which one?",
+                data={"target": target, "matches": titles},
+                error="Ambiguous window target.",
+            )
+
+        return matches[0], None
+
+    def handle(self, intent: str, args: dict[str, Any]) -> ReflexResult:
+        """Execute a window reflex or return a confirmation request for destructive close."""
+        if intent == "window.list":
+            windows = self.backend.list_windows()
+            titles = [w.title for w in windows]
+            if not titles:
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text="No visible open windows found.",
+                    data={"count": 0, "windows": []},
+                )
+            preview = "; ".join(titles[:10])
+            suffix = f" (and {len(titles) - 10} more)" if len(titles) > 10 else ""
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"Open windows ({len(titles)}): {preview}{suffix}.",
+                data={
+                    "count": len(titles),
+                    "windows": [{"hwnd": w.hwnd, "title": w.title} for w in windows],
+                },
+            )
+
+        target = str(args.get("target", "")).strip()
+        win, err_res = self._resolve_unique_target(intent, target)
+        if err_res is not None or win is None:
+            return err_res  # type: ignore[return-value]
+
+        if intent == "window.focus":
+            ok = self.backend.focus_window(win.hwnd)
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=f"Focused '{win.title}'." if ok else f"Could not focus '{win.title}'.",
+                data={"hwnd": win.hwnd, "title": win.title},
+                error=None if ok else "focus_window failed",
+            )
+
+        if intent == "window.minimize":
+            ok = self.backend.minimize_window(win.hwnd)
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=f"Minimized '{win.title}'." if ok else f"Could not minimize '{win.title}'.",
+                data={"hwnd": win.hwnd, "title": win.title},
+                error=None if ok else "minimize_window failed",
+            )
+
+        if intent == "window.maximize":
+            ok = self.backend.maximize_window(win.hwnd)
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=f"Maximized '{win.title}'." if ok else f"Could not maximize '{win.title}'.",
+                data={"hwnd": win.hwnd, "title": win.title},
+                error=None if ok else "maximize_window failed",
+            )
+
+        if intent == "window.restore":
+            ok = self.backend.restore_window(win.hwnd)
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=f"Restored '{win.title}'." if ok else f"Could not restore '{win.title}'.",
+                data={"hwnd": win.hwnd, "title": win.title},
+                error=None if ok else "restore_window failed",
+            )
+
+        if intent == "window.snap":
+            direction = str(args.get("direction", "")).lower()
+            if direction not in ("left", "right"):
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="Please specify whether to snap left or right.",
+                    error=f"Invalid snap direction: {direction}",
+                )
+            ok = self.backend.snap_window(win.hwnd, direction)
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=(
+                    f"Snapped '{win.title}' to the {direction}."
+                    if ok
+                    else f"Could not snap '{win.title}'."
+                ),
+                data={"hwnd": win.hwnd, "title": win.title, "direction": direction},
+                error=None if ok else "snap_window failed",
+            )
+
+        if intent == "window.close":
+            confirmed = bool(args.get("confirmed", False))
+            if not confirmed:
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=f"Confirm closing window '{win.title}'? Reply 'yes' or 'no'.",
+                    data={"hwnd": win.hwnd, "title": win.title, "pending_action": "window.close"},
+                    requires_confirmation=True,
+                )
+            ok = self.backend.close_window(win.hwnd)
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=f"Closed '{win.title}'." if ok else f"Could not close '{win.title}'.",
+                data={"hwnd": win.hwnd, "title": win.title},
+                error=None if ok else "close_window failed",
+            )
+
+        return ReflexResult(
+            handled=False,
+            intent=intent,
+            response_text=f"Unsupported window intent: {intent}",
+            error=f"Unsupported window intent: {intent}",
+        )
+
+    def execute_confirmed_close(self, hwnd: int, title: str) -> ReflexResult:
+        """Execute a previously confirmed window close operation."""
+        ok = self.backend.close_window(hwnd)
+        return ReflexResult(
+            handled=ok,
+            intent="window.close",
+            response_text=f"Closed '{title}'." if ok else f"Could not close '{title}' (it may have already closed).",
+            data={"hwnd": hwnd, "title": title},
+            error=None if ok else "close_window failed",
+        )

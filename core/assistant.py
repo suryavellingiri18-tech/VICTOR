@@ -81,11 +81,19 @@ class VictorAssistant:
         tts_config: TTSConfig | None = None,
         on_turn: Callable[[TurnMetrics, RouteResult, ReflexResult], None] | None = None,
         event_bus: EventBus | None = None,
+        memory_store: Any | None = None,
     ) -> None:
         self.config = pipeline_config or (pipeline.config if pipeline is not None else VoicePipelineConfig())
         self.tts_config = tts_config or self.config.tts
         self.router = router or IntentRouter()
-        self.dispatcher = dispatcher or ReflexDispatcher(llm=llm, voice_mode=True)
+        self.dispatcher = dispatcher or ReflexDispatcher(llm=llm, voice_mode=True, memory_store=memory_store)
+        self.memory_store = (
+            memory_store
+            if memory_store is not None
+            else getattr(self.dispatcher, "memory_store", None)
+        )
+        if self.memory_store is not None and getattr(self.dispatcher, "memory_store", None) is None:
+            self.dispatcher.memory_store = self.memory_store
         self.tts: BaseTTS = tts or WindowsSapiTTS(config=self.tts_config)
         self.on_turn = on_turn
         self.event_bus = event_bus
@@ -111,6 +119,24 @@ class VictorAssistant:
             bus.emit(EventType.TOOL_CALLED, dict(tool_info))
 
         self.dispatcher.on_tool_call = _on_tool
+
+        if self.memory_store is not None:
+            mem_store = self.memory_store
+            prev_mem_cb = getattr(self.dispatcher, "on_memory_change", None)
+            prev_task_cb = getattr(self.dispatcher, "on_tasks_change", None)
+
+            def _on_mem() -> None:
+                if prev_mem_cb is not None:
+                    prev_mem_cb()
+                bus.emit(EventType.MEMORY_UPDATED, {"facts": mem_store.list_facts(limit=50)})
+
+            def _on_tasks() -> None:
+                if prev_task_cb is not None:
+                    prev_task_cb()
+                bus.emit(EventType.TASKS_UPDATED, {"tasks": mem_store.list_tasks(limit=50)})
+
+            self.dispatcher.on_memory_change = _on_mem
+            self.dispatcher.on_tasks_change = _on_tasks
 
         prev_on_error = self.pipeline.on_error
 
@@ -269,6 +295,26 @@ class VictorAssistant:
                         "message": reflex_res.error or response,
                     },
                 )
+
+        if self.memory_store is not None and not getattr(self.memory_store, "closed", False):
+            try:
+                data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
+                raw_tools = data_dict.get("tool_results")
+                tools_seq = raw_tools if isinstance(raw_tools, (list, tuple)) else None
+                self.memory_store.log_turn(
+                    text,
+                    response,
+                    route=route_res.route.value,
+                    latency_ms=round(reflex_res.latency_ms, 2),
+                    tools=tools_seq,
+                )
+                if self.event_bus is not None:
+                    self.event_bus.emit(
+                        EventType.HISTORY_UPDATED,
+                        {"turns": self.memory_store.list_turns(limit=30)},
+                    )
+            except Exception as mem_err:
+                logger.warning("[VictorAssistant] Failed to persist turn in MemoryStore: %s", mem_err)
 
         # 3. Half-Duplex TTS Output with echo/self-trigger guard + markdown sanitization
         tts_ms = 0.0

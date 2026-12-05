@@ -48,6 +48,9 @@ class ReflexDispatcher:
         app_launch_wait_s: float = 1.5,
         clock_fn: Callable[[], float] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+        memory_store: Any | None = None,
+        on_memory_change: Callable[[], None] | None = None,
+        on_tasks_change: Callable[[], None] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -56,6 +59,9 @@ class ReflexDispatcher:
         self.voice_mode = voice_mode
         self.confirmation_ttl_s = confirmation_ttl_s
         self._clock = clock_fn or time.perf_counter
+        self.memory_store = memory_store
+        self.on_memory_change = on_memory_change
+        self.on_tasks_change = on_tasks_change
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
         self._tool_executor = AllowlistedToolExecutor(
@@ -152,17 +158,27 @@ class ReflexDispatcher:
             supports_tools = (
                 "tools" in ask_params and "tool_executor" in ask_params
             ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
+            supports_memory = (
+                "memory_context" in ask_params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
+            )
+            memory_context = ""
+            if self.memory_store is not None and supports_memory:
+                memory_context = self.memory_store.build_context_snippet(query, max_chars=600)
 
+            ask_kwargs: dict[str, Any] = {"voice_mode": self.voice_mode}
             if supports_tools:
-                llm_resp = self.llm.ask(
-                    query,
-                    voice_mode=self.voice_mode,
-                    tools=ALLOWLISTED_TOOL_SCHEMAS,
-                    tool_executor=self._tool_executor,
-                    max_tool_rounds=2,
+                ask_kwargs.update(
+                    {
+                        "tools": ALLOWLISTED_TOOL_SCHEMAS,
+                        "tool_executor": self._tool_executor,
+                        "max_tool_rounds": 2,
+                    }
                 )
-            else:
-                llm_resp = self.llm.ask(query, voice_mode=self.voice_mode)
+            if supports_memory and memory_context:
+                ask_kwargs["memory_context"] = memory_context
+
+            llm_resp = self.llm.ask(query, **ask_kwargs)
 
             tool_results = getattr(llm_resp, "tool_results", ())
             data = {
@@ -276,6 +292,12 @@ class ReflexDispatcher:
                     error=str(exc),
                 )
 
+        if intent.startswith("memory."):
+            return self._handle_memory_intent(intent, route_result.args)
+
+        if intent.startswith("task."):
+            return self._handle_task_intent(intent, route_result.args)
+
         if intent.startswith(("system.", "app.", "audio.")):
             return self.system_handler.handle(intent, route_result.args)
 
@@ -310,4 +332,194 @@ class ReflexDispatcher:
             intent=intent,
             response_text=f"No reflex handler registered for '{intent}'.",
             error=f"Unhandled intent: {intent}",
+        )
+
+    def _notify_memory_change(self) -> None:
+        if self.on_memory_change is not None:
+            try:
+                self.on_memory_change()
+            except Exception:
+                pass
+
+    def _notify_tasks_change(self) -> None:
+        if self.on_tasks_change is not None:
+            try:
+                self.on_tasks_change()
+            except Exception:
+                pass
+
+    def _handle_memory_intent(self, intent: str, args: dict[str, Any]) -> ReflexResult:
+        if self.memory_store is None:
+            return ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text="Persistent memory store is not connected.",
+                error="MemoryStore unavailable.",
+            )
+
+        if intent == "memory.save":
+            key = str(args.get("key", "")).strip()
+            value = str(args.get("value", "")).strip()
+            category = str(args.get("category", "general")).strip() or "general"
+            if not key or not value:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="What would you like me to remember?",
+                    error="Empty fact key or value.",
+                )
+            fact = self.memory_store.save_fact(key, value, category=category)
+            self._notify_memory_change()
+            reply = (
+                f"Remembered: {fact['key']} is {fact['value']}."
+                if args.get("explicit_kv")
+                else f"Got it — I'll remember: {fact['value']}."
+            )
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=reply,
+                data={"fact": fact},
+            )
+
+        if intent == "memory.recall":
+            query = str(args.get("query", "")).strip()
+            facts = self.memory_store.search_facts(query, limit=12)
+            if not facts:
+                msg = (
+                    f"I don't have any saved memories matching '{query}'."
+                    if query
+                    else "I don't have any saved memories yet."
+                )
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=msg,
+                    data={"facts": []},
+                )
+            preview = "; ".join(f"{f['key']}: {f['value']}" for f in facts[:5])
+            suffix = f" (+{len(facts) - 5} more)" if len(facts) > 5 else ""
+            prefix = f"About '{query}': " if query else "Saved memory: "
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"{prefix}{preview}{suffix}.",
+                data={"facts": facts},
+            )
+
+        if intent == "memory.forget":
+            topic = str(args.get("topic", "")).strip()
+            if not topic:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="What would you like me to forget?",
+                    error="Empty forget topic.",
+                )
+            deleted = self.memory_store.forget_facts(topic)
+            if deleted > 0:
+                self._notify_memory_change()
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=f"Forgot {deleted} saved item(s) matching '{topic}'.",
+                    data={"deleted": deleted, "topic": topic},
+                )
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"I didn't find any saved memory matching '{topic}'.",
+                data={"deleted": 0, "topic": topic},
+            )
+
+        return ReflexResult(
+            handled=False,
+            intent=intent,
+            response_text=f"Unsupported memory intent: {intent}",
+            error=f"Unsupported intent: {intent}",
+        )
+
+    def _handle_task_intent(self, intent: str, args: dict[str, Any]) -> ReflexResult:
+        if self.memory_store is None:
+            return ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text="Persistent task store is not connected.",
+                error="MemoryStore unavailable.",
+            )
+
+        if intent == "task.add":
+            title = str(args.get("title", "")).strip()
+            due_hint = str(args.get("due_hint", "")).strip()
+            if not title:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="What task would you like me to add?",
+                    error="Empty task title.",
+                )
+            task = self.memory_store.add_task(title, due_hint=due_hint)
+            self._notify_tasks_change()
+            due_suffix = f" ({task['due_hint']})" if task["due_hint"] else ""
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"Added task #{task['id']}: {task['title']}{due_suffix}.",
+                data={"task": task},
+            )
+
+        if intent == "task.list":
+            open_tasks = self.memory_store.list_tasks(status="open", limit=12)
+            if not open_tasks:
+                all_tasks = self.memory_store.list_tasks(limit=5)
+                msg = (
+                    "All saved tasks are completed."
+                    if all_tasks
+                    else "You have no tasks saved."
+                )
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=msg,
+                    data={"tasks": open_tasks},
+                )
+            preview = "; ".join(f"#{t['id']} {t['title']}" for t in open_tasks[:6])
+            suffix = f" (+{len(open_tasks) - 6} more)" if len(open_tasks) > 6 else ""
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"Open tasks: {preview}{suffix}.",
+                data={"tasks": open_tasks},
+            )
+
+        if intent == "task.complete":
+            target = str(args.get("target", "")).strip()
+            if not target:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="Which task would you like me to mark done?",
+                    error="Empty task target.",
+                )
+            task = self.memory_store.complete_task(target)
+            if task is None:
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=f"I couldn't find a task matching '{target}'.",
+                    data={"target": target},
+                )
+            self._notify_tasks_change()
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"Marked task #{task['id']} '{task['title']}' as done.",
+                data={"task": task},
+            )
+
+        return ReflexResult(
+            handled=False,
+            intent=intent,
+            response_text=f"Unsupported task intent: {intent}",
+            error=f"Unsupported intent: {intent}",
         )

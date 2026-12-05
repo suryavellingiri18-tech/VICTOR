@@ -2008,6 +2008,89 @@ input:focus-visible,
   overflow-wrap: anywhere;
 }
 
+.archive-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.archive-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.archive-input:focus-visible {
+  border-color: var(--border-strong);
+}
+
+.archive-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.archive-meta-chip {
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.archive-danger-btn {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.archive-task-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.archive-task-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.archive-task-check.is-done {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.archive-task-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.archive-task-done {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
 /* ---------------- Responsive & Reduced Motion ---------------- */
 @media (max-height: 820px) and (min-width: 1081px) {
   .hud-shell {

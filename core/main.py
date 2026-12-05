@@ -30,6 +30,7 @@ def _dispatch_text_turn_to_bus(
     dispatch_lock: threading.Lock,
     bus: Any | None,
     source: str = "text",
+    memory_store: Any | None = None,
 ) -> tuple[Any, Any]:
     """Classify and dispatch one text turn safely with EventBus updates."""
     from core.events import AssistantState, EventType
@@ -44,8 +45,8 @@ def _dispatch_text_turn_to_bus(
         route_res = router.classify(text)
         reflex_res = dispatcher.dispatch(route_res)
 
+    data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
     if bus is not None:
-        data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
         bus.emit(
             EventType.ASSISTANT_RESPONSE,
             {
@@ -69,6 +70,25 @@ def _dispatch_text_turn_to_bus(
             )
         bus.set_state(AssistantState.IDLE, reason="turn_complete")
 
+    if memory_store is not None and clean and not getattr(memory_store, "closed", False):
+        try:
+            raw_tools = data_dict.get("tool_results")
+            tools_seq = raw_tools if isinstance(raw_tools, (list, tuple)) else None
+            memory_store.log_turn(
+                clean,
+                reflex_res.response_text,
+                route=route_res.route.value,
+                latency_ms=round(reflex_res.latency_ms, 2),
+                tools=tools_seq,
+            )
+            if bus is not None:
+                bus.emit(
+                    EventType.HISTORY_UPDATED,
+                    {"turns": memory_store.list_turns(limit=30)},
+                )
+        except Exception:
+            pass
+
     return route_res, reflex_res
 
 
@@ -88,6 +108,7 @@ class _HudBridgeController:
         telemetry_sampler: Any | None = None,
         vision_engine: Any | None = None,
         vision_enabled: bool = False,
+        memory_store: Any | None = None,
     ) -> None:
         from core.events import EventType, SystemTelemetrySampler, WebSocketEventBridge
         from core.vision import VisionGestureEngine
@@ -101,6 +122,7 @@ class _HudBridgeController:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="VictorHUDCmd")
         self._closing = False
         self._initial_vision_enabled = bool(vision_enabled)
+        self.memory_store = memory_store
         self.sampler = telemetry_sampler or SystemTelemetrySampler(bus)
         self.vision = vision_engine or VisionGestureEngine(bus, on_action=self._handle_gesture_action)
         self.bridge = WebSocketEventBridge(bus, port=ws_port, on_command=self.handle_command)
@@ -113,6 +135,7 @@ class _HudBridgeController:
             self.vision.set_enabled(True)
         else:
             self.bus.emit(self._event_type.VISION_STATE, self.vision.get_state_payload())
+        self._emit_archive_snapshots()
         self._output_fn(f"[WS] HUD bridge listening on ws://{self.bridge.host}:{self.bridge.port}")
 
     def stop(self) -> None:
@@ -266,6 +289,14 @@ class _HudBridgeController:
                 )
             except RuntimeError:
                 pass
+            return
+
+        if name in {"sync_archive", "memory_delete", "memory_clear", "task_add", "task_toggle", "task_delete"}:
+            try:
+                self._executor.submit(self._run_archive_command_safe, name, dict(cmd))
+            except RuntimeError:
+                pass
+            return
 
     def _run_ask_safe(self, text: str) -> None:
         if self._closing or self._on_ask is None:
@@ -376,6 +407,147 @@ class _HudBridgeController:
                 refresh_telemetry=False,
             )
 
+    def _emit_memory_snapshot(self) -> None:
+        if self.memory_store is None or getattr(self.memory_store, "closed", False):
+            return
+        self.bus.emit(
+            self._event_type.MEMORY_UPDATED,
+            {"facts": self.memory_store.list_facts(limit=50)},
+        )
+
+    def _emit_tasks_snapshot(self) -> None:
+        if self.memory_store is None or getattr(self.memory_store, "closed", False):
+            return
+        self.bus.emit(
+            self._event_type.TASKS_UPDATED,
+            {"tasks": self.memory_store.list_tasks(limit=50)},
+        )
+
+    def _emit_history_snapshot(self) -> None:
+        if self.memory_store is None or getattr(self.memory_store, "closed", False):
+            return
+        self.bus.emit(
+            self._event_type.HISTORY_UPDATED,
+            {"turns": self.memory_store.list_turns(limit=30)},
+        )
+
+    def _emit_archive_snapshots(self) -> None:
+        if self.memory_store is None or getattr(self.memory_store, "closed", False):
+            return
+        try:
+            self._emit_memory_snapshot()
+            self._emit_tasks_snapshot()
+            self._emit_history_snapshot()
+        except Exception as exc:
+            self.bus.emit(self._event_type.ERROR, {"source": "memory", "message": str(exc)})
+
+    def _run_archive_command_safe(self, name: str, cmd: dict[str, Any]) -> None:
+        if self._closing:
+            return
+        if self.memory_store is None or getattr(self.memory_store, "closed", False):
+            self.bus.emit(
+                self._event_type.ERROR,
+                {"source": "memory", "message": "Persistent memory store is not available."},
+            )
+            return
+        try:
+            if name == "sync_archive":
+                self._emit_archive_snapshots()
+                return
+
+            if name == "memory_delete":
+                raw_id = cmd.get("id")
+                raw_query = str(cmd.get("query", "")).strip()
+                if raw_id is not None and not isinstance(raw_id, bool):
+                    self.memory_store.delete_fact(int(raw_id))
+                elif raw_query:
+                    self.memory_store.forget_facts(raw_query)
+                else:
+                    self.bus.emit(
+                        self._event_type.ERROR,
+                        {"source": "memory", "message": "memory_delete requires 'id' or 'query'."},
+                    )
+                    return
+                self._emit_memory_snapshot()
+                return
+
+            if name == "memory_clear":
+                self.memory_store.clear_facts()
+                self._emit_memory_snapshot()
+                self.bus.emit(
+                    self._event_type.SYSTEM_NOTICE,
+                    {"source": "memory", "message": "Cleared saved memory facts."},
+                )
+                return
+
+            if name == "task_add":
+                title = str(cmd.get("title", "")).strip()
+                due_hint = str(cmd.get("due_hint", "")).strip()
+                if not title:
+                    self.bus.emit(
+                        self._event_type.ERROR,
+                        {"source": "tasks", "message": "task_add requires non-empty 'title'."},
+                    )
+                    return
+                self.memory_store.add_task(title, due_hint=due_hint)
+                self._emit_tasks_snapshot()
+                return
+
+            if name == "task_toggle":
+                raw_id = cmd.get("id")
+                if raw_id is None or isinstance(raw_id, bool):
+                    self.bus.emit(
+                        self._event_type.ERROR,
+                        {"source": "tasks", "message": "task_toggle requires integer 'id'."},
+                    )
+                    return
+                self.memory_store.toggle_task(int(raw_id))
+                self._emit_tasks_snapshot()
+                return
+
+            if name == "task_delete":
+                raw_id = cmd.get("id")
+                if raw_id is None or isinstance(raw_id, bool):
+                    self.bus.emit(
+                        self._event_type.ERROR,
+                        {"source": "tasks", "message": "task_delete requires integer 'id'."},
+                    )
+                    return
+                self.memory_store.delete_task(int(raw_id))
+                self._emit_tasks_snapshot()
+                return
+        except Exception as exc:
+            self.bus.emit(self._event_type.ERROR, {"source": "memory", "message": str(exc)})
+
+
+def _wire_memory_callbacks(dispatcher: Any, bus: Any | None, memory_store: Any | None) -> None:
+    """Attach MemoryStore to dispatcher and emit EventBus snapshots on mutations."""
+    if memory_store is None:
+        return
+    if getattr(dispatcher, "memory_store", None) is None:
+        dispatcher.memory_store = memory_store
+    if bus is None:
+        return
+    from core.events import EventType
+
+    prev_mem_cb = getattr(dispatcher, "on_memory_change", None)
+    prev_task_cb = getattr(dispatcher, "on_tasks_change", None)
+
+    def _on_mem() -> None:
+        if prev_mem_cb is not None:
+            prev_mem_cb()
+        if not getattr(memory_store, "closed", False):
+            bus.emit(EventType.MEMORY_UPDATED, {"facts": memory_store.list_facts(limit=50)})
+
+    def _on_tasks() -> None:
+        if prev_task_cb is not None:
+            prev_task_cb()
+        if not getattr(memory_store, "closed", False):
+            bus.emit(EventType.TASKS_UPDATED, {"tasks": memory_store.list_tasks(limit=50)})
+
+    dispatcher.on_memory_change = _on_mem
+    dispatcher.on_tasks_change = _on_tasks
+
 
 def get_system_status() -> dict[str, Any]:
     """Retrieve the core system health and environment status.
@@ -408,10 +580,12 @@ def run_text_cli(
     event_bus: Any | None = None,
     telemetry_sampler: Any | None = None,
     vision_enabled: bool = False,
+    memory_store: Any | None = None,
 ) -> int:
     """Run an interactive terminal loop over IntentRouter and ReflexDispatcher."""
     from core.events import AssistantState, EventBus, EventType
     from core.llm import HybridLLMBrain
+    from core.memory import MemoryStore
     from core.reflex import (
         ReflexDispatcher,
         SystemReflexHandler,
@@ -420,19 +594,28 @@ def run_text_cli(
     from core.router import IntentRouter
 
     router = IntentRouter()
+    owns_memory_store = False
+    active_memory_store = memory_store
     if dispatcher is None:
+        if active_memory_store is None:
+            active_memory_store = MemoryStore()
+            owns_memory_store = True
         brain = HybridLLMBrain.from_env()
         system_handler = SystemReflexHandler(action_backend=create_default_system_backend())
         active_dispatcher = ReflexDispatcher(
             system_handler=system_handler,
             llm=brain,
             voice_mode=False,
+            memory_store=active_memory_store,
         )
     else:
         active_dispatcher = dispatcher
+        if active_memory_store is None:
+            active_memory_store = getattr(active_dispatcher, "memory_store", None)
 
     dispatch_lock = threading.Lock()
     bus: EventBus | None = event_bus if event_bus is not None else (EventBus() if bridge_enabled else None)
+    _wire_memory_callbacks(active_dispatcher, bus, active_memory_store)
     hud_ctrl: _HudBridgeController | None = None
 
     if bus is not None:
@@ -454,6 +637,7 @@ def run_text_cli(
                     dispatch_lock=dispatch_lock,
                     bus=bus,
                     source="hud",
+                    memory_store=active_memory_store,
                 )
                 output_fn(
                     f"\n[HUD | {route_res.route.value} | {reflex_res.intent} | "
@@ -484,6 +668,7 @@ def run_text_cli(
                 output_fn=output_fn,
                 telemetry_sampler=telemetry_sampler,
                 vision_enabled=vision_enabled,
+                memory_store=active_memory_store,
             )
             hud_ctrl.start()
         bus.emit(EventType.SYSTEM_NOTICE, {"source": "text_cli", "message": "Text mode ready."})
@@ -508,6 +693,7 @@ def run_text_cli(
                 dispatch_lock=dispatch_lock,
                 bus=bus,
                 source="text",
+                memory_store=active_memory_store,
             )
             output_fn(
                 f"[{route_res.route.value} | {reflex_res.intent} | conf={route_res.confidence:.2f} | "
@@ -518,6 +704,8 @@ def run_text_cli(
             bus.set_state(AssistantState.IDLE, reason="stopped")
         if hud_ctrl is not None:
             hud_ctrl.stop()
+        if owns_memory_store and active_memory_store is not None:
+            active_memory_store.close()
 
     return 0
 
@@ -554,11 +742,13 @@ def run_voice_cli(
     event_bus: Any | None = None,
     telemetry_sampler: Any | None = None,
     vision_enabled: bool = False,
+    memory_store: Any | None = None,
 ) -> int:
     """Run the live voice assistant loop until Ctrl+C with clean shutdown."""
     from core.assistant import TurnMetrics, VictorAssistant
     from core.audio import TTSConfig, VoicePipeline, VoicePipelineConfig, WakeWordConfig
     from core.events import EventBus, EventType
+    from core.memory import MemoryStore
     from core.reflex import ReflexResult
     from core.router import RouteResult
 
@@ -576,6 +766,8 @@ def run_voice_cli(
     if bus is None and bridge_enabled:
         bus = EventBus()
 
+    owns_memory_store = False
+    active_memory_store = memory_store
     if assistant is None:
         from core.llm import HybridLLMBrain
         from core.reflex import (
@@ -584,11 +776,16 @@ def run_voice_cli(
             create_default_system_backend,
         )
 
+        if active_memory_store is None:
+            active_memory_store = MemoryStore()
+            owns_memory_store = True
+
         brain = HybridLLMBrain.from_env()
         live_dispatcher = ReflexDispatcher(
             system_handler=SystemReflexHandler(action_backend=create_default_system_backend()),
             llm=brain,
             voice_mode=True,
+            memory_store=active_memory_store,
         )
         pipeline_cfg = VoicePipelineConfig(
             wake=WakeWordConfig(
@@ -613,9 +810,12 @@ def run_voice_cli(
             tts_config=pipeline_cfg.tts,
             on_turn=_on_turn,
             event_bus=bus,
+            memory_store=active_memory_store,
         )
     else:
         active_assistant = assistant
+        if active_memory_store is None:
+            active_memory_store = getattr(active_assistant, "memory_store", None)
         if active_assistant.on_turn is None:
             active_assistant.on_turn = _on_turn
 
@@ -670,6 +870,7 @@ def run_voice_cli(
             output_fn=output_fn,
             telemetry_sampler=telemetry_sampler,
             vision_enabled=vision_enabled,
+            memory_store=active_memory_store,
         )
         hud_ctrl.start()
 
@@ -696,6 +897,8 @@ def run_voice_cli(
         active_assistant.close()
         if hud_ctrl is not None:
             hud_ctrl.stop()
+        if owns_memory_store and active_memory_store is not None:
+            active_memory_store.close()
 
     return 0
 
@@ -709,10 +912,12 @@ def run_hud_cli(
     sleep_fn: Callable[[float], None] | None = None,
     vision_enabled: bool = False,
     vision_engine: Any | None = None,
+    memory_store: Any | None = None,
 ) -> int:
     """Run headless HUD backend (EventBus + WebSocketEventBridge + Telemetry) without stdin/mic."""
     from core.events import AssistantState, EventBus, EventType
     from core.llm import HybridLLMBrain
+    from core.memory import MemoryStore
     from core.reflex import (
         ReflexDispatcher,
         SystemReflexHandler,
@@ -721,18 +926,27 @@ def run_hud_cli(
     from core.router import IntentRouter
 
     router = IntentRouter()
+    owns_memory_store = False
+    active_memory_store = memory_store
     if dispatcher is None:
+        if active_memory_store is None:
+            active_memory_store = MemoryStore()
+            owns_memory_store = True
         brain = HybridLLMBrain.from_env()
         active_dispatcher = ReflexDispatcher(
             system_handler=SystemReflexHandler(action_backend=create_default_system_backend()),
             llm=brain,
             voice_mode=False,
+            memory_store=active_memory_store,
         )
     else:
         active_dispatcher = dispatcher
+        if active_memory_store is None:
+            active_memory_store = getattr(active_dispatcher, "memory_store", None)
 
     dispatch_lock = threading.Lock()
     bus = event_bus or EventBus()
+    _wire_memory_callbacks(active_dispatcher, bus, active_memory_store)
 
     prev_tool_cb = getattr(active_dispatcher, "on_tool_call", None)
 
@@ -751,6 +965,7 @@ def run_hud_cli(
             dispatch_lock=dispatch_lock,
             bus=bus,
             source="hud",
+            memory_store=active_memory_store,
         )
         output_fn(
             f"[HUD | {route_res.route.value} | {reflex_res.intent} | "
@@ -782,6 +997,7 @@ def run_hud_cli(
         telemetry_sampler=telemetry_sampler,
         vision_engine=vision_engine,
         vision_enabled=vision_enabled,
+        memory_store=active_memory_store,
     )
     output_fn(f"{__app_name__} v{__version__} Headless HUD Mode — Press Ctrl+C to exit.")
     try:
@@ -795,6 +1011,8 @@ def run_hud_cli(
     finally:
         bus.set_state(AssistantState.IDLE, reason="stopped")
         hud_ctrl.stop()
+        if owns_memory_store and active_memory_store is not None:
+            active_memory_store.close()
 
     return 0
 

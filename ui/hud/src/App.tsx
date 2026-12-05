@@ -370,6 +370,14 @@ export function App() {
             feed={bridge.feed}
             notices={bridge.notices}
             recentTools={bridge.recentTools}
+            persistedTurns={bridge.persistedTurns}
+            memoryFacts={bridge.memoryFacts}
+            tasks={bridge.tasks}
+            onMemoryDelete={bridge.sendMemoryDelete}
+            onMemoryClear={bridge.sendMemoryClear}
+            onTaskAdd={bridge.sendTaskAdd}
+            onTaskToggle={bridge.sendTaskToggle}
+            onTaskDelete={bridge.sendTaskDelete}
           />
         </footer>
       </div>

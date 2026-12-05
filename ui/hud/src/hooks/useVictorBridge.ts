@@ -3,6 +3,9 @@ import {
   AssistantState,
   FeedEntry,
   HandLandmarksState,
+  MemoryFact,
+  PersistedTurn,
+  TaskItem,
   TelemetrySnapshot,
   ToolCallChip,
   TurnEntry,
@@ -79,6 +82,9 @@ export interface VictorBridgeHook {
   lastSignalKind: "tool" | "cloud" | null;
   visionState: VisionState;
   handLandmarks: HandLandmarksState;
+  memoryFacts: MemoryFact[];
+  tasks: TaskItem[];
+  persistedTurns: PersistedTurn[];
   seq: number;
   wsUrl: string;
   dismissNotice: (id: string) => void;
@@ -92,6 +98,12 @@ export interface VictorBridgeHook {
   sendQuickLock: () => boolean;
   sendSetVision: (enabled: boolean, showFeed?: boolean) => boolean;
   sendSetVisionFeed: (enabled: boolean) => boolean;
+  sendSyncArchive: () => boolean;
+  sendMemoryDelete: (target: { id?: number; query?: string }) => boolean;
+  sendMemoryClear: () => boolean;
+  sendTaskAdd: (title: string, dueHint?: string) => boolean;
+  sendTaskToggle: (id: number) => boolean;
+  sendTaskDelete: (id: number) => boolean;
 }
 
 export function useVictorBridge(): VictorBridgeHook {
@@ -114,6 +126,9 @@ export function useVictorBridge(): VictorBridgeHook {
   const [lastSignalKind, setLastSignalKind] = useState<"tool" | "cloud" | null>(null);
   const [visionState, setVisionState] = useState<VisionState>(INITIAL_VISION_STATE);
   const [handLandmarks, setHandLandmarks] = useState<HandLandmarksState>(INITIAL_HAND_LANDMARKS);
+  const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [persistedTurns, setPersistedTurns] = useState<PersistedTurn[]>([]);
   const [seq, setSeq] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -380,6 +395,58 @@ export function useVictorBridge(): VictorBridgeHook {
       return;
     }
 
+    if (ev.type === "MEMORY_UPDATED") {
+      const rawFacts = Array.isArray(p.facts) ? p.facts : [];
+      const nextFacts: MemoryFact[] = rawFacts
+        .filter((f): f is Record<string, unknown> => Boolean(f) && typeof f === "object")
+        .map((f) => ({
+          id: typeof f.id === "number" ? f.id : 0,
+          key: typeof f.key === "string" ? f.key : "",
+          value: typeof f.value === "string" ? f.value : "",
+          category: typeof f.category === "string" ? f.category : "general",
+          created_at: typeof f.created_at === "string" ? f.created_at : "",
+          updated_at: typeof f.updated_at === "string" ? f.updated_at : "",
+        }))
+        .filter((f) => f.id > 0 && (f.key !== "" || f.value !== ""));
+      setMemoryFacts(nextFacts);
+      return;
+    }
+
+    if (ev.type === "TASKS_UPDATED") {
+      const rawTasks = Array.isArray(p.tasks) ? p.tasks : [];
+      const nextTasks: TaskItem[] = rawTasks
+        .filter((t): t is Record<string, unknown> => Boolean(t) && typeof t === "object")
+        .map((t) => ({
+          id: typeof t.id === "number" ? t.id : 0,
+          title: typeof t.title === "string" ? t.title : "",
+          status: (t.status === "done" ? "done" : "open") as "open" | "done",
+          due_hint: typeof t.due_hint === "string" ? t.due_hint : "",
+          created_at: typeof t.created_at === "string" ? t.created_at : "",
+          completed_at: typeof t.completed_at === "string" ? t.completed_at : null,
+        }))
+        .filter((t) => t.id > 0 && t.title !== "");
+      setTasks(nextTasks);
+      return;
+    }
+
+    if (ev.type === "HISTORY_UPDATED") {
+      const rawTurns = Array.isArray(p.turns) ? p.turns : [];
+      const nextTurns: PersistedTurn[] = rawTurns
+        .filter((t): t is Record<string, unknown> => Boolean(t) && typeof t === "object")
+        .map((t) => ({
+          id: typeof t.id === "number" ? t.id : 0,
+          user_text: typeof t.user_text === "string" ? t.user_text : "",
+          assistant_text: typeof t.assistant_text === "string" ? t.assistant_text : "",
+          route: typeof t.route === "string" ? t.route : "CONVERSATION",
+          latency_ms: typeof t.latency_ms === "number" ? t.latency_ms : 0,
+          tools_json: typeof t.tools_json === "string" ? t.tools_json : "[]",
+          created_at: typeof t.created_at === "string" ? t.created_at : "",
+        }))
+        .filter((t) => t.id > 0);
+      setPersistedTurns(nextTurns);
+      return;
+    }
+
     if (ev.type === "SYSTEM_NOTICE" && !fromSnapshot) {
       const msg = typeof p.message === "string" ? p.message : "";
       if (!msg) return;
@@ -437,6 +504,11 @@ export function useVictorBridge(): VictorBridgeHook {
         if (unmountedRef.current) return;
         setConnected(true);
         setStateReason("Bridge online");
+        try {
+          ws.send(JSON.stringify({ cmd: "sync_archive" }));
+        } catch {
+          // Ignore sync failure if socket closed immediately
+        }
       });
 
       ws.addEventListener("message", (msg) => {
@@ -564,6 +636,48 @@ export function useVictorBridge(): VictorBridgeHook {
     [sendPayload],
   );
 
+  const sendSyncArchive = useCallback((): boolean => {
+    return sendPayload({ cmd: "sync_archive" });
+  }, [sendPayload]);
+
+  const sendMemoryDelete = useCallback(
+    (target: { id?: number; query?: string }): boolean => {
+      return sendPayload({ cmd: "memory_delete", ...target });
+    },
+    [sendPayload],
+  );
+
+  const sendMemoryClear = useCallback((): boolean => {
+    return sendPayload({ cmd: "memory_clear" });
+  }, [sendPayload]);
+
+  const sendTaskAdd = useCallback(
+    (title: string, dueHint?: string): boolean => {
+      const clean = title.trim();
+      if (!clean) return false;
+      const payload: Record<string, unknown> = { cmd: "task_add", title: clean };
+      if (dueHint && dueHint.trim()) {
+        payload.due_hint = dueHint.trim();
+      }
+      return sendPayload(payload);
+    },
+    [sendPayload],
+  );
+
+  const sendTaskToggle = useCallback(
+    (id: number): boolean => {
+      return sendPayload({ cmd: "task_toggle", id });
+    },
+    [sendPayload],
+  );
+
+  const sendTaskDelete = useCallback(
+    (id: number): boolean => {
+      return sendPayload({ cmd: "task_delete", id });
+    },
+    [sendPayload],
+  );
+
   const latestResponse =
     [...feed].reverse().find((item) => item.kind === "assistant" || item.kind === "error") ?? null;
 
@@ -584,6 +698,9 @@ export function useVictorBridge(): VictorBridgeHook {
     lastSignalKind,
     visionState,
     handLandmarks,
+    memoryFacts,
+    tasks,
+    persistedTurns,
     seq,
     wsUrl,
     dismissNotice,
@@ -597,5 +714,11 @@ export function useVictorBridge(): VictorBridgeHook {
     sendQuickLock,
     sendSetVision,
     sendSetVisionFeed,
+    sendSyncArchive,
+    sendMemoryDelete,
+    sendMemoryClear,
+    sendTaskAdd,
+    sendTaskToggle,
+    sendTaskDelete,
   };
 }

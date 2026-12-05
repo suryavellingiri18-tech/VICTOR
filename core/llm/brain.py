@@ -106,6 +106,7 @@ class HybridLLMBrain:
         tool_executor: Callable[[LLMToolCall], dict[str, Any]] | None = None,
         max_tool_rounds: int = 2,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+        memory_context: str | None = None,
     ) -> LLMResponse:
         """Query configured LLM providers in order with automatic failover and bounded tool calls."""
         prompt_text = (user_text or "").strip()
@@ -123,6 +124,11 @@ class HybridLLMBrain:
         active_tools = list(tools) if (tools and tool_executor is not None) else None
         if active_tools:
             sys_prompt = f"{sys_prompt}{_TOOL_SYSTEM_INSTRUCTION}"
+        clean_memory = (memory_context or "").strip()
+        if clean_memory:
+            if len(clean_memory) > 600:
+                clean_memory = f"{clean_memory[:597].rstrip()}..."
+            sys_prompt = f"{sys_prompt}\n\n[Local Memory]\n{clean_memory}"
 
         base_messages: list[LLMMessage] = [
             LLMMessage(role="system", content=sys_prompt),

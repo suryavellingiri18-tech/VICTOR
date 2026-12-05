@@ -368,7 +368,12 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
-        # 1b. Compound multi-action commands -> CONVERSATION for multi-tool LLM orchestration
+        # 1b. Persistent memory & personal task reflexes (checked before compound splitter)
+        memory_task_match = self._match_memory_and_tasks(lowered, normalized, raw_text)
+        if memory_task_match is not None:
+            return memory_task_match
+
+        # 1c. Compound multi-action commands -> CONVERSATION for multi-tool LLM orchestration
         if _COMPOUND_SECOND_VERB_RE.search(normalized):
             return RouteResult(
                 route=RouteType.CONVERSATION,
@@ -614,6 +619,227 @@ class IntentRouter:
 
         return None
 
+    def _match_memory_and_tasks(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
+        # Bare empty-target memory / task commands -> prompt clearly without mutating store
+        if lowered in {"remember", "remember that", "remember this", "save fact", "save memory", "save to memory"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_save",
+                args={"prompt": "What would you like me to remember?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"forget", "forget that", "forget about", "delete memory", "delete fact"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_forget",
+                args={"prompt": "What would you like me to forget?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"recall", "search memory"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_recall",
+                args={"prompt": "What topic would you like me to check in memory?"},
+                confidence=0.86,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"add task", "new task", "create task", "remind me", "remind me to"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.task_add",
+                args={"prompt": "What task would you like me to add?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"complete task", "finish task", "done task", "mark task done"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.task_complete",
+                args={"prompt": "Which task would you like me to mark done?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory save: "remember that ...", "remember my X is Y", "save fact ..."
+        save_match = re.match(
+            r"^(?:remember\s+that|remember|save\s+fact|save\s+to\s+memory|save\s+memory)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if save_match:
+            body = save_match.group(1).strip()
+            if not body:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.memory_save",
+                    args={"prompt": "What would you like me to remember?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            kv_match = re.match(
+                r"^(?:that\s+)?(?:my\s+)?([^,;:.!?]{1,60}?)\s+(?:is|are|=)\s+(.+)$",
+                body,
+                re.IGNORECASE,
+            )
+            explicit_kv = False
+            if kv_match and len(kv_match.group(1).split()) <= 6:
+                key = kv_match.group(1).strip()
+                value = kv_match.group(2).strip()
+                explicit_kv = True
+            else:
+                words = body.split()
+                key = " ".join(words[:6])[:48].strip()
+                value = body
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.save",
+                args={
+                    "key": key,
+                    "value": value,
+                    "category": "preference" if "favorite" in key.lower() or "prefer" in body.lower() else "general",
+                    "explicit_kv": explicit_kv,
+                },
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory recall: "what do you remember", "what do you remember about <topic>"
+        if re.fullmatch(
+            r"(?:what\s+do\s+you\s+remember|show\s+(?:my\s+)?memor(?:y|ies)|list\s+(?:my\s+)?memor(?:y|ies)|show\s+(?:my\s+)?facts|list\s+(?:my\s+)?facts)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.recall",
+                args={"query": ""},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        recall_topic = re.match(
+            r"^(?:what\s+do\s+you\s+remember\s+about|recall|search\s+memory\s+for)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if recall_topic:
+            topic = recall_topic.group(1).strip()
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.recall",
+                args={"query": topic},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory forget: "forget <topic>", "forget about <topic>", "delete memory <topic>"
+        forget_match = re.match(
+            r"^(?:forget\s+(?:that\s+|about\s+)?|delete\s+(?:memory|fact)\s+)(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if forget_match:
+            topic = forget_match.group(1).strip()
+            if not topic:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.memory_forget",
+                    args={"prompt": "What would you like me to forget?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.forget",
+                args={"topic": topic},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks list: "list tasks", "show tasks", "what are my tasks"
+        if re.fullmatch(
+            r"(?:list\s+(?:my\s+)?tasks|show\s+(?:my\s+)?tasks|what\s+are\s+(?:my\s+)?tasks|my\s+tasks|open\s+tasks)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.list",
+                args={},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks add: "add task <title>", "remind me to <title>"
+        add_task_match = re.match(
+            r"^(?:add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|remind\s+me\s+to)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if add_task_match:
+            raw_title = add_task_match.group(1).strip()
+            due_hint = ""
+            due_re = re.match(
+                r"^(.+?)\s+\b(today|tomorrow|tonight|this evening|this afternoon|by\s+\S+|at\s+\d+(?::\d+)?(?:\s*(?:am|pm))?)$",
+                raw_title,
+                re.IGNORECASE,
+            )
+            if due_re and due_re.group(1).strip():
+                raw_title = due_re.group(1).strip()
+                due_hint = due_re.group(2).strip()
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.add",
+                args={"title": raw_title, "due_hint": due_hint},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks complete: "complete task <id/title>", "finish task <id/title>", "mark task <id/title> done"
+        complete_match = re.match(
+            r"^(?:(?:complete|finish)\s+(?:the\s+)?task|mark\s+(?:the\s+)?task|done\s+task)\s+(.+?)(?:\s+(?:as\s+)?done|\s+complete[d]?)?$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if complete_match:
+            target = re.sub(r"^(?:#|number\s+)", "", complete_match.group(1).strip(), flags=re.IGNORECASE).strip()
+            if not target:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.task_complete",
+                    args={"prompt": "Which task would you like me to mark done?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.complete",
+                args={"target": target},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        return None
+
     def _match_window(self, normalized: str, raw_text: str) -> RouteResult | None:
         for intent, pattern in _WINDOW_VERB_PATTERNS:
             m = pattern.match(normalized)
@@ -634,6 +860,227 @@ class IntentRouter:
                 normalized_text=normalized,
                 raw_text=raw_text,
             )
+        return None
+
+    def _match_memory_and_tasks(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
+        # Bare empty-target memory / task commands -> prompt clearly without mutating store
+        if lowered in {"remember", "remember that", "remember this", "save fact", "save memory", "save to memory"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_save",
+                args={"prompt": "What would you like me to remember?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"forget", "forget that", "forget about", "delete memory", "delete fact"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_forget",
+                args={"prompt": "What would you like me to forget?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"recall", "search memory"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_recall",
+                args={"prompt": "What topic would you like me to check in memory?"},
+                confidence=0.86,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"add task", "new task", "create task", "remind me", "remind me to"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.task_add",
+                args={"prompt": "What task would you like me to add?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"complete task", "finish task", "done task", "mark task done"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.task_complete",
+                args={"prompt": "Which task would you like me to mark done?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory save: "remember that ...", "remember my X is Y", "save fact ..."
+        save_match = re.match(
+            r"^(?:remember\s+that|remember|save\s+fact|save\s+to\s+memory|save\s+memory)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if save_match:
+            body = save_match.group(1).strip()
+            if not body:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.memory_save",
+                    args={"prompt": "What would you like me to remember?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            kv_match = re.match(
+                r"^(?:that\s+)?(?:my\s+)?([^,;:.!?]{1,60}?)\s+(?:is|are|=)\s+(.+)$",
+                body,
+                re.IGNORECASE,
+            )
+            explicit_kv = False
+            if kv_match and len(kv_match.group(1).split()) <= 6:
+                key = kv_match.group(1).strip()
+                value = kv_match.group(2).strip()
+                explicit_kv = True
+            else:
+                words = body.split()
+                key = " ".join(words[:6])[:48].strip()
+                value = body
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.save",
+                args={
+                    "key": key,
+                    "value": value,
+                    "category": "preference" if "favorite" in key.lower() or "prefer" in body.lower() else "general",
+                    "explicit_kv": explicit_kv,
+                },
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory recall: "what do you remember", "what do you remember about <topic>"
+        if re.fullmatch(
+            r"(?:what\s+do\s+you\s+remember|show\s+(?:my\s+)?memor(?:y|ies)|list\s+(?:my\s+)?memor(?:y|ies)|show\s+(?:my\s+)?facts|list\s+(?:my\s+)?facts)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.recall",
+                args={"query": ""},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        recall_topic = re.match(
+            r"^(?:what\s+do\s+you\s+remember\s+about|recall|search\s+memory\s+for)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if recall_topic:
+            topic = recall_topic.group(1).strip()
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.recall",
+                args={"query": topic},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory forget: "forget <topic>", "forget about <topic>", "delete memory <topic>"
+        forget_match = re.match(
+            r"^(?:forget\s+(?:that\s+|about\s+)?|delete\s+(?:memory|fact)\s+)(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if forget_match:
+            topic = forget_match.group(1).strip()
+            if not topic:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.memory_forget",
+                    args={"prompt": "What would you like me to forget?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.forget",
+                args={"topic": topic},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks list: "list tasks", "show tasks", "what are my tasks"
+        if re.fullmatch(
+            r"(?:list\s+(?:my\s+)?tasks|show\s+(?:my\s+)?tasks|what\s+are\s+(?:my\s+)?tasks|my\s+tasks|open\s+tasks)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.list",
+                args={},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks add: "add task <title>", "remind me to <title>"
+        add_task_match = re.match(
+            r"^(?:add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|remind\s+me\s+to)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if add_task_match:
+            raw_title = add_task_match.group(1).strip()
+            due_hint = ""
+            due_re = re.match(
+                r"^(.+?)\s+\b(today|tomorrow|tonight|this evening|this afternoon|by\s+\S+|at\s+\d+(?::\d+)?(?:\s*(?:am|pm))?)$",
+                raw_title,
+                re.IGNORECASE,
+            )
+            if due_re and due_re.group(1).strip():
+                raw_title = due_re.group(1).strip()
+                due_hint = due_re.group(2).strip()
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.add",
+                args={"title": raw_title, "due_hint": due_hint},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks complete: "complete task <id/title>", "finish task <id/title>", "mark task <id/title> done"
+        complete_match = re.match(
+            r"^(?:(?:complete|finish)\s+(?:the\s+)?task|mark\s+(?:the\s+)?task|done\s+task)\s+(.+?)(?:\s+(?:as\s+)?done|\s+complete[d]?)?$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if complete_match:
+            target = re.sub(r"^(?:#|number\s+)", "", complete_match.group(1).strip(), flags=re.IGNORECASE).strip()
+            if not target:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.task_complete",
+                    args={"prompt": "Which task would you like me to mark done?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.complete",
+                args={"target": target},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
         return None
 
     def _match_math(self, normalized: str, raw_text: str) -> RouteResult | None:
@@ -670,5 +1117,226 @@ class IntentRouter:
                     normalized_text=normalized,
                     raw_text=raw_text,
                 )
+
+        return None
+
+    def _match_memory_and_tasks(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
+        # Bare empty-target memory / task commands -> prompt clearly without mutating store
+        if lowered in {"remember", "remember that", "remember this", "save fact", "save memory", "save to memory"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_save",
+                args={"prompt": "What would you like me to remember?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"forget", "forget that", "forget about", "delete memory", "delete fact"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_forget",
+                args={"prompt": "What would you like me to forget?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"recall", "search memory"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.memory_recall",
+                args={"prompt": "What topic would you like me to check in memory?"},
+                confidence=0.86,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"add task", "new task", "create task", "remind me", "remind me to"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.task_add",
+                args={"prompt": "What task would you like me to add?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"complete task", "finish task", "done task", "mark task done"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.task_complete",
+                args={"prompt": "Which task would you like me to mark done?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory save: "remember that ...", "remember my X is Y", "save fact ..."
+        save_match = re.match(
+            r"^(?:remember\s+that|remember|save\s+fact|save\s+to\s+memory|save\s+memory)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if save_match:
+            body = save_match.group(1).strip()
+            if not body:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.memory_save",
+                    args={"prompt": "What would you like me to remember?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            kv_match = re.match(
+                r"^(?:that\s+)?(?:my\s+)?([^,;:.!?]{1,60}?)\s+(?:is|are|=)\s+(.+)$",
+                body,
+                re.IGNORECASE,
+            )
+            explicit_kv = False
+            if kv_match and len(kv_match.group(1).split()) <= 6:
+                key = kv_match.group(1).strip()
+                value = kv_match.group(2).strip()
+                explicit_kv = True
+            else:
+                words = body.split()
+                key = " ".join(words[:6])[:48].strip()
+                value = body
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.save",
+                args={
+                    "key": key,
+                    "value": value,
+                    "category": "preference" if "favorite" in key.lower() or "prefer" in body.lower() else "general",
+                    "explicit_kv": explicit_kv,
+                },
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory recall: "what do you remember", "what do you remember about <topic>"
+        if re.fullmatch(
+            r"(?:what\s+do\s+you\s+remember|show\s+(?:my\s+)?memor(?:y|ies)|list\s+(?:my\s+)?memor(?:y|ies)|show\s+(?:my\s+)?facts|list\s+(?:my\s+)?facts)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.recall",
+                args={"query": ""},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        recall_topic = re.match(
+            r"^(?:what\s+do\s+you\s+remember\s+about|recall|search\s+memory\s+for)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if recall_topic:
+            topic = recall_topic.group(1).strip()
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.recall",
+                args={"query": topic},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Memory forget: "forget <topic>", "forget about <topic>", "delete memory <topic>"
+        forget_match = re.match(
+            r"^(?:forget\s+(?:that\s+|about\s+)?|delete\s+(?:memory|fact)\s+)(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if forget_match:
+            topic = forget_match.group(1).strip()
+            if not topic:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.memory_forget",
+                    args={"prompt": "What would you like me to forget?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.forget",
+                args={"topic": topic},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks list: "list tasks", "show tasks", "what are my tasks"
+        if re.fullmatch(
+            r"(?:list\s+(?:my\s+)?tasks|show\s+(?:my\s+)?tasks|what\s+are\s+(?:my\s+)?tasks|my\s+tasks|open\s+tasks)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.list",
+                args={},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks add: "add task <title>", "remind me to <title>"
+        add_task_match = re.match(
+            r"^(?:add\s+(?:a\s+)?task|create\s+(?:a\s+)?task|new\s+task|remind\s+me\s+to)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if add_task_match:
+            raw_title = add_task_match.group(1).strip()
+            due_hint = ""
+            due_re = re.match(
+                r"^(.+?)\s+\b(today|tomorrow|tonight|this evening|this afternoon|by\s+\S+|at\s+\d+(?::\d+)?(?:\s*(?:am|pm))?)$",
+                raw_title,
+                re.IGNORECASE,
+            )
+            if due_re and due_re.group(1).strip():
+                raw_title = due_re.group(1).strip()
+                due_hint = due_re.group(2).strip()
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.add",
+                args={"title": raw_title, "due_hint": due_hint},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Tasks complete: "complete task <id/title>", "finish task <id/title>", "mark task <id/title> done"
+        complete_match = re.match(
+            r"^(?:(?:complete|finish)\s+(?:the\s+)?task|mark\s+(?:the\s+)?task|done\s+task)\s+(.+?)(?:\s+(?:as\s+)?done|\s+complete[d]?)?$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if complete_match:
+            target = re.sub(r"^(?:#|number\s+)", "", complete_match.group(1).strip(), flags=re.IGNORECASE).strip()
+            if not target:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.task_complete",
+                    args={"prompt": "Which task would you like me to mark done?"},
+                    confidence=0.85,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="task.complete",
+                args={"target": target},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
 
         return None

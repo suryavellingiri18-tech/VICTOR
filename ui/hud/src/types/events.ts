@@ -20,6 +20,9 @@ export type EventType =
   | "VISION_STATE"
   | "HAND_LANDMARKS"
   | "SYSTEM_NOTICE"
+  | "MEMORY_UPDATED"
+  | "TASKS_UPDATED"
+  | "HISTORY_UPDATED"
   | "ERROR"
   | "telemetry_updated";
 
@@ -94,4 +97,32 @@ export interface HandLandmarksState {
   confidence: number;
   pinch_pct: number | null;
   frame_b64: string | null;
+}
+
+export interface MemoryFact {
+  id: number;
+  key: string;
+  value: string;
+  category: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskItem {
+  id: number;
+  title: string;
+  status: "open" | "done";
+  due_hint: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface PersistedTurn {
+  id: number;
+  user_text: string;
+  assistant_text: string;
+  route: string;
+  latency_ms: number;
+  tools_json: string;
+  created_at: string;
 }

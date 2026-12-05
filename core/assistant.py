@@ -17,9 +17,10 @@ from typing import Callable
 from core.audio.contracts import STTResult, TTSConfig, VoicePipelineConfig
 from core.audio.pipeline import VoicePipeline
 from core.audio.tts import BaseTTS, WindowsSapiTTS
+from core.events import AssistantState, EventBus, EventType
 from core.llm import HybridLLMBrain
 from core.reflex import ReflexDispatcher, ReflexResult
-from core.router import IntentRouter, RouteResult
+from core.router import IntentRouter, RouteResult, RouteType
 
 logger = logging.getLogger("victor.assistant")
 
@@ -79,6 +80,7 @@ class VictorAssistant:
         pipeline_config: VoicePipelineConfig | None = None,
         tts_config: TTSConfig | None = None,
         on_turn: Callable[[TurnMetrics, RouteResult, ReflexResult], None] | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         self.config = pipeline_config or (pipeline.config if pipeline is not None else VoicePipelineConfig())
         self.tts_config = tts_config or self.config.tts
@@ -86,13 +88,64 @@ class VictorAssistant:
         self.dispatcher = dispatcher or ReflexDispatcher(llm=llm, voice_mode=True)
         self.tts: BaseTTS = tts or WindowsSapiTTS(config=self.tts_config)
         self.on_turn = on_turn
+        self.event_bus = event_bus
 
         self.pipeline: VoicePipeline = pipeline or VoicePipeline(config=self.config)
         self.pipeline.on_transcript = self._handle_transcript
 
         self._turn_lock = threading.Lock()
+        self._dispatch_lock = threading.Lock()
         self._turn_history: list[TurnMetrics] = []
         self._stopping = False
+
+        if self.event_bus is not None:
+            self._wire_event_bus(self.event_bus)
+
+    def _wire_event_bus(self, bus: EventBus) -> None:
+        """Attach EventBus listeners to dispatcher tools and pipeline notifications cleanly."""
+        prev_tool_cb = getattr(self.dispatcher, "on_tool_call", None)
+
+        def _on_tool(tool_info: dict[str, object]) -> None:
+            if prev_tool_cb is not None:
+                prev_tool_cb(tool_info)
+            bus.emit(EventType.TOOL_CALLED, dict(tool_info))
+
+        self.dispatcher.on_tool_call = _on_tool
+
+        prev_on_error = self.pipeline.on_error
+
+        def _on_pipeline_error(err: Exception) -> None:
+            if prev_on_error is not None:
+                prev_on_error(err)
+            bus.emit(EventType.ERROR, {"source": "pipeline", "message": str(err)})
+            bus.set_state(AssistantState.ERROR, reason=str(err))
+
+        self.pipeline.on_error = _on_pipeline_error
+
+        prev_on_notice = getattr(self.pipeline, "on_notice", None)
+
+        def _on_pipeline_notice(message: str) -> None:
+            if prev_on_notice is not None:
+                prev_on_notice(message)
+            bus.emit(EventType.SYSTEM_NOTICE, {"source": "pipeline", "message": message})
+
+        self.pipeline.on_notice = _on_pipeline_notice
+
+        prev_on_wake = self.pipeline.on_wake
+
+        def _on_pipeline_wake(ev: object) -> None:
+            if prev_on_wake is not None:
+                prev_on_wake(ev)
+            bus.emit(
+                EventType.SYSTEM_NOTICE,
+                {
+                    "source": "wake",
+                    "message": "Wake word detected.",
+                    "score": getattr(ev, "score", None),
+                },
+            )
+
+        self.pipeline.on_wake = _on_pipeline_wake
 
     @property
     def last_turn(self) -> TurnMetrics | None:
@@ -110,6 +163,16 @@ class VictorAssistant:
         """Start the underlying voice pipeline."""
         self._stopping = False
         self.pipeline.start()
+        if self.event_bus is not None:
+            self.event_bus.set_state(AssistantState.LISTENING, reason="pipeline_started")
+            self.event_bus.emit(
+                EventType.SYSTEM_NOTICE,
+                {
+                    "source": "assistant",
+                    "message": "Voice assistant ready.",
+                    "wake_enabled": bool(self.pipeline.config.wake.enabled),
+                },
+            )
         logger.info("[VictorAssistant] Started (wake_enabled=%s).", self.pipeline.config.wake.enabled)
 
     def stop(self) -> None:
@@ -120,6 +183,8 @@ class VictorAssistant:
         except Exception as exc:
             logger.warning("[VictorAssistant] Error stopping TTS: %s", exc)
         self.pipeline.stop()
+        if self.event_bus is not None:
+            self.event_bus.set_state(AssistantState.IDLE, reason="stopped")
         logger.info("[VictorAssistant] Stopped.")
 
     def close(self) -> None:
@@ -133,45 +198,111 @@ class VictorAssistant:
         logger.info("[VictorAssistant] Closed.")
 
     def _handle_transcript(self, stt_result: STTResult) -> None:
-        """Process a finalized transcript: Route -> Reflex -> Half-Duplex TTS."""
-        text = (stt_result.cleaned_text or "").strip()
+        """Process a finalized voice STTResult through process_text."""
+        self.process_text(
+            stt_result.cleaned_text,
+            segment_id=stt_result.segment_id,
+            source="voice",
+            stt_ms=stt_result.inference_duration_ms,
+            speak=True,
+        )
+
+    def process_text(
+        self,
+        raw_text: str,
+        *,
+        segment_id: str = "hud",
+        source: str = "hud",
+        stt_ms: float = 0.0,
+        speak: bool = True,
+    ) -> ReflexResult | None:
+        """Process text or STT input: Route -> Reflex -> Half-Duplex TTS -> EventBus."""
+        text = (raw_text or "").strip()
         if not text:
-            logger.debug("[VictorAssistant] Ignoring empty transcript for segment %s.", stt_result.segment_id)
-            return
+            logger.debug("[VictorAssistant] Ignoring empty input for segment %s.", segment_id)
+            return None
 
         t_turn_start = time.perf_counter()
 
-        # 1. Intent Routing
-        t_route0 = time.perf_counter()
-        route_res = self.router.classify(text)
-        router_ms = (time.perf_counter() - t_route0) * 1000.0
+        if self.event_bus is not None:
+            self.event_bus.emit(
+                EventType.USER_TRANSCRIPT,
+                {"segment_id": segment_id, "text": text, "source": source},
+            )
 
-        # 2. Reflex Dispatch
-        reflex_res = self.dispatcher.dispatch(route_res)
-        reflex_ms = reflex_res.latency_ms
+        with self._dispatch_lock:
+            # 1. Intent Routing
+            t_route0 = time.perf_counter()
+            route_res = self.router.classify(text)
+            router_ms = (time.perf_counter() - t_route0) * 1000.0
+
+            if self.event_bus is not None:
+                self.event_bus.set_state(AssistantState.THINKING, reason=route_res.route.value)
+
+            # 2. Reflex Dispatch
+            reflex_res = self.dispatcher.dispatch(route_res)
+            reflex_ms = reflex_res.latency_ms
+
+        response = (reflex_res.response_text or "").strip()
+
+        if self.event_bus is not None:
+            provider = reflex_res.data.get("provider") if isinstance(reflex_res.data, dict) else None
+            model = reflex_res.data.get("model") if isinstance(reflex_res.data, dict) else None
+            self.event_bus.emit(
+                EventType.ASSISTANT_RESPONSE,
+                {
+                    "text": response,
+                    "route": route_res.route.value,
+                    "intent": reflex_res.intent,
+                    "latency_ms": round(reflex_res.latency_ms, 2),
+                    "provider": provider,
+                    "model": model,
+                    "handled": reflex_res.handled,
+                },
+            )
+            if reflex_res.error or route_res.route == RouteType.ERROR:
+                self.event_bus.emit(
+                    EventType.ERROR,
+                    {
+                        "source": "dispatch",
+                        "intent": reflex_res.intent,
+                        "message": reflex_res.error or response,
+                    },
+                )
 
         # 3. Half-Duplex TTS Output with echo/self-trigger guard + markdown sanitization
         tts_ms = 0.0
-        response = (reflex_res.response_text or "").strip()
-        tts_text = sanitize_for_tts(response)
-        if tts_text and not self._stopping:
+        tts_text = sanitize_for_tts(response) if speak else ""
+        if speak and tts_text and not self._stopping:
             self.pipeline.set_input_suppressed(True)
+            if self.event_bus is not None:
+                self.event_bus.set_state(AssistantState.SPEAKING, reason=reflex_res.intent)
             try:
                 tts_ms = self.tts.speak(tts_text)
             except Exception as exc:
                 logger.error("[VictorAssistant] TTS playback error: %s", exc, exc_info=True)
+                if self.event_bus is not None:
+                    self.event_bus.emit(EventType.ERROR, {"source": "tts", "message": str(exc)})
             finally:
                 cooldown = self.tts_config.post_tts_cooldown_s
                 self.pipeline.set_input_suppressed(False, cooldown_s=cooldown)
 
-        total_ms = stt_result.inference_duration_ms + ((time.perf_counter() - t_turn_start) * 1000.0)
+        if self.event_bus is not None:
+            next_state = (
+                AssistantState.LISTENING
+                if (not self._stopping and self.pipeline.is_running)
+                else AssistantState.IDLE
+            )
+            self.event_bus.set_state(next_state, reason="turn_complete")
+
+        total_ms = float(stt_ms) + ((time.perf_counter() - t_turn_start) * 1000.0)
         metrics = TurnMetrics(
-            segment_id=stt_result.segment_id,
+            segment_id=segment_id,
             transcript=text,
             route=route_res.route.value,
             intent=reflex_res.intent,
             response_text=response,
-            stt_ms=round(stt_result.inference_duration_ms, 2),
+            stt_ms=round(float(stt_ms), 2),
             router_ms=round(router_ms, 3),
             reflex_ms=round(reflex_ms, 3),
             tts_ms=round(tts_ms, 2),
@@ -197,6 +328,7 @@ class VictorAssistant:
                 self.on_turn(metrics, route_res, reflex_res)
             except Exception as cb_err:
                 logger.error("[VictorAssistant] Exception in on_turn callback: %s", cb_err, exc_info=True)
+        return reflex_res
 
     def __enter__(self) -> VictorAssistant:
         self.start()

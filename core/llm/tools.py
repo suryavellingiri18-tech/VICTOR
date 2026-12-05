@@ -254,6 +254,7 @@ class AllowlistedToolExecutor:
         poll_interval_s: float = 0.15,
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator
         self.system_handler = system_handler
@@ -263,6 +264,7 @@ class AllowlistedToolExecutor:
         self._sleep = sleep_fn or time.sleep
         self._clock = clock_fn or time.perf_counter
         self._recent_launch_until_mono: float = 0.0
+        self.on_tool_call = on_tool_call
 
     @staticmethod
     def _from_reflex(tool_name: str, res: ReflexResult) -> dict[str, Any]:
@@ -279,6 +281,22 @@ class AllowlistedToolExecutor:
         return out
 
     def __call__(self, tool_call: LLMToolCall) -> dict[str, Any]:
+        result = self._execute(tool_call)
+        if self.on_tool_call is not None:
+            try:
+                self.on_tool_call(
+                    {
+                        "tool_name": str(result.get("tool") or tool_call.name),
+                        "ok": bool(result.get("ok", False)),
+                        "summary": str(result.get("message") or result.get("error") or ""),
+                        "intent": str(result.get("intent") or ""),
+                    }
+                )
+            except Exception:
+                pass
+        return result
+
+    def _execute(self, tool_call: LLMToolCall) -> dict[str, Any]:
         name = (tool_call.name or "").strip()
         if name not in ALLOWLISTED_TOOL_NAMES:
             return {

@@ -52,6 +52,7 @@ class VoicePipeline:
         on_transcript: Callable[[STTResult], None] | None = None,
         on_wake: Callable[[WakeWordEvent], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        on_notice: Callable[[str], None] | None = None,
     ) -> None:
         """Initialize the voice pipeline orchestrator.
 
@@ -64,12 +65,14 @@ class VoicePipeline:
             on_transcript: Callback invoked whenever an STTResult is emitted.
             on_wake: Callback invoked whenever the wake word triggers activation.
             on_error: Callback invoked when a worker or transcription exception occurs.
+            on_notice: Optional callback invoked on reconnect attempts and recoveries.
         """
         self.config = config or VoicePipelineConfig()
         self.telemetry = PipelineTelemetry()
         self.on_transcript = on_transcript
         self.on_wake = on_wake
         self.on_error = on_error
+        self.on_notice = on_notice
 
         # Lifecycle synchronization
         self._status = PipelineStatus.STOPPED
@@ -344,6 +347,13 @@ class VoicePipeline:
                     attempt,
                     max_attempts,
                 )
+                if self.on_notice is not None:
+                    try:
+                        self.on_notice(
+                            f"Audio device disconnected; reconnecting ({attempt}/{max_attempts})..."
+                        )
+                    except Exception:
+                        pass
                 try:
                     self._stop_internal(from_reconnect=True)
                     if self._manual_stop:
@@ -351,6 +361,13 @@ class VoicePipeline:
                     self.start()
                     self.telemetry.device_reconnect_successes += 1
                     logger.info("[VoicePipeline] Audio capture recovered on attempt %d/%d.", attempt, max_attempts)
+                    if self.on_notice is not None:
+                        try:
+                            self.on_notice(
+                                f"Audio capture recovered on attempt {attempt}/{max_attempts}."
+                            )
+                        except Exception:
+                            pass
                     return
                 except Exception as exc:
                     last_err = exc

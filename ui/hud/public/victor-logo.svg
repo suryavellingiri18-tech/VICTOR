@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="crimsonBevel" x1="15" y1="18" x2="85" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9F1239"/>
+      <stop offset="50%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#BE123C"/>
+    </linearGradient>
+    <linearGradient id="leftFacet" x1="12" y1="14" x2="50" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8C919A"/>
+      <stop offset="55%" stop-color="#6F747D"/>
+      <stop offset="100%" stop-color="#AEB3BC"/>
+    </linearGradient>
+    <linearGradient id="rightFacet" x1="88" y1="14" x2="50" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8E939C"/>
+      <stop offset="45%" stop-color="#F4F6F9"/>
+      <stop offset="72%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#B9BFC9"/>
+    </linearGradient>
+    <linearGradient id="innerHighlight" x1="50" y1="48" x2="80" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+  <polygon points="10.5,14 25.5,14 50,51 74.5,14 89.5,14 50,88" fill="url(#crimsonBevel)"/>
+  <polygon points="10.5,14 25.5,14 50,51 50,82.5" fill="url(#leftFacet)"/>
+  <polygon points="89.5,14 74.5,14 50,51 50,82.5" fill="url(#rightFacet)"/>
+  <line x1="50" y1="51" x2="50" y2="82.5" stroke="#4B5058" stroke-width="0.9" stroke-opacity="0.65"/>
+  <polyline points="50,51 74.5,14" stroke="url(#innerHighlight)" stroke-width="0.9"/>
+</svg>

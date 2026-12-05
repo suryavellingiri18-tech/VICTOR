@@ -34,10 +34,10 @@ _COMPOUND_SECOND_VERB_RE = re.compile(
 
 _VOLUME_SET_RE = re.compile(
     r"^(?:"
-    r"(?:set|change|adjust)\s+(?:the\s+)?volume(?:\s+to)?\s+(\d{1,3})"
-    r"|(?:turn|bring|put)\s+(?:up|down)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})"
-    r"|(?:turn|bring|put|raise|increase|lower|decrease)\s+(?:the\s+)?volume(?:\s+(?:up|down))?\s+(?:to\s+)?(\d{1,3})"
-    r"|volume(?:\s+(?:up|down))?(?:\s+to)?\s+(\d{1,3})"
+    r"(?:set|change|adjust|make)\s+(?:the\s+)?(?:volume|sound|audio)(?:\s+to)?\s+(\d{1,3})"
+    r"|(?:turn|bring|put)\s+(?:up|down)\s+(?:the\s+)?(?:volume|sound|audio)\s+(?:to\s+)?(\d{1,3})"
+    r"|(?:turn|bring|put|raise|increase|lower|decrease)\s+(?:the\s+)?(?:volume|sound|audio)(?:\s+(?:up|down))?\s+(?:to\s+)?(\d{1,3})"
+    r"|(?:volume|sound|audio)(?:\s+(?:up|down))?(?:\s+to)?\s+(\d{1,3})"
     r")\s*(?:%|percent)?$"
 )
 
@@ -498,7 +498,13 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
-        if re.fullmatch(r"(?:mute(?:\s+(?:the\s+)?(?:volume|audio|sound|mic|system))?)", lowered):
+        if re.fullmatch(
+            r"(?:mute(?:\s+(?:the\s+)?(?:volume|audio|sound|mic|system))?|"
+            r"(?:the\s+)?(?:volume|sound|audio)\s+off|"
+            r"turn\s+(?:the\s+)?(?:volume|sound|audio)\s+off|"
+            r"turn\s+off\s+(?:the\s+)?(?:volume|sound|audio))",
+            lowered,
+        ):
             return RouteResult(
                 route=RouteType.REFLEX,
                 intent="audio.mute",
@@ -508,7 +514,13 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
-        if re.fullmatch(r"(?:unmute(?:\s+(?:the\s+)?(?:volume|audio|sound|mic|system))?)", lowered):
+        if re.fullmatch(
+            r"(?:unmute(?:\s+(?:the\s+)?(?:volume|audio|sound|mic|system))?|"
+            r"(?:the\s+)?(?:volume|sound|audio)\s+on|"
+            r"turn\s+(?:the\s+)?(?:volume|sound|audio)\s+on|"
+            r"turn\s+on\s+(?:the\s+)?(?:volume|sound|audio))",
+            lowered,
+        ):
             return RouteResult(
                 route=RouteType.REFLEX,
                 intent="audio.mute",
@@ -519,7 +531,7 @@ class IntentRouter:
             )
 
         if re.fullmatch(
-            r"(?:what(?:'s|\s+is)\s+(?:my|the)\s+(?:current\s+)?volume|(?:check|get|current|show)\s+(?:my\s+|the\s+)?volume|volume\s+level)",
+            r"(?:what(?:'s|\s+is)\s+(?:my|the)\s+(?:current\s+)?(?:volume|sound)|(?:check|get|current|show)\s+(?:my\s+|the\s+)?(?:volume|sound)|(?:volume|sound)\s+level)",
             lowered,
         ):
             return RouteResult(
@@ -532,7 +544,7 @@ class IntentRouter:
             )
 
         vol_up_delta = re.fullmatch(
-            r"(?:(?:turn\s+up|increase|raise)\s+(?:the\s+)?volume|turn\s+(?:the\s+)?volume\s+up|volume\s+up)\s+by\s+(\d{1,3})\s*(?:%|percent)?",
+            r"(?:(?:turn\s+up|increase|raise)\s+(?:the\s+)?(?:volume|sound|audio)|turn\s+(?:the\s+)?(?:volume|sound|audio)\s+up|(?:volume|sound|audio)\s+up)\s+by\s+(\d{1,3})\s*(?:%|percent)?",
             lowered,
         )
         if vol_up_delta:
@@ -547,7 +559,7 @@ class IntentRouter:
             )
 
         vol_down_delta = re.fullmatch(
-            r"(?:(?:turn\s+down|decrease|lower)\s+(?:the\s+)?volume|turn\s+(?:the\s+)?volume\s+down|volume\s+down)\s+by\s+(\d{1,3})\s*(?:%|percent)?",
+            r"(?:(?:turn\s+down|decrease|lower)\s+(?:the\s+)?(?:volume|sound|audio)|turn\s+(?:the\s+)?(?:volume|sound|audio)\s+down|(?:volume|sound|audio)\s+down)\s+by\s+(\d{1,3})\s*(?:%|percent)?",
             lowered,
         )
         if vol_down_delta:

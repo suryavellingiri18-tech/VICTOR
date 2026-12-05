@@ -571,6 +571,83 @@ class TestStage3CHardening(unittest.TestCase):
         self.assertEqual(snap_res.route, RouteType.REFLEX)
         self.assertEqual(snap_res.intent, "window.snap")
 
+    def test_expanded_volume_and_mute_reflex_routing(self) -> None:
+        router = IntentRouter()
+        set_cases = [
+            ("volume 50", 50),
+            ("volume 50%", 50),
+            ("sound 50", 50),
+            ("turn volume to 50", 50),
+            ("audio 35%", 35),
+        ]
+        for utterance, level in set_cases:
+            with self.subTest(utterance=utterance):
+                res = router.classify(utterance)
+                self.assertEqual(res.route, RouteType.REFLEX)
+                self.assertEqual(res.intent, "audio.volume")
+                self.assertEqual(res.args, {"action": "set", "level": level})
+
+        mute_cases = [
+            ("volume off", True),
+            ("turn off volume", True),
+            ("sound off", True),
+            ("mute volume", True),
+            ("mute sound", True),
+            ("volume on", False),
+            ("turn on volume", False),
+            ("unmute volume", False),
+            ("unmute sound", False),
+        ]
+        for utterance, mute_flag in mute_cases:
+            with self.subTest(utterance=utterance):
+                res = router.classify(utterance)
+                self.assertEqual(res.route, RouteType.REFLEX)
+                self.assertEqual(res.intent, "audio.mute")
+                self.assertEqual(res.args, {"mute": mute_flag})
+
+    def test_media_control_and_confirmed_lock_workstation(self) -> None:
+        backend = MockSystemActionBackend()
+        handler = SystemReflexHandler(action_backend=backend)
+
+        for action in ("play_pause", "next", "prev"):
+            res = handler.handle("audio.media", {"action": action})
+            self.assertTrue(res.handled)
+        self.assertEqual(backend.media_actions, ["play_pause", "next", "prev"])
+
+        bad_media = handler.handle("audio.media", {"action": "rewind"})
+        self.assertFalse(bad_media.handled)
+
+        unconfirmed_lock = handler.handle("system.lock", {"confirmed": False})
+        self.assertFalse(unconfirmed_lock.handled)
+        self.assertEqual(backend.lock_calls, 0)
+
+        confirmed_lock = handler.handle("system.lock", {"confirmed": True})
+        self.assertTrue(confirmed_lock.handled)
+        self.assertEqual(backend.lock_calls, 1)
+
+        # Verify Win32 backend virtual keys & LockWorkStation calls with mocked user32
+        events: list[tuple[str, Any]] = []
+
+        class _FakeUser32:
+            def keybd_event(self, vk: int, scan: int, flags: int, extra: int) -> None:
+                events.append(("keybd_event", (vk, flags)))
+
+            def LockWorkStation(self) -> int:
+                events.append(("LockWorkStation", True))
+                return 1
+
+        win_backend = Win32SystemActionBackend(user32=_FakeUser32())
+        ok_m, _msg_m = win_backend.media_control("next")
+        ok_l, _msg_l = win_backend.lock_workstation()
+        self.assertTrue(ok_m)
+        self.assertTrue(ok_l)
+        self.assertIn(("keybd_event", (Win32SystemActionBackend.VK_MEDIA_NEXT_TRACK, 0)), events)
+        self.assertIn(
+            ("keybd_event", (Win32SystemActionBackend.VK_MEDIA_NEXT_TRACK, Win32SystemActionBackend.KEYEVENTF_KEYUP)),
+            events,
+        )
+        self.assertIn(("LockWorkStation", True), events)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VICTOR HUD Preview — Stage 4A-1</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0f1626;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --idle: #38bdf8;
+      --listening: #22c55e;
+      --thinking: #f59e0b;
+      --speaking: #a855f7;
+      --error: #ef4444;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #0f1d36 0%, var(--bg) 60%);
+      color: var(--text);
+      display: flex;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .shell {
+      width: 100%;
+      max-width: 960px;
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      gap: 20px;
+    }
+
+    @media (max-width: 780px) {
+      .shell { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: rgba(15, 22, 38, 0.92);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      text-align: center;
+    }
+
+    .brand {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.82rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      background: #111827;
+      border: 1px solid var(--border);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--error);
+    }
+    .dot.connected { background: var(--listening); box-shadow: 0 0 8px var(--listening); }
+
+    .orb-wrap {
+      padding: 18px 0 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .orb {
+      width: 118px;
+      height: 118px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #ffffff55, var(--idle));
+      box-shadow: 0 0 32px rgba(56, 189, 248, 0.45);
+      transition: transform 0.25s ease, box-shadow 0.25s ease, background 0.25s ease;
+    }
+
+    .orb[data-state="IDLE"] {
+      background: radial-gradient(circle at 35% 30%, #bae6fd, var(--idle));
+      box-shadow: 0 0 28px rgba(56, 189, 248, 0.35);
+    }
+    .orb[data-state="LISTENING"] {
+      background: radial-gradient(circle at 35% 30%, #bbf7d0, var(--listening));
+      box-shadow: 0 0 42px rgba(34, 197, 94, 0.6);
+      animation: pulse 1.6s infinite ease-in-out;
+    }
+    .orb[data-state="THINKING"] {
+      background: radial-gradient(circle at 35% 30%, #fde68a, var(--thinking));
+      box-shadow: 0 0 42px rgba(245, 158, 11, 0.6);
+      animation: pulse 0.9s infinite ease-in-out;
+    }
+    .orb[data-state="SPEAKING"] {
+      background: radial-gradient(circle at 35% 30%, #e9d5ff, var(--speaking));
+      box-shadow: 0 0 48px rgba(168, 85, 247, 0.65);
+      animation: pulse 1.1s infinite ease-in-out;
+    }
+    .orb[data-state="ERROR"] {
+      background: radial-gradient(circle at 35% 30%, #fecaca, var(--error));
+      box-shadow: 0 0 40px rgba(239, 68, 68, 0.65);
+    }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.07); }
+    }
+
+    .state-label {
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+    }
+
+    .state-reason {
+      font-size: 0.8rem;
+      color: var(--muted);
+      min-height: 1.2em;
+    }
+
+    .btn-stop {
+      width: 100%;
+      padding: 10px 14px;
+      border: 1px solid #ef444480;
+      border-radius: 10px;
+      background: rgba(239, 68, 68, 0.14);
+      color: #fecaca;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .btn-stop:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); }
+    .btn-stop:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .tools-box {
+      width: 100%;
+      text-align: left;
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+    }
+
+    .section-title {
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+
+    .tool-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .badge {
+      font-size: 0.74rem;
+      padding: 4px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #111827;
+    }
+    .badge.ok { border-color: #22c55e66; color: #86efac; }
+    .badge.fail { border-color: #ef444466; color: #fca5a5; }
+
+    .feed-panel {
+      display: flex;
+      flex-direction: column;
+      height: 76vh;
+      min-height: 460px;
+    }
+
+    .feed-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .feed-list {
+      flex: 1;
+      overflow-y: auto;
+      padding-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .msg {
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: #0b111e;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+    .msg.user { border-left: 3px solid var(--idle); }
+    .msg.assistant { border-left: 3px solid var(--speaking); }
+    .msg.notice { border-left: 3px solid var(--thinking); font-size: 0.86rem; color: var(--muted); }
+    .msg.error { border-left: 3px solid var(--error); color: #fecaca; }
+
+    .meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.72rem;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="card sidebar">
+      <div class="brand">
+        <span>VICTOR HUD</span>
+        <span class="conn-pill">
+          <span id="connDot" class="dot"></span>
+          <span id="connText">Disconnected</span>
+        </span>
+      </div>
+
+      <div class="orb-wrap">
+        <div id="stateOrb" class="orb" data-state="IDLE"></div>
+        <div id="stateLabel" class="state-label">IDLE</div>
+        <div id="stateReason" class="state-reason">Waiting for bridge...</div>
+      </div>
+
+      <button id="stopBtn" class="btn-stop" disabled>Stop Speaking</button>
+
+      <div class="tools-box">
+        <div class="section-title">Recent Tools</div>
+        <div id="toolBadges" class="tool-badges">
+          <span class="badge">None yet</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="card feed-panel">
+      <div class="feed-header">
+        <span class="section-title" style="margin:0;">Live Stream (<span id="wsUrl">ws://127.0.0.1:8765</span>)</span>
+        <span id="seqCounter" style="font-size:0.75rem;color:var(--muted);">seq: 0</span>
+      </div>
+      <div id="feedList" class="feed-list"></div>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const port = params.get("port") || "8765";
+      const wsUrl = "ws://127.0.0.1:" + port;
+      document.getElementById("wsUrl").textContent = wsUrl;
+
+      const connDot = document.getElementById("connDot");
+      const connText = document.getElementById("connText");
+      const stateOrb = document.getElementById("stateOrb");
+      const stateLabel = document.getElementById("stateLabel");
+      const stateReason = document.getElementById("stateReason");
+      const stopBtn = document.getElementById("stopBtn");
+      const toolBadges = document.getElementById("toolBadges");
+      const feedList = document.getElementById("feedList");
+      const seqCounter = document.getElementById("seqCounter");
+
+      let ws = null;
+      const recentTools = [];
+
+      function setState(state, reason) {
+        const s = state || "IDLE";
+        stateOrb.setAttribute("data-state", s);
+        stateLabel.textContent = s;
+        stateReason.textContent = reason || "";
+      }
+
+      function addCard(kind, title, body, rightMeta) {
+        const card = document.createElement("div");
+        card.className = "msg " + kind;
+
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        const left = document.createElement("span");
+        left.textContent = title;
+        const right = document.createElement("span");
+        right.textContent = rightMeta || "";
+        meta.appendChild(left);
+        meta.appendChild(right);
+
+        const content = document.createElement("div");
+        content.textContent = body;
+
+        card.appendChild(meta);
+        card.appendChild(content);
+        feedList.appendChild(card);
+        while (feedList.children.length > 80) {
+          feedList.removeChild(feedList.firstChild);
+        }
+        feedList.scrollTop = feedList.scrollHeight;
+      }
+
+      function addToolBadge(payload) {
+        const name = payload.tool_name || "tool";
+        const ok = Boolean(payload.ok);
+        recentTools.unshift({ name, ok, summary: payload.summary || "" });
+        if (recentTools.length > 8) recentTools.pop();
+
+        toolBadges.innerHTML = "";
+        for (const t of recentTools) {
+          const el = document.createElement("span");
+          el.className = "badge " + (t.ok ? "ok" : "fail");
+          el.title = t.summary;
+          el.textContent = (t.ok ? "[OK] " : "[ERR] ") + t.name;
+          toolBadges.appendChild(el);
+        }
+      }
+
+      function handleEvent(ev, fromSnapshot) {
+        if (!ev || !ev.type) return;
+        if (typeof ev.seq === "number") {
+          seqCounter.textContent = "seq: " + ev.seq;
+        }
+        const p = ev.payload || {};
+
+        if (ev.type === "SNAPSHOT") {
+          setState(p.state || "IDLE", "Connected snapshot");
+          feedList.innerHTML = "";
+          const buffered = Array.isArray(p.events) ? p.events : [];
+          for (const item of buffered) {
+            handleEvent(item, true);
+          }
+          return;
+        }
+
+        if (ev.type === "STATE_CHANGED") {
+          setState(p.state, p.reason || "");
+          return;
+        }
+
+        if (ev.type === "USER_TRANSCRIPT") {
+          addCard("user", "YOU", p.text || "", p.segment_id || p.source || "");
+          return;
+        }
+
+        if (ev.type === "ASSISTANT_RESPONSE") {
+          const badge = [p.route, p.intent, p.provider, typeof p.latency_ms === "number" ? p.latency_ms + " ms" : ""]
+            .filter(Boolean)
+            .join(" | ");
+          addCard("assistant", "VICTOR", p.text || "", badge);
+          return;
+        }
+
+        if (ev.type === "TOOL_CALLED") {
+          addToolBadge(p);
+          if (!fromSnapshot) {
+            addCard("notice", "TOOL: " + (p.tool_name || "unknown"), p.summary || (p.ok ? "ok" : "failed"), p.intent || "");
+          }
+          return;
+        }
+
+        if (ev.type === "SYSTEM_NOTICE") {
+          addCard("notice", "SYSTEM", p.message || "", p.source || "");
+          return;
+        }
+
+        if (ev.type === "ERROR") {
+          addCard("error", "ERROR", p.message || "Unknown error", p.source || "");
+        }
+      }
+
+      stopBtn.addEventListener("click", function () {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ cmd: "stop_tts" }));
+        }
+      });
+
+      function connect() {
+        ws = new WebSocket(wsUrl);
+        ws.addEventListener("open", function () {
+          connDot.classList.add("connected");
+          connText.textContent = "Connected";
+          stopBtn.disabled = false;
+        });
+
+        ws.addEventListener("message", function (msg) {
+          try {
+            handleEvent(JSON.parse(msg.data), false);
+          } catch (_err) {}
+        });
+
+        ws.addEventListener("close", function () {
+          connDot.classList.remove("connected");
+          connText.textContent = "Reconnecting...";
+          stopBtn.disabled = true;
+          setState("IDLE", "Bridge disconnected");
+          setTimeout(connect, 1500);
+        });
+
+        ws.addEventListener("error", function () {
+          try { ws.close(); } catch (_err) {}
+        });
+      }
+
+      connect();
+    })();
+  </script>
+</body>
+</html>

@@ -105,6 +105,7 @@ class HybridLLMBrain:
         tools: Sequence[dict[str, Any]] | None = None,
         tool_executor: Callable[[LLMToolCall], dict[str, Any]] | None = None,
         max_tool_rounds: int = 2,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> LLMResponse:
         """Query configured LLM providers in order with automatic failover and bounded tool calls."""
         prompt_text = (user_text or "").strip()
@@ -182,6 +183,18 @@ class HybridLLMBrain:
                                 "error": str(tool_exc),
                             }
                         collected_results.append(tool_out)
+                        if on_tool_call is not None and getattr(tool_executor, "on_tool_call", None) is None:
+                            try:
+                                on_tool_call(
+                                    {
+                                        "tool_name": str(tool_out.get("tool") or tc.name),
+                                        "ok": bool(tool_out.get("ok", False)),
+                                        "summary": str(tool_out.get("message") or tool_out.get("error") or ""),
+                                        "intent": str(tool_out.get("intent") or ""),
+                                    }
+                                )
+                            except Exception:
+                                pass
                         turn_messages.append(
                             LLMMessage(
                                 role="tool",

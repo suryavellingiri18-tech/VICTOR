@@ -47,6 +47,7 @@ class ReflexDispatcher:
         confirmation_ttl_s: float = 30.0,
         app_launch_wait_s: float = 1.5,
         clock_fn: Callable[[], float] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -63,7 +64,17 @@ class ReflexDispatcher:
             window_handler=self.window_handler,
             app_launch_wait_s=app_launch_wait_s,
             clock_fn=self._clock,
+            on_tool_call=on_tool_call,
         )
+
+    @property
+    def on_tool_call(self) -> Callable[[dict[str, Any]], None] | None:
+        """Callback invoked when an allowlisted LLM tool executes."""
+        return self._tool_executor.on_tool_call
+
+    @on_tool_call.setter
+    def on_tool_call(self, fn: Callable[[dict[str, Any]], None] | None) -> None:
+        self._tool_executor.on_tool_call = fn
 
     @property
     def has_pending_confirmation(self) -> bool:

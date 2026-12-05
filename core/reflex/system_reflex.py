@@ -90,6 +90,14 @@ class SystemActionBackend(ABC):
         """Adjust system volume ('up', 'down', 'set', or 'get')."""
         raise NotImplementedError
 
+    def media_control(self, action: str) -> tuple[bool, str]:
+        """Send media playback key ('play_pause', 'next', 'prev')."""
+        raise NotImplementedError
+
+    def lock_workstation(self) -> tuple[bool, str]:
+        """Lock the active desktop session."""
+        raise NotImplementedError
+
 
 class PlaceholderSystemActionBackend(SystemActionBackend):
     """Safe placeholder backend returning documented stub responses for corpus compatibility."""
@@ -115,6 +123,12 @@ class PlaceholderSystemActionBackend(SystemActionBackend):
         detail = f"to {level}%" if level is not None else (f"{action} by {delta}%" if delta is not None else action)
         return True, f"[Placeholder] Volume {detail} requested."
 
+    def media_control(self, action: str) -> tuple[bool, str]:
+        return True, f"[Placeholder] Media '{action}' requested."
+
+    def lock_workstation(self) -> tuple[bool, str]:
+        return True, "[Placeholder] Workstation lock requested."
+
 
 class MockSystemActionBackend(SystemActionBackend):
     """Deterministic recording backend enforcing app allowlists for unit tests."""
@@ -126,6 +140,8 @@ class MockSystemActionBackend(SystemActionBackend):
         self.opened_apps: list[str] = []
         self.mute_actions: list[bool] = []
         self.volume_actions: list[tuple[str, int | None]] = []
+        self.media_actions: list[str] = []
+        self.lock_calls: int = 0
 
     def open_app(self, app_name: str) -> tuple[bool, str]:
         canonical = resolve_allowlisted_app(app_name)
@@ -175,6 +191,22 @@ class MockSystemActionBackend(SystemActionBackend):
             return True, f"Set volume to {clamped}%."
         self.volume_actions.append((act, level))
         return False, f"Unsupported volume action: {action}."
+
+    def media_control(self, action: str) -> tuple[bool, str]:
+        act = (action or "").strip().lower()
+        if act not in ("play_pause", "next", "prev"):
+            return False, f"Unsupported media action: {action}."
+        self.media_actions.append(act)
+        labels = {
+            "play_pause": "Toggled media playback.",
+            "next": "Skipped to next track.",
+            "prev": "Returned to previous track.",
+        }
+        return True, labels[act]
+
+    def lock_workstation(self) -> tuple[bool, str]:
+        self.lock_calls += 1
+        return True, "Locked workstation."
 
 
 def _guid_bytes(guid_str: str) -> ctypes.Array[ctypes.c_ubyte]:
@@ -319,6 +351,9 @@ class Win32SystemActionBackend(SystemActionBackend):
     VK_VOLUME_MUTE = 0xAD
     VK_VOLUME_DOWN = 0xAE
     VK_VOLUME_UP = 0xAF
+    VK_MEDIA_NEXT_TRACK = 0xB0
+    VK_MEDIA_PREV_TRACK = 0xB1
+    VK_MEDIA_PLAY_PAUSE = 0xB3
     KEYEVENTF_KEYUP = 0x0002
 
     def __init__(
@@ -478,6 +513,23 @@ class Win32SystemActionBackend(SystemActionBackend):
             return True, f"Set volume to {clamped}%."
         return False, f"Unsupported volume action: {action}."
 
+    def media_control(self, action: str) -> tuple[bool, str]:
+        act = (action or "").strip().lower()
+        vk_map = {
+            "play_pause": (self.VK_MEDIA_PLAY_PAUSE, "Toggled media playback."),
+            "next": (self.VK_MEDIA_NEXT_TRACK, "Skipped to next track."),
+            "prev": (self.VK_MEDIA_PREV_TRACK, "Returned to previous track."),
+        }
+        spec = vk_map.get(act)
+        if spec is None:
+            return False, f"Unsupported media action: {action}."
+        self._tap_vk(spec[0], times=1)
+        return True, spec[1]
+
+    def lock_workstation(self) -> tuple[bool, str]:
+        ok = bool(self._user32.LockWorkStation())
+        return ok, "Locked workstation." if ok else "Could not lock workstation."
+
 
 def create_default_system_backend() -> SystemActionBackend:
     """Return Win32SystemActionBackend on Windows, or MockSystemActionBackend elsewhere."""
@@ -578,6 +630,33 @@ class SystemReflexHandler:
                 intent=intent,
                 response_text=msg,
                 data={"action": action, "level": level, "delta": delta},
+            )
+
+        if intent == "audio.media":
+            action = str(args.get("action", "")).strip().lower()
+            ok, msg = self.action_backend.media_control(action)
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=msg,
+                data={"action": action},
+                error=None if ok else msg,
+            )
+
+        if intent == "system.lock":
+            if not bool(args.get("confirmed", False)):
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="Workstation lock requires explicit confirmation.",
+                    error="Missing lock confirmation.",
+                )
+            ok, msg = self.action_backend.lock_workstation()
+            return ReflexResult(
+                handled=ok,
+                intent=intent,
+                response_text=msg,
+                error=None if ok else msg,
             )
 
         return ReflexResult(

@@ -83,6 +83,14 @@ desktop.ini
 
 # Node / Frontend / Tauri dependencies and build outputs (for future phases)
 node_modules/
+ui/hud/node_modules/
+ui/hud/dist/
 .npm/
 out/
 src-tauri/target/
+
+# Local IDE & Impeccable runtime state
+.gemini/
+.impeccable/config.local.json
+.impeccable/hook.cache.json
+*.task

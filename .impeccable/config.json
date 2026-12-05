@@ -1,0 +1,15 @@
+{
+  "buildPath": "code",
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "inter",
+        "createdAt": "2026-12-05T11:19:17.315Z",
+        "reason": "Incumbent typography documented in DESIGN.md with Segoe UI and system-ui fallback"
+      }
+    ]
+  }
+}

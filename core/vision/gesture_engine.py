@@ -1,0 +1,688 @@
+"""VICTOR — Privacy-Locked Opt-In 21-Landmark Hand Gesture Engine (Stage 4B).
+
+Captures low-resolution (320x240) webcam frames ONLY after explicit opt-in via
+HUD WebSocket command (`set_vision`) or `--vision` CLI flag. Releases all capture
+handles immediately when toggled off or closed so the camera LED turns off.
+
+Supports MediaPipe Tasks (`HandLandmarker`) in mediapipe >= 1.x as well as
+legacy `mp.solutions.hands` when present. Never binds destructive actions
+(workstation lock, power, window.close) to hand gestures.
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+from dataclasses import dataclass
+import logging
+import math
+import os
+import sys
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+from core.events.bus import EventBus
+from core.events.contracts import AssistantState, EventType
+
+logger = logging.getLogger("victor.vision.gesture_engine")
+
+DEFAULT_MODEL_PATH = os.path.join("models", "hand_landmarker.task")
+ALLOWED_GESTURE_INTENTS = frozenset({"audio.volume", "audio.mute", "audio.media", "tts.stop"})
+
+# Normalized Euclidean helpers on MediaPipe 21-point hand topology:
+# 0: WRIST, 4: THUMB_TIP, 5: INDEX_MCP, 6: INDEX_PIP, 8: INDEX_TIP,
+# 9: MIDDLE_MCP, 10: MIDDLE_PIP, 12: MIDDLE_TIP,
+# 14: RING_PIP, 16: RING_TIP, 17: PINKY_MCP, 18: PINKY_PIP, 20: PINKY_TIP
+
+
+def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+@dataclass(frozen=True)
+class GestureClassification:
+    """Single-frame classification and optional debounced reflex command."""
+
+    gesture: str
+    confidence: float
+    pinch_pct: int | None = None
+    action: tuple[str, dict[str, Any]] | None = None
+
+
+class GestureClassifier:
+    """Deterministic stateful 21-landmark classifier with debounces and cooldowns."""
+
+    def __init__(
+        self,
+        *,
+        pinch_engage_s: float = 0.18,
+        pinch_throttle_s: float = 0.10,
+        pinch_deadzone_pct: int = 2,
+        palm_hold_s: float = 0.60,
+        palm_cooldown_s: float = 1.50,
+        fist_hold_s: float = 0.70,
+        fist_cooldown_s: float = 1.50,
+        swipe_window_s: float = 0.35,
+        swipe_min_dx: float = 0.16,
+        swipe_cooldown_s: float = 1.20,
+        initial_muted: bool = False,
+    ) -> None:
+        self.pinch_engage_s = max(0.05, float(pinch_engage_s))
+        self.pinch_throttle_s = max(0.02, float(pinch_throttle_s))
+        self.pinch_deadzone_pct = max(1, int(pinch_deadzone_pct))
+        self.palm_hold_s = max(0.2, float(palm_hold_s))
+        self.palm_cooldown_s = max(0.2, float(palm_cooldown_s))
+        self.fist_hold_s = max(0.2, float(fist_hold_s))
+        self.fist_cooldown_s = max(0.2, float(fist_cooldown_s))
+        self.swipe_window_s = max(0.1, float(swipe_window_s))
+        self.swipe_min_dx = max(0.05, float(swipe_min_dx))
+        self.swipe_cooldown_s = max(0.2, float(swipe_cooldown_s))
+
+        self._pinch_start_ts: float | None = None
+        self._pinch_engaged: bool = False
+        self._last_pinch_sent_ts: float = 0.0
+        self._last_pinch_pct: int | None = None
+
+        self._palm_start_ts: float | None = None
+        self._palm_cooldown_until: float = 0.0
+
+        self._fist_start_ts: float | None = None
+        self._fist_cooldown_until: float = 0.0
+        self._muted: bool = bool(initial_muted)
+
+        self._index_trail: collections.deque[tuple[float, float, float]] = collections.deque(maxlen=16)
+        self._swipe_cooldown_until: float = 0.0
+
+    def reset(self) -> None:
+        """Clear transient holds when hand disappears or vision stops."""
+        self._pinch_start_ts = None
+        self._pinch_engaged = False
+        self._palm_start_ts = None
+        self._fist_start_ts = None
+        self._index_trail.clear()
+
+    def sync_muted(self, muted: bool) -> None:
+        """Synchronize local mute toggle state with telemetry if known."""
+        self._muted = bool(muted)
+
+    @staticmethod
+    def _finger_extended(
+        pts: Sequence[tuple[float, float]],
+        pip_idx: int,
+        tip_idx: int,
+        palm_len: float,
+    ) -> bool:
+        wrist = pts[0]
+        tip_d = _dist(pts[tip_idx], wrist)
+        pip_d = _dist(pts[pip_idx], wrist)
+        return tip_d > max(pip_d * 1.10, palm_len * 1.25)
+
+    @staticmethod
+    def _finger_curled(
+        pts: Sequence[tuple[float, float]],
+        pip_idx: int,
+        tip_idx: int,
+        palm_len: float,
+    ) -> bool:
+        wrist = pts[0]
+        tip_d = _dist(pts[tip_idx], wrist)
+        pip_d = _dist(pts[pip_idx], wrist)
+        return tip_d < max(pip_d * 1.02, palm_len * 1.15)
+
+    @staticmethod
+    def _map_vertical_to_pct(y_norm: float) -> int:
+        # Higher hand in frame (smaller y) -> 100%, lower hand (larger y) -> 0%
+        lo, hi = 0.22, 0.78
+        ratio = (hi - y_norm) / (hi - lo)
+        return max(0, min(100, int(round(max(0.0, min(1.0, ratio)) * 100))))
+
+    def update(
+        self,
+        landmarks: Sequence[Sequence[float]] | None,
+        *,
+        now: float,
+        is_speaking: bool = False,
+        confidence: float = 0.9,
+    ) -> GestureClassification:
+        """Inspect 21 normalized [x, y] landmarks and return gesture + debounced action."""
+        if not landmarks or len(landmarks) < 21:
+            self.reset()
+            return GestureClassification(gesture="none", confidence=0.0)
+
+        pts: list[tuple[float, float]] = [
+            (float(p[0]), float(p[1])) for p in landmarks[:21]
+        ]
+        palm_len = max(0.05, _dist(pts[0], pts[9]))
+
+        idx_ext = self._finger_extended(pts, 6, 8, palm_len)
+        mid_ext = self._finger_extended(pts, 10, 12, palm_len)
+        ring_ext = self._finger_extended(pts, 14, 16, palm_len)
+        pinky_ext = self._finger_extended(pts, 18, 20, palm_len)
+
+        idx_curled = self._finger_curled(pts, 6, 8, palm_len)
+        mid_curled = self._finger_curled(pts, 10, 12, palm_len)
+        ring_curled = self._finger_curled(pts, 14, 16, palm_len)
+        pinky_curled = self._finger_curled(pts, 18, 20, palm_len)
+
+        pinch_dist = _dist(pts[4], pts[8]) / palm_len
+        thumb_spread = _dist(pts[4], pts[17]) / palm_len
+        thumb_tucked = _dist(pts[4], pts[5]) <= palm_len * 0.85 or thumb_spread <= 0.78
+        is_closed_fist = (
+            idx_curled and mid_curled and ring_curled and pinky_curled and thumb_tucked
+        )
+
+        # 1. Pinch -> Live master volume control (never triggered by a balled closed fist)
+        pinch_threshold = 0.52 if self._pinch_engaged else 0.36
+        if not is_closed_fist and pinch_dist <= pinch_threshold:
+            self._palm_start_ts = None
+            self._fist_start_ts = None
+            self._index_trail.clear()
+            if self._pinch_start_ts is None:
+                self._pinch_start_ts = now
+            mid_y = (pts[4][1] + pts[8][1]) * 0.5
+            pct = self._map_vertical_to_pct(mid_y)
+            action: tuple[str, dict[str, Any]] | None = None
+            if (now - self._pinch_start_ts) >= self.pinch_engage_s:
+                self._pinch_engaged = True
+                pct_delta_ok = (
+                    self._last_pinch_pct is None
+                    or abs(pct - self._last_pinch_pct) >= self.pinch_deadzone_pct
+                )
+                if pct_delta_ok and (now - self._last_pinch_sent_ts) >= self.pinch_throttle_s:
+                    self._last_pinch_pct = pct
+                    self._last_pinch_sent_ts = now
+                    action = ("audio.volume", {"action": "set", "level": pct})
+            return GestureClassification(
+                gesture="pinch" if self._pinch_engaged else "pinch_hold",
+                confidence=float(confidence),
+                pinch_pct=pct,
+                action=action,
+            )
+        self._pinch_start_ts = None
+        self._pinch_engaged = False
+
+        # 2. Quick Index Swipe Left / Right (index extended alone) -> Media prev/next
+        index_pointing_only = idx_ext and mid_curled and ring_curled and pinky_curled
+        if index_pointing_only and now >= self._swipe_cooldown_until:
+            self._palm_start_ts = None
+            self._fist_start_ts = None
+            tip_x, tip_y = pts[8]
+            self._index_trail.append((now, tip_x, tip_y))
+            while self._index_trail and (now - self._index_trail[0][0]) > self.swipe_window_s:
+                self._index_trail.popleft()
+            if len(self._index_trail) >= 2:
+                _t0, x0, y0 = self._index_trail[0]
+                dx = tip_x - x0
+                dy = tip_y - y0
+                if abs(dx) >= self.swipe_min_dx and abs(dx) > 2.0 * abs(dy):
+                    self._swipe_cooldown_until = now + self.swipe_cooldown_s
+                    self._index_trail.clear()
+                    media_act = "next" if dx > 0 else "prev"
+                    return GestureClassification(
+                        gesture=f"swipe_{media_act}",
+                        confidence=float(confidence),
+                        action=("audio.media", {"action": media_act}),
+                    )
+            return GestureClassification(gesture="point", confidence=float(confidence))
+        self._index_trail.clear()
+
+        # 3. Open Palm Hold (~600ms) -> Stop TTS if speaking, else toggle media play/pause
+        if idx_ext and mid_ext and ring_ext and pinky_ext and thumb_spread > 0.68:
+            self._fist_start_ts = None
+            if now < self._palm_cooldown_until:
+                return GestureClassification(gesture="open_palm", confidence=float(confidence))
+            if self._palm_start_ts is None:
+                self._palm_start_ts = now
+            held_for = now - self._palm_start_ts
+            if held_for >= self.palm_hold_s:
+                self._palm_start_ts = None
+                self._palm_cooldown_until = now + self.palm_cooldown_s
+                act = ("tts.stop", {}) if is_speaking else ("audio.media", {"action": "play_pause"})
+                return GestureClassification(
+                    gesture="palm_hold",
+                    confidence=float(confidence),
+                    action=act,
+                )
+            return GestureClassification(gesture="open_palm", confidence=float(confidence))
+        self._palm_start_ts = None
+
+        # 4. Closed Fist Hold (~700ms) -> Toggle mute/unmute
+        if is_closed_fist:
+            if now < self._fist_cooldown_until:
+                return GestureClassification(gesture="closed_fist", confidence=float(confidence))
+            if self._fist_start_ts is None:
+                self._fist_start_ts = now
+            held_for = now - self._fist_start_ts
+            if held_for >= self.fist_hold_s:
+                self._fist_start_ts = None
+                self._fist_cooldown_until = now + self.fist_cooldown_s
+                self._muted = not self._muted
+                return GestureClassification(
+                    gesture="fist_hold",
+                    confidence=float(confidence),
+                    action=("audio.mute", {"mute": self._muted}),
+                )
+            return GestureClassification(gesture="closed_fist", confidence=float(confidence))
+        self._fist_start_ts = None
+
+        return GestureClassification(gesture="hand", confidence=float(confidence))
+
+
+class _MediaPipeHandDetector:
+    """Thin adapter supporting MediaPipe Tasks HandLandmarker (>=1.x) or mp.solutions.hands."""
+
+    def __init__(self, model_path: str = DEFAULT_MODEL_PATH) -> None:
+        import mediapipe as mp  # lazy import so startup/tests require zero camera deps
+
+        self._mp = mp
+        self._mode = ""
+        self._detector: Any = None
+        self._last_ts_ms = 0
+
+        if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
+            self._mode = "solutions"
+            self._detector = mp.solutions.hands.Hands(
+                static_image_mode=False,
+                max_num_hands=1,
+                model_complexity=0,
+                min_detection_confidence=0.55,
+                min_tracking_confidence=0.50,
+            )
+            return
+
+        if hasattr(mp, "tasks"):
+            from mediapipe.tasks.python import core as mp_core
+            from mediapipe.tasks.python import vision as mp_vision
+
+            resolved = os.path.abspath(model_path)
+            if not os.path.isfile(resolved):
+                raise FileNotFoundError(
+                    f"MediaPipe hand model missing at '{model_path}'. "
+                    "Download hand_landmarker.task into models/."
+                )
+            opts = mp_vision.HandLandmarkerOptions(
+                base_options=mp_core.base_options.BaseOptions(model_asset_path=resolved),
+                running_mode=mp_vision.RunningMode.VIDEO,
+                num_hands=1,
+                min_hand_detection_confidence=0.55,
+                min_hand_presence_confidence=0.55,
+                min_tracking_confidence=0.50,
+            )
+            self._mode = "tasks"
+            self._detector = mp_vision.HandLandmarker.create_from_options(opts)
+            return
+
+        raise RuntimeError("Installed mediapipe package provides neither solutions.hands nor tasks.HandLandmarker.")
+
+    def detect_rgb(self, rgb_frame: Any, timestamp_ms: int) -> tuple[list[list[float]] | None, float]:
+        if self._mode == "solutions":
+            res = self._detector.process(rgb_frame)
+            multi = getattr(res, "multi_hand_landmarks", None)
+            if not multi:
+                return None, 0.0
+            hand = multi[0]
+            pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in hand.landmark]
+            conf = 0.9
+            handed = getattr(res, "multi_handedness", None)
+            if handed and handed[0].classification:
+                conf = float(handed[0].classification[0].score)
+            return pts, round(conf, 3)
+
+        ts_ms = max(self._last_ts_ms + 1, int(timestamp_ms))
+        self._last_ts_ms = ts_ms
+        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb_frame)
+        res = self._detector.detect_for_video(mp_img, ts_ms)
+        hands = getattr(res, "hand_landmarks", None)
+        if not hands:
+            return None, 0.0
+        pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in hands[0]]
+        conf = 0.9
+        handed = getattr(res, "handedness", None)
+        if handed and handed[0]:
+            conf = float(getattr(handed[0][0], "score", 0.9))
+        return pts, round(conf, 3)
+
+    def close(self) -> None:
+        if self._detector is not None:
+            try:
+                self._detector.close()
+            except Exception:
+                pass
+            self._detector = None
+
+
+class VisionGestureEngine:
+    """Opt-in webcam capture + 21-landmark detector streaming to EventBus."""
+
+    def __init__(
+        self,
+        bus: EventBus,
+        *,
+        on_action: Callable[[str, dict[str, Any]], None] | None = None,
+        classifier: GestureClassifier | None = None,
+        camera_index: int = 0,
+        frame_width: int = 320,
+        frame_height: int = 240,
+        target_fps: float = 18.0,
+        emit_hz: float = 15.0,
+        model_path: str = DEFAULT_MODEL_PATH,
+        show_feed: bool = True,
+        capture_factory: Callable[[int], Any] | None = None,
+        detector_factory: Callable[[], Any] | None = None,
+        cv2_module: Any | None = None,
+    ) -> None:
+        self.bus = bus
+        self._on_action = on_action
+        self.classifier = classifier or GestureClassifier()
+        self.camera_index = int(camera_index)
+        self.frame_width = max(160, int(frame_width))
+        self.frame_height = max(120, int(frame_height))
+        self.target_fps = max(5.0, min(30.0, float(target_fps)))
+        self.emit_interval_s = 1.0 / max(5.0, min(20.0, float(emit_hz)))
+        self.model_path = model_path
+        self._capture_factory = capture_factory
+        self._detector_factory = detector_factory
+        self._cv2_override = cv2_module
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active = False
+        self._camera_ok = False
+        self._show_feed = bool(show_feed)
+        self._fps = 0.0
+        self._last_error: str | None = None
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def get_state_payload(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active": self._active,
+                "camera_ok": self._camera_ok,
+                "fps": round(self._fps, 1),
+                "show_feed": self._show_feed,
+                "error": self._last_error,
+            }
+
+    def set_show_feed(self, enabled: bool) -> dict[str, Any]:
+        """Toggle lightweight JPEG preview encoding while Vision is active."""
+        with self._lock:
+            self._show_feed = bool(enabled)
+        self._emit_vision_state()
+        return self.get_state_payload()
+
+    def set_enabled(self, enabled: bool, *, show_feed: bool | None = None) -> dict[str, Any]:
+        """Enable or disable webcam tracking strictly on explicit opt-in."""
+        if show_feed is not None:
+            with self._lock:
+                self._show_feed = bool(show_feed)
+        if enabled:
+            return self.start()
+        return self.stop()
+
+    def start(self) -> dict[str, Any]:
+        """Open camera & start worker daemon; degrades cleanly if deps/webcam absent."""
+        with self._lock:
+            if self._active and self._thread is not None and self._thread.is_alive():
+                return self.get_state_payload()
+
+        self._stop_event.clear()
+        self.classifier.reset()
+
+        cv2_mod = self._cv2_override
+        if cv2_mod is None and (self._capture_factory is None or self._detector_factory is None):
+            try:
+                import cv2 as real_cv2  # type: ignore
+
+                cv2_mod = real_cv2
+            except ImportError:
+                err = "opencv-python is not installed in this environment."
+                return self._fail_inactive(err)
+
+        try:
+            detector = (
+                self._detector_factory()
+                if self._detector_factory is not None
+                else _MediaPipeHandDetector(model_path=self.model_path)
+            )
+        except Exception as exc:
+            return self._fail_inactive(f"Hand landmark model unavailable: {exc}")
+
+        try:
+            cap = (
+                self._capture_factory(self.camera_index)
+                if self._capture_factory is not None
+                else self._open_default_capture(cv2_mod, self.camera_index)
+            )
+        except Exception as exc:
+            self._close_detector(detector)
+            return self._fail_inactive(f"Webcam could not be opened: {exc}")
+
+        if cap is None or not cap.isOpened():
+            self._release_capture(cap)
+            self._close_detector(detector)
+            return self._fail_inactive("No webcam device available.")
+
+        if hasattr(cap, "set"):
+            try:
+                width_prop = getattr(cv2_mod, "CAP_PROP_FRAME_WIDTH", 3) if cv2_mod else 3
+                height_prop = getattr(cv2_mod, "CAP_PROP_FRAME_HEIGHT", 4) if cv2_mod else 4
+                cap.set(width_prop, self.frame_width)
+                cap.set(height_prop, self.frame_height)
+            except Exception:
+                pass
+
+        with self._lock:
+            self._active = True
+            self._camera_ok = True
+            self._fps = 0.0
+            self._last_error = None
+            th = threading.Thread(
+                target=self._worker_loop,
+                args=(cap, detector, cv2_mod),
+                name="VictorVision",
+                daemon=True,
+            )
+            self._thread = th
+
+        self._emit_vision_state()
+        th.start()
+        return self.get_state_payload()
+
+    def stop(self) -> dict[str, Any]:
+        """Stop capture thread and release webcam immediately."""
+        self._stop_event.set()
+        with self._lock:
+            th = self._thread
+            self._thread = None
+
+        if th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=2.0)
+
+        self.classifier.reset()
+        with self._lock:
+            self._active = False
+            self._camera_ok = False
+            self._fps = 0.0
+            self._last_error = None
+
+        self._emit_vision_state()
+        self.bus.emit(
+            EventType.HAND_LANDMARKS,
+            {
+                "detected": False,
+                "landmarks": [],
+                "gesture": "none",
+                "confidence": 0.0,
+                "pinch_pct": None,
+                "frame_b64": None,
+            },
+            record_history=False,
+        )
+        return self.get_state_payload()
+
+    @staticmethod
+    def _encode_jpeg_b64(cv2_mod: Any, bgr_frame: Any) -> str | None:
+        if cv2_mod is None or bgr_frame is None:
+            return None
+        try:
+            resize_fn = getattr(cv2_mod, "resize", None)
+            imencode_fn = getattr(cv2_mod, "imencode", None)
+            if resize_fn is None or imencode_fn is None:
+                return None
+            small = resize_fn(bgr_frame, (320, 180))
+            qual_flag = int(getattr(cv2_mod, "IMWRITE_JPEG_QUALITY", 1))
+            ok, encoded = imencode_fn(".jpg", small, [qual_flag, 55])
+            if not ok or encoded is None:
+                return None
+            raw_bytes = encoded.tobytes() if hasattr(encoded, "tobytes") else bytes(encoded)
+            return base64.b64encode(raw_bytes).decode("ascii")
+        except Exception:
+            return None
+
+    def _fail_inactive(self, error_msg: str) -> dict[str, Any]:
+        with self._lock:
+            self._active = False
+            self._camera_ok = False
+            self._fps = 0.0
+            self._last_error = error_msg
+        self._emit_vision_state()
+        self.bus.emit(EventType.ERROR, {"source": "vision", "message": error_msg})
+        return self.get_state_payload()
+
+    def _emit_vision_state(self) -> None:
+        self.bus.emit(EventType.VISION_STATE, self.get_state_payload())
+
+    @staticmethod
+    def _open_default_capture(cv2_mod: Any, index: int) -> Any:
+        if sys.platform == "win32" and hasattr(cv2_mod, "CAP_DSHOW"):
+            cap = cv2_mod.VideoCapture(index, cv2_mod.CAP_DSHOW)
+            if cap is not None and cap.isOpened():
+                return cap
+            VisionGestureEngine._release_capture(cap)
+        return cv2_mod.VideoCapture(index)
+
+    @staticmethod
+    def _release_capture(cap: Any) -> None:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _close_detector(detector: Any) -> None:
+        if detector is not None and hasattr(detector, "close"):
+            try:
+                detector.close()
+            except Exception:
+                pass
+
+    def _worker_loop(self, cap: Any, detector: Any, cv2_mod: Any) -> None:
+        frame_period = 1.0 / self.target_fps
+        last_emit = 0.0
+        last_fps_emit = time.monotonic()
+        frame_count = 0
+        t0_ms = int(time.monotonic() * 1000)
+
+        try:
+            while not self._stop_event.is_set():
+                loop_start = time.monotonic()
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    with self._lock:
+                        self._active = False
+                        self._camera_ok = False
+                        self._fps = 0.0
+                        self._last_error = "Camera stream ended unexpectedly."
+                    self._emit_vision_state()
+                    self.bus.emit(
+                        EventType.ERROR,
+                        {"source": "vision", "message": "Camera stream ended unexpectedly."},
+                    )
+                    break
+
+                frame_mirrored = frame
+                rgb = frame
+                if cv2_mod is not None:
+                    try:
+                        frame_mirrored = cv2_mod.flip(frame, 1)
+                        rgb = cv2_mod.cvtColor(frame_mirrored, cv2_mod.COLOR_BGR2RGB)
+                    except Exception:
+                        frame_mirrored = frame
+                        rgb = frame
+
+                now = time.monotonic()
+                ts_ms = max(1, int(now * 1000) - t0_ms)
+                landmarks, confidence = detector.detect_rgb(rgb, ts_ms)
+
+                speaking = self.bus.current_state == AssistantState.SPEAKING
+                result = self.classifier.update(
+                    landmarks,
+                    now=now,
+                    is_speaking=speaking,
+                    confidence=confidence,
+                )
+
+                if result.action is not None:
+                    intent, args = result.action
+                    if intent in ALLOWED_GESTURE_INTENTS:
+                        self.bus.emit(
+                            EventType.GESTURE_DETECTED,
+                            {
+                                "gesture": result.gesture,
+                                "confidence": result.confidence,
+                                "intent": intent,
+                                "pinch_pct": result.pinch_pct,
+                            },
+                        )
+                        if self._on_action is not None:
+                            try:
+                                self._on_action(intent, args)
+                            except Exception as exc:
+                                logger.warning("[VisionGestureEngine] Gesture action failed: %s", exc)
+
+                frame_count += 1
+                fps_elapsed = now - last_fps_emit
+                if fps_elapsed >= 1.0:
+                    with self._lock:
+                        self._fps = frame_count / fps_elapsed
+                    frame_count = 0
+                    last_fps_emit = now
+                    self._emit_vision_state()
+
+                if (now - last_emit) >= self.emit_interval_s:
+                    last_emit = now
+                    with self._lock:
+                        send_feed = self._show_feed
+                    frame_b64 = (
+                        self._encode_jpeg_b64(cv2_mod, frame_mirrored) if send_feed else None
+                    )
+                    self.bus.emit(
+                        EventType.HAND_LANDMARKS,
+                        {
+                            "detected": bool(landmarks),
+                            "landmarks": landmarks or [],
+                            "gesture": result.gesture,
+                            "confidence": result.confidence,
+                            "pinch_pct": result.pinch_pct,
+                            "frame_b64": frame_b64,
+                        },
+                        record_history=False,
+                    )
+
+                spent = time.monotonic() - loop_start
+                sleep_for = frame_period - spent
+                if sleep_for > 0:
+                    self._stop_event.wait(sleep_for)
+        finally:
+            self._release_capture(cap)
+            self._close_detector(detector)
+            with self._lock:
+                self._active = False
+                self._camera_ok = False

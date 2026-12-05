@@ -1,0 +1,239 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-05T16:30:00+05:30",
+  "title": "Design System: VICTOR Desktop HUD",
+  "extensions": {
+    "colorMeta": {
+      "signal-crimson": {
+        "role": "primary",
+        "displayName": "Signal Crimson",
+        "canonical": "#e11d48",
+        "tonalRamp": ["#2d0710", "#4c0a19", "#780f28", "#a81437", "#e11d48", "#f43f67", "#fb718e", "#ffd5df"]
+      },
+      "telemetry-emerald": {
+        "role": "secondary",
+        "displayName": "Telemetry Emerald",
+        "canonical": "#10b981",
+        "tonalRamp": ["#05261b", "#09422f", "#0d6346", "#0e8a60", "#10b981", "#34d399", "#6ee7b7", "#d1fae5"]
+      },
+      "telemetry-amber": {
+        "role": "secondary",
+        "displayName": "Telemetry Amber",
+        "canonical": "#f59e0b",
+        "tonalRamp": ["#2d1b02", "#4f3004", "#7c4c06", "#b47109", "#f59e0b", "#fbbf24", "#fcd34d", "#fef3c7"]
+      },
+      "void-obsidian": {
+        "role": "neutral",
+        "displayName": "Void Obsidian",
+        "canonical": "#08090b",
+        "tonalRamp": ["#08090b", "#14171f", "#1e222b", "#313643", "#4c5364", "#70788b", "#a1a8b8", "#e8ebf0"]
+      },
+      "obsidian-surface": {
+        "role": "neutral",
+        "displayName": "Obsidian Surface",
+        "canonical": "rgba(17, 19, 24, 0.88)",
+        "tonalRamp": ["#0a0b0e", "#111318", "#1a1d24", "#282c36", "#3e4452", "#62697a", "#9aa0b0", "#e4e7ec"]
+      },
+      "obsidian-elevated": {
+        "role": "neutral",
+        "displayName": "Obsidian Elevated",
+        "canonical": "rgba(24, 27, 34, 0.96)",
+        "tonalRamp": ["#0f1116", "#181b22", "#222630", "#303644", "#474f61", "#6b7488", "#a3abb9", "#ebedf1"]
+      },
+      "obsidian-border": {
+        "role": "neutral",
+        "displayName": "Obsidian Border",
+        "canonical": "#1e222b",
+        "tonalRamp": ["#111318", "#1e222b", "#2a2f3b", "#394050", "#515a6e", "#768096", "#a8b0c0", "#e6e9ef"]
+      },
+      "obsidian-border-strong": {
+        "role": "neutral",
+        "displayName": "Obsidian Border Strong",
+        "canonical": "#2c3240",
+        "tonalRamp": ["#151820", "#222732", "#2c3240", "#3e4659", "#58627a", "#7f8aa2", "#b0b8ca", "#eaedf3"]
+      },
+      "porcelain-mist": {
+        "role": "neutral",
+        "displayName": "Porcelain Mist",
+        "canonical": "#f2f3f5",
+        "tonalRamp": ["#1b1d21", "#33373f", "#535863", "#787e8c", "#a3a9b6", "#ccd0da", "#e5e7ec", "#f2f3f5"]
+      },
+      "porcelain-surface": {
+        "role": "neutral",
+        "displayName": "Porcelain Surface",
+        "canonical": "rgba(255, 255, 255, 0.94)",
+        "tonalRamp": ["#202226", "#3a3e45", "#5a606b", "#828894", "#afb4be", "#d5d8df", "#eef0f3", "#ffffff"]
+      },
+      "porcelain-border": {
+        "role": "neutral",
+        "displayName": "Porcelain Border",
+        "canonical": "#e2e5eb",
+        "tonalRamp": ["#1d2026", "#363b45", "#555c6b", "#7b8394", "#a5acb9", "#cbd0da", "#e2e5eb", "#f4f6f9"]
+      },
+      "silver-ink": {
+        "role": "neutral",
+        "displayName": "Silver Ink",
+        "canonical": "#f3f4f6",
+        "tonalRamp": ["#1b1d22", "#343841", "#545966", "#79808f", "#a3a9b7", "#ccd0da", "#e4e6ec", "#f3f4f6"]
+      },
+      "obsidian-ink": {
+        "role": "neutral",
+        "displayName": "Obsidian Ink",
+        "canonical": "#16181d",
+        "tonalRamp": ["#0c0d10", "#16181d", "#242730", "#393e4c", "#585f70", "#82899b", "#b6bcc9", "#ebedf2"]
+      },
+      "slate-secondary": {
+        "role": "neutral",
+        "displayName": "Slate Secondary",
+        "canonical": "#9ca3af",
+        "tonalRamp": ["#1a1d24", "#323743", "#505766", "#757c8d", "#9ca3af", "#b8bec8", "#d6dae1", "#f0f2f5"]
+      },
+      "muted-graphite": {
+        "role": "neutral",
+        "displayName": "Muted Graphite",
+        "canonical": "#6b7280",
+        "tonalRamp": ["#16181e", "#2b2f39", "#464c5a", "#6b7280", "#8c93a1", "#b0b6c2", "#d3d7e0", "#eef0f4"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display Clock", "purpose": "Digital HH:MM readout inside DualClock." },
+      "headline": { "displayName": "Tile Headline", "purpose": "Battery % and Weather temperature readouts." },
+      "title": { "displayName": "Module Title", "purpose": "VICTOR header wordmark, Media deck, Connectivity, and telemetry values." },
+      "body": { "displayName": "Command & Response Body", "purpose": "Command capsule text and drawer responses." },
+      "label": { "displayName": "Uppercase Kicker", "purpose": "Section labels, column heads, and archive tabs." },
+      "mono": { "displayName": "Tabular Mono", "purpose": "Live CPU/RAM/GPU metrics, toggles, ticks, and dot-matrix clock." }
+    },
+    "shadows": [
+      {
+        "name": "tile-card-ambient",
+        "value": "0 12px 30px rgba(0, 0, 0, 0.42)",
+        "purpose": "Grounds bento tiles, left dock, and command capsule on Obsidian canvas (0 8px 24px rgba(17, 24, 39, 0.06) on Porcelain)."
+      },
+      {
+        "name": "floating-overlay-lift",
+        "value": "0 18px 42px rgba(0, 0, 0, 0.65)",
+        "purpose": "Elevates response drawer, archive drawer, and circular radial launcher above tiles (0 16px 36px rgba(17, 24, 39, 0.14) on Porcelain)."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-standard",
+        "value": "140ms ease",
+        "purpose": "Subtle border, color, and dock expansion transitions across controls."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "0.01ms !important",
+        "purpose": "Halts CSS transitions and orb rotational motion under prefers-reduced-motion: reduce."
+      }
+    ],
+    "breakpoints": [
+      { "name": "desktop-compact-height", "value": "max-height: 820px and min-width: 1081px" },
+      { "name": "mobile-stack", "value": "max-width: 1080px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Icon Pill Button",
+      "kind": "button",
+      "refersTo": "icon-pill-button",
+      "description": "Translucent graphite pill button used for the OBSIDIAN/PORCELAIN switcher and header archive trigger.",
+      "html": "<button type=\"button\" class=\"ds-icon-pill\">OBSIDIAN</button>",
+      "css": ".ds-icon-pill { display: inline-flex; align-items: center; justify-content: center; height: 28px; padding: 0 11px; border-radius: 999px; background: var(--surface-1, rgba(17, 19, 24, 0.88)); border: 1px solid var(--border, #1e222b); color: var(--text-primary, #f3f4f6); font-family: \"Cascadia Mono\", Consolas, monospace; font-size: 10px; font-weight: 600; letter-spacing: 0.08em; cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease; } .ds-icon-pill:hover { border-color: var(--border-strong, #2c3240); background: var(--surface-elevated, rgba(24, 27, 34, 0.96)); } .ds-icon-pill:focus-visible { outline: 2px solid #e11d48; outline-offset: 2px; }"
+    },
+    {
+      "name": "Bento Tile Container",
+      "kind": "card",
+      "refersTo": "tile-surface",
+      "description": "Unified hairline-bordered translucent bento container shared across telemetry, clock, weather, and quick actions.",
+      "html": "<section class=\"ds-tile\"><div class=\"ds-tile-kicker\">Connectivity</div><div class=\"ds-tile-val\">Wi-Fi · Connected</div></section>",
+      "css": ".ds-tile { background: var(--surface-1, rgba(17, 19, 24, 0.88)); border: 1px solid var(--border, #1e222b); border-radius: 18px; padding: 13px 16px; color: var(--text-primary, #f3f4f6); backdrop-filter: blur(12px); } .ds-tile-kicker { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: var(--text-muted, #6b7280); margin-bottom: 6px; } .ds-tile-val { font-size: 15px; font-weight: 600; }"
+    },
+    {
+      "name": "Command Capsule",
+      "kind": "input",
+      "refersTo": "command-capsule",
+      "description": "Elevated pill input bar at center bottom with waveform indicator and circular submit chevron.",
+      "html": "<form class=\"ds-command-capsule\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><path d=\"M2 8v0M5 5v6M8 3v10M11 5.5v5M14 7v2\" stroke-linecap=\"round\"/></svg><input class=\"ds-command-input\" type=\"text\" placeholder=\"Ask VICTOR...\" /><button class=\"ds-capsule-submit\" type=\"submit\" aria-label=\"Send\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M6 3.5L10.5 8 6 12.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg></button></form>",
+      "css": ".ds-command-capsule { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 14px; border-radius: 999px; background: var(--surface-elevated, rgba(24, 27, 34, 0.96)); border: 1px solid var(--border-strong, #2c3240); color: var(--text-muted, #6b7280); } .ds-command-input { flex: 1; min-width: 0; border: none; background: transparent; outline: none; font-size: 13px; color: var(--text-primary, #f3f4f6); } .ds-capsule-submit { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--border-strong, #2c3240); background: var(--surface-muted, rgba(255, 255, 255, 0.045)); color: var(--text-primary, #f3f4f6); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; } .ds-capsule-submit:hover { border-color: #e11d48; }"
+    },
+    {
+      "name": "Micro-Tick Gauge",
+      "kind": "custom",
+      "refersTo": "tile-surface",
+      "description": "Precision linear pill bar with 0 · 50 · 100 monospace scale ticks shifting to crimson when critical.",
+      "html": "<div class=\"ds-gauge-wrap\"><div class=\"ds-gauge-track\"><div class=\"ds-gauge-fill\" style=\"width:72%\"></div></div><div class=\"ds-gauge-ticks\"><span>0</span><span>50</span><span>100</span></div></div>",
+      "css": ".ds-gauge-wrap { display: flex; flex-direction: column; gap: 4px; width: 100%; } .ds-gauge-track { width: 100%; height: 5px; border-radius: 999px; background: var(--track-bg, rgba(255, 255, 255, 0.12)); overflow: hidden; } .ds-gauge-fill { height: 100%; background: var(--track-fill, #e5e7eb); border-radius: 999px; transition: width 220ms ease; } .ds-gauge-ticks { display: flex; justify-content: space-between; font-family: \"Cascadia Mono\", Consolas, monospace; font-size: 9px; color: var(--text-muted, #6b7280); }"
+    },
+    {
+      "name": "Radial Launcher Trigger",
+      "kind": "button",
+      "refersTo": "radial-trigger-button",
+      "description": "Circular 9-dot orbital launcher trigger activating crimson border feedback when toggled or hovered.",
+      "html": "<button type=\"button\" class=\"ds-radial-trigger\" aria-label=\"App Launcher\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 18 18\" fill=\"currentColor\"><circle cx=\"3\" cy=\"3\" r=\"1.4\"/><circle cx=\"9\" cy=\"3\" r=\"1.4\"/><circle cx=\"15\" cy=\"3\" r=\"1.4\"/><circle cx=\"3\" cy=\"9\" r=\"1.4\"/><circle cx=\"9\" cy=\"9\" r=\"1.4\"/><circle cx=\"15\" cy=\"9\" r=\"1.4\"/><circle cx=\"3\" cy=\"15\" r=\"1.4\"/><circle cx=\"9\" cy=\"15\" r=\"1.4\"/><circle cx=\"15\" cy=\"15\" r=\"1.4\"/></svg></button>",
+      "css": ".ds-radial-trigger { width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border-strong, #2c3240); background: var(--surface-muted, rgba(255, 255, 255, 0.045)); color: var(--text-secondary, #9ca3af); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: border-color 140ms ease, color 140ms ease; } .ds-radial-trigger:hover, .ds-radial-trigger:focus-visible { border-color: #e11d48; color: var(--text-primary, #f3f4f6); outline: none; }"
+    },
+    {
+      "name": "Status Chip",
+      "kind": "chip",
+      "refersTo": "icon-pill-button",
+      "description": "Compact pill indicator used for header live status, tool execution receipts, and notice counters.",
+      "html": "<span class=\"ds-tool-chip\">set_volume ✓</span>",
+      "css": ".ds-tool-chip { display: inline-flex; align-items: center; font-family: \"Cascadia Mono\", Consolas, monospace; font-size: 10px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border, #1e222b); background: var(--surface-muted, rgba(255, 255, 255, 0.045)); color: var(--text-secondary, #9ca3af); }"
+    },
+    {
+      "name": "Archive Strip Navigation",
+      "kind": "nav",
+      "refersTo": "header-bar",
+      "description": "Flat bottom segmented tab bar highlighting the active view exclusively with a 2px Signal Crimson underline.",
+      "html": "<nav class=\"ds-archive-tabs\"><button class=\"ds-archive-tab active\" type=\"button\">History</button><button class=\"ds-archive-tab\" type=\"button\">Memory</button><button class=\"ds-archive-tab\" type=\"button\">Logs</button><button class=\"ds-archive-tab\" type=\"button\">Tasks</button></nav>",
+      "css": ".ds-archive-tabs { display: inline-flex; align-items: center; gap: 24px; padding: 6px 18px 2px; border-top: 1px solid var(--border, #1e222b); } .ds-archive-tab { border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--text-muted, #6b7280); font-size: 12px; font-weight: 600; letter-spacing: 0.06em; padding: 5px 4px 7px; cursor: pointer; transition: color 140ms ease, border-color 140ms ease; } .ds-archive-tab:hover, .ds-archive-tab.active { color: var(--text-primary, #f3f4f6); } .ds-archive-tab.active { border-bottom-color: #e11d48; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Precision Instrument",
+    "overview": "VICTOR's Desktop HUD is designed as a calm, hardware-grade ambient desktop companion built for continuous glanceability inside a single `100vh` viewport. Surfaces stay quiet and architectural—translucent graphite plates framed by hairline borders over a deep radial canvas—so the central 3D lattice orb, real-time host telemetry, and command capsule establish hierarchy without visual noise.\n\nDual theming (`OBSIDIAN` dark master and `PORCELAIN` derived light mode) operates strictly through CSS variable swapping on matching geometry, spacing, and typography metrics so switching themes produces zero layout shift. Every numeric readout, chart, and connection state reflects verified OS/bridge data, explicitly favoring honest unavailable states over synthetic placeholders.\n\nThe system firmly rejects neon cyber-clutter, decorative glowing outlines, rainbow gradients, cluttered chat timelines, and synthetic demo data.",
+    "keyCharacteristics": [
+      "Locked `100vh` three-column bento desktop architecture with zero vertical scrolling.",
+      "Unified hairline-bordered translucent tile surfaces across both Obsidian and Porcelain themes.",
+      "Signal Crimson (`signal-crimson`) reserved strictly for meaningful live states, confirmation gates, and active markers.",
+      "Tabular numeric discipline across precision clocks, percentages, and hardware sparklines."
+    ],
+    "rules": [
+      {
+        "name": "The Signal Restraint Rule",
+        "body": "Signal Crimson (`signal-crimson`) must never appear as decorative borders, ambient neon bloom, or multi-card accents; it encodes live state, confirmation danger, or the single active selection indicator.",
+        "section": "colors"
+      },
+      {
+        "name": "The Zero-Shift Theme Rule",
+        "body": "Switching between `OBSIDIAN` and `PORCELAIN` swaps color custom properties only; borders, radii, paddings, and font metrics stay invariant so no element shifts by a pixel.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Lock Rule",
+        "body": "All updating telemetry percentages, clock digits, sparkline subtitles, and sequence numbers must use `font-variant-numeric: tabular-nums` so numbers never jitter horizontally on update ticks.",
+        "section": "typography"
+      },
+      {
+        "name": "The Hairline-First Rule",
+        "body": "Do not stack multi-pixel colored drop shadows or outer glows around cards; rely on the `1px` hairline border (and border contrast shift on hover) for structural definition.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do enforce `tile` and `bento-card` visual parity (`18px` radius, `1px` border, unified `--surface-1` backdrop) across every panel on the bento grid.",
+      "Do preserve `100vh` desktop lock above `1080px` width and test compact `768px` laptop heights so no vertical scrollbars appear.",
+      "Do require explicit UI + backend confirmation (`confirmed: true`) before triggering workstation lock or future power controls.",
+      "Do render honest `Unavailable` or `Unconfigured` states whenever GPU, battery, weather, or persistent memory telemetry is absent.",
+      "Do respect `prefers-reduced-motion` across all CSS transitions (`0.01ms`) and freeze orb rotation while keeping clear status indicators."
+    ],
+    "donts": [
+      "Don't add neon glows, multi-color gradients, or pulsing crimson halos around cards—keep Signal Crimson under restrained live-state discipline.",
+      "Don't alter, replace, or render `ui/hud/public/victor-logo.svg` larger than `24px × 24px` in the header bar.",
+      "Don't introduce layout shift when toggling between `OBSIDIAN` and `PORCELAIN` themes.",
+      "Don't expand WebGL2 usage past `<= 4` total HUD contexts or add heavy UI icon/charting npm libraries when inline SVGs suffice.",
+      "Don't populate Weather, Memory, or GPU tiles with fabricated sample data when real sensors or bridges are offline."
+    ]
+  }
+}

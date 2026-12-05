@@ -1,0 +1,97 @@
+export type AssistantState =
+  | "IDLE"
+  | "LISTENING"
+  | "THINKING"
+  | "SPEAKING"
+  | "ERROR";
+
+export type OrbVisualState = AssistantState | "OFFLINE";
+
+export type ThemeMode = "obsidian" | "porcelain";
+export type BackdropMode = "clean" | "grid";
+
+export type EventType =
+  | "SNAPSHOT"
+  | "STATE_CHANGED"
+  | "USER_TRANSCRIPT"
+  | "ASSISTANT_RESPONSE"
+  | "TOOL_CALLED"
+  | "GESTURE_DETECTED"
+  | "VISION_STATE"
+  | "HAND_LANDMARKS"
+  | "SYSTEM_NOTICE"
+  | "ERROR"
+  | "telemetry_updated";
+
+export interface VictorEvent {
+  type: EventType;
+  timestamp: string;
+  seq: number;
+  payload: Record<string, unknown>;
+  version?: string;
+}
+
+export interface TelemetrySnapshot {
+  cpu_pct: number | null;
+  ram_pct: number | null;
+  ram_used_gb: number | null;
+  ram_total_gb: number | null;
+  gpu_pct: number | null;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
+  has_battery: boolean | null;
+  battery_pct: number | null;
+  battery_charging: boolean | null;
+  battery_plugged_in: boolean | null;
+  battery_seconds_remaining: number | null;
+  volume_pct: number | null;
+  network_connected: boolean | null;
+  network_type: string | null;
+}
+
+export interface ToolCallChip {
+  id: string;
+  tool_name: string;
+  ok: boolean;
+  summary: string;
+  intent?: string;
+  timestamp: string;
+}
+
+export interface FeedEntry {
+  id: string;
+  kind: "user" | "assistant" | "notice" | "error";
+  title: string;
+  text: string;
+  meta: string;
+  timestamp: string;
+}
+
+export interface TurnEntry {
+  id: string;
+  userText: string;
+  userSource: string;
+  replyText: string;
+  replyTitle: string;
+  meta: string;
+  isError: boolean;
+  tools: ToolCallChip[];
+  timestamp: string;
+}
+
+export interface VisionState {
+  active: boolean;
+  camera_ok: boolean;
+  fps: number;
+  show_feed: boolean;
+  error: string | null;
+}
+
+export interface HandLandmarksState {
+  detected: boolean;
+  landmarks: Array<[number, number]>;
+  gesture: string;
+  confidence: number;
+  pinch_pct: number | null;
+  frame_b64: string | null;
+}

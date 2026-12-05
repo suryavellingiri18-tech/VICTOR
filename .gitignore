@@ -94,3 +94,6 @@ src-tauri/target/
 .impeccable/config.local.json
 .impeccable/hook.cache.json
 *.task
+
+# Personal-use local HUD font overrides
+ui/hud/public/fonts/Airnt.*

@@ -503,6 +503,33 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
+        if lowered in {
+            "what's playing",
+            "whats playing",
+            "what is playing",
+            "what's currently playing",
+            "whats currently playing",
+            "what is currently playing",
+            "what song is playing",
+            "what song is this",
+            "what track is playing",
+            "what track is this",
+            "what music is playing",
+            "what audio is playing",
+            "now playing",
+            "current song",
+            "current track",
+            "currently playing",
+            "what am i listening to",
+        }:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="media.now_playing",
+                confidence=0.98,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
         if re.fullmatch(
             r"(?:mute(?:\s+(?:the\s+)?(?:volume|audio|sound|mic|system))?|"
             r"(?:the\s+)?(?:volume|sound|audio)\s+off|"

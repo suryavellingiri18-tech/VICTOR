@@ -8,6 +8,7 @@ per-turn latency logging.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import logging
 import re
 import threading
@@ -20,17 +21,20 @@ from core.audio.tts import BaseTTS, WindowsSapiTTS
 from core.events import AssistantState, EventBus, EventType
 from core.llm import HybridLLMBrain
 from core.reflex import ReflexDispatcher, ReflexResult
+from core.reflex.dispatcher import format_media_source_app
 from core.router import IntentRouter, RouteResult, RouteType
 
 logger = logging.getLogger("victor.assistant")
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?(?:```|$)")
+_TILDE_FENCED_RE = re.compile(r"~~~[\s\S]*?(?:~~~|$)")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_INLINE_CODE_RE = re.compile(r"`+([^`\n]+)`+")
+_STRIKETHROUGH_RE = re.compile(r"~~([^\n~]+?)~~")
 _BOLD_RE = re.compile(r"\*\*([^\n*]+?)\*\*|__([^\n_]+?)__")
 _ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^*\n]+?)\*(?!\*)")
 _ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
-_LINE_PREFIX_RE = re.compile(r"(?m)^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)")
+_LINE_PREFIX_RE = re.compile(r"(?m)^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+•]\s+|\d+[.)]\s+)")
 
 
 def sanitize_for_tts(text: str) -> str:
@@ -39,14 +43,16 @@ def sanitize_for_tts(text: str) -> str:
         return ""
 
     cleaned = _FENCED_CODE_RE.sub(" I've printed the code in the terminal. ", text)
+    cleaned = _TILDE_FENCED_RE.sub(" I've printed the code in the terminal. ", cleaned)
     cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = cleaned.replace("`", "")
     cleaned = _LINE_PREFIX_RE.sub("", cleaned)
+    cleaned = _STRIKETHROUGH_RE.sub(r"\1", cleaned)
     cleaned = _BOLD_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), cleaned)
     cleaned = _ITALIC_STAR_RE.sub(r"\1", cleaned)
     cleaned = _ITALIC_UNDER_RE.sub(r"\1", cleaned)
-    cleaned = cleaned.replace("**", "").replace("__", "")
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("~~", "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
@@ -87,6 +93,7 @@ class VictorAssistant:
         self.tts_config = tts_config or self.config.tts
         self.router = router or IntentRouter()
         self.dispatcher = dispatcher or ReflexDispatcher(llm=llm, voice_mode=True, memory_store=memory_store)
+        self.llm = llm if llm is not None else getattr(self.dispatcher, "llm", None)
         self.memory_store = (
             memory_store
             if memory_store is not None
@@ -103,14 +110,88 @@ class VictorAssistant:
 
         self._turn_lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+        self._latest_telemetry: dict[str, object] = {}
         self._turn_history: list[TurnMetrics] = []
         self._stopping = False
+
+        if getattr(self.dispatcher, "live_context_fn", None) is None:
+            try:
+                self.dispatcher.live_context_fn = self._build_live_context
+            except Exception:
+                pass
 
         if self.event_bus is not None:
             self._wire_event_bus(self.event_bus)
 
+    def _build_live_context(self) -> str:
+        """Build a compact <= 250-char ephemeral live telemetry snapshot for LLM requests."""
+        now_local = datetime.now()
+        time_str = now_local.strftime("%a %I:%M %p").lstrip("0")
+        parts: list[str] = [f"Time: {time_str}"]
+
+        with self._telemetry_lock:
+            snap = dict(self._latest_telemetry)
+
+        media = snap.get("media")
+        if isinstance(media, dict) and media.get("active", True):
+            title = str(media.get("title") or "").strip()
+            status = str(media.get("playback_status") or "playing").strip().lower()
+            if title and status != "stopped":
+                artist = str(media.get("artist") or "").strip()
+                clean_app = format_media_source_app(str(media.get("source_app") or ""))
+                media_seg = f"Media ({status}): '{title}'"
+                if artist:
+                    media_seg = f"{media_seg} by {artist}"
+                if clean_app:
+                    media_seg = f"{media_seg} in {clean_app}"
+                parts.append(media_seg)
+
+        has_battery = snap.get("has_battery")
+        battery_pct = snap.get("battery_pct")
+        if has_battery and battery_pct is not None:
+            try:
+                pct = int(round(float(battery_pct)))
+                pwr_state = "Plugged" if snap.get("battery_plugged_in") else "Battery"
+                parts.append(f"Battery: {pct}% ({pwr_state})")
+            except (TypeError, ValueError):
+                pass
+
+        volume_pct = snap.get("volume_pct")
+        if volume_pct is not None:
+            try:
+                vol = int(round(float(volume_pct)))
+                parts.append(f"Volume: {vol}%")
+            except (TypeError, ValueError):
+                pass
+
+        summary = " | ".join(parts)
+        if len(summary) > 250:
+            summary = f"{summary[:247].rstrip()}..."
+        return summary
+
     def _wire_event_bus(self, bus: EventBus) -> None:
         """Attach EventBus listeners to dispatcher tools and pipeline notifications cleanly."""
+        try:
+            snap = bus.get_snapshot(limit=40)
+            for ev in snap.get("events", ()):
+                if isinstance(ev, dict) and ev.get("type") == EventType.TELEMETRY_UPDATED.value:
+                    payload = ev.get("payload")
+                    if isinstance(payload, dict):
+                        with self._telemetry_lock:
+                            self._latest_telemetry = dict(payload)
+        except Exception:
+            pass
+
+        def _on_bus_event(ev: object) -> None:
+            if getattr(ev, "type", None) == EventType.TELEMETRY_UPDATED:
+                payload = getattr(ev, "payload", None)
+                if isinstance(payload, dict):
+                    with self._telemetry_lock:
+                        self._latest_telemetry = dict(payload)
+
+        bus.subscribe(_on_bus_event)
+
         prev_tool_cb = getattr(self.dispatcher, "on_tool_call", None)
 
         def _on_tool(tool_info: dict[str, object]) -> None:
@@ -270,6 +351,17 @@ class VictorAssistant:
             reflex_ms = reflex_res.latency_ms
 
         response = (reflex_res.response_text or "").strip()
+
+        if (
+            route_res.route != RouteType.CONVERSATION
+            and response
+            and self.llm is not None
+            and hasattr(self.llm, "record_turn")
+        ):
+            try:
+                self.llm.record_turn(text, response)
+            except Exception as rec_err:
+                logger.debug("[VictorAssistant] Failed to record non-LLM turn into brain history: %s", rec_err)
 
         if self.event_bus is not None:
             provider = reflex_res.data.get("provider") if isinstance(reflex_res.data, dict) else None

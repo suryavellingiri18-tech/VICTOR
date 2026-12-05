@@ -1,29 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 720" fill="none">
   <defs>
-    <linearGradient id="crimsonBevel" x1="15" y1="18" x2="85" y2="88" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#9F1239"/>
-      <stop offset="50%" stop-color="#E11D48"/>
-      <stop offset="100%" stop-color="#BE123C"/>
+    <linearGradient id="legGradL" x1="32" y1="24" x2="260" y2="650" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#383E4A" />
+      <stop offset="28%" stop-color="#171A21" />
+      <stop offset="70%" stop-color="#0B0C10" />
+      <stop offset="100%" stop-color="#22262F" />
     </linearGradient>
-    <linearGradient id="leftFacet" x1="12" y1="14" x2="50" y2="82" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#8C919A"/>
-      <stop offset="55%" stop-color="#6F747D"/>
-      <stop offset="100%" stop-color="#AEB3BC"/>
+    <linearGradient id="legGradR" x1="608" y1="24" x2="380" y2="650" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#383E4A" />
+      <stop offset="28%" stop-color="#171A21" />
+      <stop offset="70%" stop-color="#0B0C10" />
+      <stop offset="100%" stop-color="#22262F" />
     </linearGradient>
-    <linearGradient id="rightFacet" x1="88" y1="14" x2="50" y2="82" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#8E939C"/>
-      <stop offset="45%" stop-color="#F4F6F9"/>
-      <stop offset="72%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#B9BFC9"/>
+    <linearGradient id="wingGrad" x1="320" y1="99" x2="320" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF3B44" />
+      <stop offset="45%" stop-color="#E00C15" />
+      <stop offset="100%" stop-color="#B0060D" />
     </linearGradient>
-    <linearGradient id="innerHighlight" x1="50" y1="48" x2="80" y2="14" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.15"/>
+    <linearGradient id="lowerVGrad" x1="320" y1="393" x2="320" y2="695" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C91018" />
+      <stop offset="65%" stop-color="#8F060C" />
+      <stop offset="100%" stop-color="#E3293F" />
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="320" y1="217" x2="320" y2="498" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A80" />
+      <stop offset="22%" stop-color="#FF242D" />
+      <stop offset="75%" stop-color="#E60E18" />
+      <stop offset="100%" stop-color="#B80810" />
+    </linearGradient>
+    <linearGradient id="coreSheen" x1="320" y1="292" x2="320" y2="410" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45" />
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
     </linearGradient>
   </defs>
-  <polygon points="10.5,14 25.5,14 50,51 74.5,14 89.5,14 50,88" fill="url(#crimsonBevel)"/>
-  <polygon points="10.5,14 25.5,14 50,51 50,82.5" fill="url(#leftFacet)"/>
-  <polygon points="89.5,14 74.5,14 50,51 50,82.5" fill="url(#rightFacet)"/>
-  <line x1="50" y1="51" x2="50" y2="82.5" stroke="#4B5058" stroke-width="0.9" stroke-opacity="0.65"/>
-  <polyline points="50,51 74.5,14" stroke="url(#innerHighlight)" stroke-width="0.9"/>
+  <g id="victor-emblem">
+    <polygon id="outer-leg-left" points="166.0,24.0 32.0,200.5 75.0,306.5 135.0,321.0 110.0,389.5 189.0,556.0 260.0,650.0 139.0,388.0 173.0,310.0 161.0,293.0 98.0,281.0 64.0,204.0" fill="url(#legGradL)" stroke="#8A94A6" stroke-opacity="0.34" stroke-width="2.5" stroke-linejoin="miter" />
+    <polygon id="outer-leg-right" points="474.0,24.0 608.0,200.5 565.0,306.5 505.0,321.0 530.0,389.5 451.0,556.0 380.0,650.0 501.0,388.0 467.0,310.0 479.0,293.0 542.0,281.0 576.0,204.0" fill="url(#legGradR)" stroke="#8A94A6" stroke-opacity="0.34" stroke-width="2.5" stroke-linejoin="miter" />
+    <polygon id="inner-v-lower" points="176.5,393.5 320.0,695.0 463.5,393.5 434.0,394.0 320.0,636.0 206.0,394.0" fill="url(#lowerVGrad)" />
+    <polygon id="inner-wing-left" points="194.0,99.0 113.0,208.0 129.0,252.0 208.0,268.0 221.0,285.5 176.5,393.5 206.0,394.0 255.5,283.5 230.0,241.0 148.0,226.0 140.0,211.0" fill="url(#wingGrad)" stroke="#FF7A80" stroke-opacity="0.28" stroke-width="1.5" />
+    <polygon id="inner-wing-right" points="446.0,99.0 527.0,208.0 511.0,252.0 432.0,268.0 419.0,285.5 463.5,393.5 434.0,394.0 384.5,283.5 410.0,241.0 492.0,226.0 500.0,211.0" fill="url(#wingGrad)" stroke="#FF7A80" stroke-opacity="0.28" stroke-width="1.5" />
+    <polygon id="core-knot" points="270.5,241.5 296.0,282.0 320.0,272.0 344.0,282.0 369.5,241.5 337.0,217.0 325.5,224.0 314.5,224.0 303.0,217.0" fill="url(#coreGrad)" stroke="#FFA8AC" stroke-opacity="0.35" stroke-width="1.5" />
+    <polygon id="core-shield" points="320.0,292.0 283.5,309.5 258.0,367.5 302.0,498.0 320.0,491.0 338.0,498.0 382.0,367.5 356.5,309.5" fill="url(#coreGrad)" stroke="#FFA8AC" stroke-opacity="0.35" stroke-width="1.5" />
+    <polygon id="core-shield-sheen" points="320.0,296.0 287.0,312.0 264.0,366.0 320.0,418.0 376.0,366.0 353.0,312.0" fill="url(#coreSheen)" />
+  </g>
 </svg>

@@ -1,19 +1,25 @@
 import { useState } from "react";
-import { ThemeMode } from "../types/events";
-import { SpecularButton } from "./SpecularButton";
+import { HudPreset } from "../types/events";
 
 interface TopHeaderProps {
   connected: boolean;
-  theme: ThemeMode;
-  onToggleTheme: () => void;
+  preset: HudPreset;
+  onChangePreset: (preset: HudPreset) => void;
   archiveOpen: boolean;
   onToggleArchive: () => void;
 }
 
+const PRESET_OPTIONS: ReadonlyArray<{ id: HudPreset; label: string; title: string }> = [
+  { id: "stealth", label: "Stealth", title: "Stealth: Obsidian + Compact" },
+  { id: "focus", label: "Focus", title: "Focus: Obsidian + Focus workspace" },
+  { id: "minimal", label: "Minimal", title: "Minimal: Porcelain + Compact" },
+  { id: "studio", label: "Studio", title: "Studio: Porcelain + Standard bento" },
+];
+
 export function TopHeader({
   connected,
-  theme,
-  onToggleTheme,
+  preset,
+  onChangePreset,
   archiveOpen,
   onToggleArchive,
 }: TopHeaderProps) {
@@ -23,14 +29,16 @@ export function TopHeader({
     <header className="top-header">
       <div className="header-left">
         {!logoFallback ? (
-          <img
-            src="/victor-logo.svg"
-            alt="VICTOR"
-            width={24}
-            height={24}
-            className="logo-img"
-            onError={() => setLogoFallback(true)}
-          />
+          <span className="logo-mark-wrap">
+            <img
+              src="/victor-logo.svg"
+              alt="VICTOR"
+              width={27}
+              height={30}
+              className="logo-img"
+              onError={() => setLogoFallback(true)}
+            />
+          </span>
         ) : (
           <span className="logo-fallback">VICTOR</span>
         )}
@@ -44,16 +52,20 @@ export function TopHeader({
       </div>
 
       <div className="header-right">
-        {/* WebGL2 SpecularButton #1 */}
-        <SpecularButton
-          type="button"
-          theme={theme}
-          className="icon-btn theme-pill"
-          onClick={onToggleTheme}
-          title="Switch Obsidian / Porcelain theme"
-        >
-          <span>{theme === "obsidian" ? "Obsidian" : "Porcelain"}</span>
-        </SpecularButton>
+        <div className="mode-switcher specular-rim" role="group" aria-label="HUD preset modes">
+          {PRESET_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`mode-switch-btn ${preset === opt.id ? "active" : ""}`}
+              aria-pressed={preset === opt.id}
+              title={opt.title}
+              onClick={() => onChangePreset(opt.id)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
 
         <button
           type="button"

@@ -3,8 +3,10 @@ import {
   AssistantState,
   FeedEntry,
   HandLandmarksState,
+  MediaSessionSnapshot,
   MemoryFact,
   PersistedTurn,
+  TaskFlowState,
   TaskItem,
   TelemetrySnapshot,
   ToolCallChip,
@@ -85,10 +87,12 @@ export interface VictorBridgeHook {
   memoryFacts: MemoryFact[];
   tasks: TaskItem[];
   persistedTurns: PersistedTurn[];
+  taskFlow: TaskFlowState | null;
   seq: number;
   wsUrl: string;
   dismissNotice: (id: string) => void;
   clearNotices: () => void;
+  dismissTaskFlow: () => void;
   sendAsk: (text: string) => boolean;
   sendSetVolume: (level: number) => boolean;
   sendSetMute: (mute: boolean) => boolean;
@@ -129,11 +133,31 @@ export function useVictorBridge(): VictorBridgeHook {
   const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [persistedTurns, setPersistedTurns] = useState<PersistedTurn[]>([]);
+  const [taskFlow, setTaskFlow] = useState<TaskFlowState | null>(null);
   const [seq, setSeq] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const taskClearTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef(false);
+
+  const clearTaskTimer = useCallback(() => {
+    if (taskClearTimerRef.current !== null) {
+      window.clearTimeout(taskClearTimerRef.current);
+      taskClearTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleTaskHide = useCallback(
+    (delayMs = 3000) => {
+      clearTaskTimer();
+      taskClearTimerRef.current = window.setTimeout(() => {
+        setTaskFlow((prev) => (prev && !prev.hasError ? null : prev));
+        taskClearTimerRef.current = null;
+      }, delayMs);
+    },
+    [clearTaskTimer],
+  );
 
   const applyEvent = useCallback((ev: VictorEvent, fromSnapshot = false) => {
     if (!ev || !ev.type) return;
@@ -163,12 +187,64 @@ export function useVictorBridge(): VictorBridgeHook {
 
     if (ev.type === "STATE_CHANGED") {
       const nextState = (p.state as AssistantState) || "IDLE";
+      const reasonStr = typeof p.reason === "string" ? p.reason : "";
       setAssistantState(nextState);
-      setStateReason(typeof p.reason === "string" ? p.reason : "");
+      setStateReason(reasonStr);
+      if (!fromSnapshot) {
+        if (nextState === "THINKING") {
+          clearTaskTimer();
+          setTaskFlow((prev) => ({
+            currentStage: "ANALYSIS",
+            activeLabel: prev?.activeLabel || reasonStr || "Routing",
+            startedAtMs: prev?.endedAtMs === null ? prev.startedAtMs : Date.now(),
+            endedAtMs: null,
+            hasError: false,
+          }));
+        } else if (nextState === "SPEAKING") {
+          clearTaskTimer();
+          setTaskFlow((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  currentStage: "VALIDATION",
+                  activeLabel: reasonStr || prev.activeLabel || "Responding",
+                }
+              : null,
+          );
+        } else if (nextState === "IDLE" && reasonStr === "turn_complete") {
+          setTaskFlow((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  currentStage: prev.hasError ? prev.currentStage : "COMPLETE",
+                  endedAtMs: prev.endedAtMs ?? Date.now(),
+                }
+              : null,
+          );
+          scheduleTaskHide(3200);
+        }
+      }
       return;
     }
 
     if (ev.type === "telemetry_updated") {
+      const rawMedia = p.media;
+      let parsedMedia: MediaSessionSnapshot | null = null;
+      if (rawMedia && typeof rawMedia === "object" && !Array.isArray(rawMedia)) {
+        const m = rawMedia as Record<string, unknown>;
+        const rawStatus = m.playback_status;
+        const playbackStatus: MediaSessionSnapshot["playback_status"] =
+          rawStatus === "playing" || rawStatus === "paused" ? rawStatus : "stopped";
+        parsedMedia = {
+          active: Boolean(m.active),
+          title: typeof m.title === "string" ? m.title : "",
+          artist: typeof m.artist === "string" ? m.artist : "",
+          playback_status: playbackStatus,
+          duration_sec: asNullableNumber(m.duration_sec),
+          source_app: typeof m.source_app === "string" ? m.source_app : "",
+          thumbnail_b64: asNullableString(m.thumbnail_b64),
+        };
+      }
       const snap: TelemetrySnapshot = {
         cpu_pct: asNullableNumber(p.cpu_pct),
         ram_pct: asNullableNumber(p.ram_pct),
@@ -185,6 +261,7 @@ export function useVictorBridge(): VictorBridgeHook {
         volume_pct: asNullableNumber(p.volume_pct),
         network_connected: asNullableBool(p.network_connected),
         network_type: asNullableString(p.network_type),
+        media: parsedMedia,
       };
       setTelemetry(snap);
       if (snap.cpu_pct !== null) {
@@ -202,12 +279,23 @@ export function useVictorBridge(): VictorBridgeHook {
     if (ev.type === "USER_TRANSCRIPT") {
       const text = typeof p.text === "string" ? p.text : "";
       if (!text) return;
+      const sourceStr = typeof p.source === "string" ? p.source : "voice";
+      if (!fromSnapshot) {
+        clearTaskTimer();
+        setTaskFlow({
+          currentStage: "REQUEST",
+          activeLabel: sourceStr,
+          startedAtMs: Date.now(),
+          endedAtMs: null,
+          hasError: false,
+        });
+      }
       const entry: FeedEntry = {
         id: `u-${ev.seq}-${ev.timestamp}`,
         kind: "user",
         title: "YOU",
         text,
-        meta: typeof p.source === "string" ? p.source : "voice",
+        meta: sourceStr,
         timestamp: ev.timestamp,
       };
       setFeed((prev) => [...prev.slice(-49), entry]);
@@ -247,6 +335,22 @@ export function useVictorBridge(): VictorBridgeHook {
       ) {
         setLastSignalPulseAt(Date.now());
         setLastSignalKind("cloud");
+      }
+      const routeLabel = [
+        typeof p.route === "string" ? p.route : "",
+        typeof p.intent === "string" ? p.intent : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      if (!fromSnapshot) {
+        clearTaskTimer();
+        setTaskFlow((prev) => ({
+          currentStage: "VALIDATION",
+          activeLabel: routeLabel || prev?.activeLabel || "Reply",
+          startedAtMs: prev?.endedAtMs === null ? prev.startedAtMs : Date.now(),
+          endedAtMs: null,
+          hasError: false,
+        }));
       }
       const meta = [
         typeof p.route === "string" ? p.route : "",
@@ -313,6 +417,17 @@ export function useVictorBridge(): VictorBridgeHook {
       if (!fromSnapshot) {
         setLastSignalPulseAt(Date.now());
         setLastSignalKind("tool");
+        clearTaskTimer();
+        setTaskFlow((prev) => ({
+          currentStage: "PROCESSING",
+          activeLabel: chip.tool_name,
+          startedAtMs: prev?.endedAtMs === null ? prev.startedAtMs : Date.now(),
+          endedAtMs: chip.ok ? null : Date.now(),
+          hasError: !chip.ok,
+        }));
+        if (!chip.ok) {
+          scheduleTaskHide(4500);
+        }
       }
       setTurns((prev) => {
         const last = prev[prev.length - 1];
@@ -465,6 +580,16 @@ export function useVictorBridge(): VictorBridgeHook {
 
     if (ev.type === "ERROR") {
       const msg = typeof p.message === "string" ? p.message : "Unknown error";
+      if (!fromSnapshot) {
+        clearTaskTimer();
+        setTaskFlow((prev) => ({
+          currentStage: prev?.currentStage || "PROCESSING",
+          activeLabel: msg,
+          startedAtMs: prev?.startedAtMs ?? Date.now(),
+          endedAtMs: Date.now(),
+          hasError: true,
+        }));
+      }
       const entry: FeedEntry = {
         id: `e-${ev.seq}-${ev.timestamp}`,
         kind: "error",
@@ -490,7 +615,11 @@ export function useVictorBridge(): VictorBridgeHook {
         return prev;
       });
     }
-  }, []);
+  }, [clearTaskTimer, scheduleTaskHide]);
+
+  useEffect(() => {
+    return () => clearTaskTimer();
+  }, [clearTaskTimer]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -569,16 +698,33 @@ export function useVictorBridge(): VictorBridgeHook {
   }, []);
 
   const clearNotices = useCallback(() => {
-    setNotices([]);
+    // Preserve critical/error notices until individually acknowledged and dismissed
+    setNotices((prev) => prev.filter((n) => n.kind === "error"));
   }, []);
+
+  const dismissTaskFlow = useCallback(() => {
+    clearTaskTimer();
+    setTaskFlow(null);
+  }, [clearTaskTimer]);
 
   const sendAsk = useCallback(
     (text: string): boolean => {
       const clean = text.trim();
       if (!clean) return false;
-      return sendPayload({ cmd: "ask", text: clean });
+      const sent = sendPayload({ cmd: "ask", text: clean });
+      if (sent) {
+        clearTaskTimer();
+        setTaskFlow({
+          currentStage: "REQUEST",
+          activeLabel: "hud",
+          startedAtMs: Date.now(),
+          endedAtMs: null,
+          hasError: false,
+        });
+      }
+      return sent;
     },
-    [sendPayload]
+    [clearTaskTimer, sendPayload]
   );
 
   const sendSetVolume = useCallback(
@@ -701,10 +847,12 @@ export function useVictorBridge(): VictorBridgeHook {
     memoryFacts,
     tasks,
     persistedTurns,
+    taskFlow,
     seq,
     wsUrl,
     dismissNotice,
     clearNotices,
+    dismissTaskFlow,
     sendAsk,
     sendSetVolume,
     sendSetMute,

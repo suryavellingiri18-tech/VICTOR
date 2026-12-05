@@ -34,6 +34,53 @@ class _PendingDisambiguation:
     expires_at_mono: float
 
 
+_SOURCE_APP_ALIASES: dict[str, str] = {
+    "chrome": "Chrome",
+    "google.chrome": "Chrome",
+    "msedge": "Edge",
+    "edge": "Edge",
+    "brave": "Brave",
+    "firefox": "Firefox",
+    "opera": "Opera",
+    "vivaldi": "Vivaldi",
+    "arc": "Arc",
+    "spotify": "Spotify",
+    "spotifyab.music": "Spotify",
+    "youtubemusic": "YouTube Music",
+    "youtube music": "YouTube Music",
+    "applemusic": "Apple Music",
+    "apple music": "Apple Music",
+    "itunes": "iTunes",
+    "foobar2000": "foobar2000",
+    "musicbee": "MusicBee",
+    "tidal": "TIDAL",
+    "deezer": "Deezer",
+    "soundcloud": "SoundCloud",
+    "aimp": "AIMP",
+    "winamp": "Winamp",
+}
+
+
+def format_media_source_app(source_app: str) -> str:
+    """Convert raw executable or AUMID strings into a clean display app name."""
+    raw = (source_app or "").strip()
+    if not raw:
+        return ""
+    if "!" in raw:
+        raw = raw.split("!", 1)[0]
+    if "\\" in raw or "/" in raw:
+        raw = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    low = raw.lower()
+    if low.endswith(".exe"):
+        raw = raw[:-4]
+        low = raw.lower()
+    for token, label in _SOURCE_APP_ALIASES.items():
+        if token in low:
+            return label
+    cleaned = raw.replace("_", " ").strip()
+    return cleaned[:1].upper() + cleaned[1:] if cleaned else ""
+
+
 class ReflexDispatcher:
     """Dispatches RouteResult outputs cleanly with sub-millisecond reflex latency."""
 
@@ -51,6 +98,8 @@ class ReflexDispatcher:
         memory_store: Any | None = None,
         on_memory_change: Callable[[], None] | None = None,
         on_tasks_change: Callable[[], None] | None = None,
+        media_reader: Any | None = None,
+        live_context_fn: Callable[[], str] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -62,6 +111,9 @@ class ReflexDispatcher:
         self.memory_store = memory_store
         self.on_memory_change = on_memory_change
         self.on_tasks_change = on_tasks_change
+        self.media_reader = media_reader
+        self.live_context_fn = live_context_fn
+        self._default_media_reader: Any | None = None
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
         self._tool_executor = AllowlistedToolExecutor(
@@ -162,9 +214,19 @@ class ReflexDispatcher:
                 "memory_context" in ask_params
                 or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
             )
+            supports_live = (
+                "live_context" in ask_params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
+            )
             memory_context = ""
             if self.memory_store is not None and supports_memory:
                 memory_context = self.memory_store.build_context_snippet(query, max_chars=600)
+            live_context = ""
+            if self.live_context_fn is not None and supports_live:
+                try:
+                    live_context = str(self.live_context_fn() or "").strip()
+                except Exception:
+                    live_context = ""
 
             ask_kwargs: dict[str, Any] = {"voice_mode": self.voice_mode}
             if supports_tools:
@@ -177,6 +239,8 @@ class ReflexDispatcher:
                 )
             if supports_memory and memory_context:
                 ask_kwargs["memory_context"] = memory_context
+            if supports_live and live_context:
+                ask_kwargs["live_context"] = live_context
 
             llm_resp = self.llm.ask(query, **ask_kwargs)
 
@@ -297,6 +361,9 @@ class ReflexDispatcher:
 
         if intent.startswith("task."):
             return self._handle_task_intent(intent, route_result.args)
+
+        if intent == "media.now_playing":
+            return self._handle_media_now_playing()
 
         if intent.startswith(("system.", "app.", "audio.")):
             return self.system_handler.handle(intent, route_result.args)
@@ -522,4 +589,64 @@ class ReflexDispatcher:
             intent=intent,
             response_text=f"Unsupported task intent: {intent}",
             error=f"Unsupported intent: {intent}",
+        )
+
+    def _read_media_session(self) -> dict[str, Any] | None:
+        reader = self.media_reader
+        if reader is None:
+            if self._default_media_reader is None:
+                from core.events.media_session import MediaSessionReader
+
+                self._default_media_reader = MediaSessionReader()
+            reader = self._default_media_reader
+        if callable(reader):
+            return reader()
+        if hasattr(reader, "read"):
+            return reader.read()
+        return None
+
+    def _handle_media_now_playing(self) -> ReflexResult:
+        try:
+            session = self._read_media_session()
+        except Exception:
+            session = None
+
+        if not isinstance(session, dict) or not session.get("active", True):
+            return ReflexResult(
+                handled=True,
+                intent="media.now_playing",
+                response_text="Nothing is currently playing.",
+                data={"active": False},
+            )
+
+        title = str(session.get("title") or "").strip()
+        artist = str(session.get("artist") or "").strip()
+        status = str(session.get("playback_status") or "playing").strip().lower()
+        clean_app = format_media_source_app(str(session.get("source_app") or ""))
+        if not title or status == "stopped":
+            return ReflexResult(
+                handled=True,
+                intent="media.now_playing",
+                response_text="Nothing is currently playing.",
+                data={"active": False},
+            )
+
+        by_clause = f" by {artist}" if artist else ""
+        app_clause = f" in {clean_app}" if clean_app else ""
+        if status == "paused":
+            msg = f"Paused on '{title}'{by_clause}{app_clause}."
+        else:
+            msg = f"Currently playing '{title}'{by_clause}{app_clause}."
+        return ReflexResult(
+            handled=True,
+            intent="media.now_playing",
+            response_text=msg,
+            data={
+                "active": True,
+                "title": title,
+                "artist": artist,
+                "playback_status": status,
+                "source_app": str(session.get("source_app") or ""),
+                "source_app_name": clean_app,
+            },
         )

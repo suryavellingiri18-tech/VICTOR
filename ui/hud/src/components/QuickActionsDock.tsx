@@ -17,6 +17,7 @@ interface QuickActionsDockProps {
   onFocusCommand: () => void;
   onOpenApp: (app: string) => boolean;
   onQuickLock: () => boolean;
+  onSfx?: (kind?: "tap" | "detent" | "submit") => void;
 }
 
 export function QuickActionsDock({
@@ -31,6 +32,7 @@ export function QuickActionsDock({
   onFocusCommand,
   onOpenApp,
   onQuickLock,
+  onSfx,
 }: QuickActionsDockProps) {
   const [confirmLock, setConfirmLock] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -71,7 +73,10 @@ export function QuickActionsDock({
       title: "Lock workstation (requires confirmation)",
       disabled: !connected,
       crimson: confirmLock,
-      onClick: () => setConfirmLock(true),
+      onClick: () => {
+        onSfx?.("tap");
+        setConfirmLock(true);
+      },
       icon: (
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
           <rect x="5" y="11" width="14" height="10" rx="2" />
@@ -86,7 +91,10 @@ export function QuickActionsDock({
       disabled: !connected,
       active: isMuted,
       crimson: isMuted,
-      onClick: onToggleMute,
+      onClick: () => {
+        onSfx?.("tap");
+        onToggleMute();
+      },
       icon: isMuted ? (
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
           <polygon points="11,5 6,9 2,9 2,15 6,15 11,19" />
@@ -103,7 +111,10 @@ export function QuickActionsDock({
       id: "theme",
       label: theme === "obsidian" ? "Light" : "Dark",
       title: "Toggle Obsidian / Porcelain theme",
-      onClick: onToggleTheme,
+      onClick: () => {
+        onSfx?.("tap");
+        onToggleTheme();
+      },
       icon: (
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
           <circle cx="12" cy="12" r="4" />
@@ -115,7 +126,10 @@ export function QuickActionsDock({
       id: "ask",
       label: "Ask",
       title: "Focus Ask VICTOR command input",
-      onClick: onFocusCommand,
+      onClick: () => {
+        onSfx?.("tap");
+        onFocusCommand();
+      },
       icon: (
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -146,6 +160,7 @@ export function QuickActionsDock({
               className="quick-pill danger specular-rim accent-spark"
               disabled={!connected}
               onClick={() => {
+                onSfx?.("submit");
                 onQuickLock();
                 setConfirmLock(false);
               }}
@@ -173,7 +188,10 @@ export function QuickActionsDock({
               theme={theme}
               variant={radialOpen ? "crimson" : "default"}
               className={`radial-trigger-btn ${radialOpen ? "active" : ""}`}
-              onClick={onToggleRadial}
+              onClick={() => {
+                onSfx?.("tap");
+                onToggleRadial();
+              }}
               aria-expanded={radialOpen}
               aria-label="Toggle app radial launcher"
               title="App Launcher"
@@ -197,6 +215,7 @@ export function QuickActionsDock({
                 theme={theme}
                 onLaunch={handleAppClick}
                 onClose={handleCloseDial}
+                onSfx={onSfx}
               />
             )}
           </div>

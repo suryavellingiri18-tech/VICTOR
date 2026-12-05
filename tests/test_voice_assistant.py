@@ -489,6 +489,118 @@ class TestTTSSanitizer(unittest.TestCase):
         self.assertEqual(assistant.last_turn.response_text, raw_reply)  # type: ignore[union-attr]
         self.assertEqual(tts.spoken_texts, ["Here is example: I've printed the code in the terminal."])
 
+    def test_sanitize_preserves_markdown_for_event_bus_and_memory_store(self) -> None:
+        from core.events import EventBus, EventType
+        from core.llm import HybridLLMBrain, LLMConfig, MockLLM
+        from core.memory import MemoryStore
+
+        capture = _FakeCapture()
+        pipeline = VoicePipeline(
+            config=VoicePipelineConfig(drain_on_shutdown=False),
+            capture=capture,  # type: ignore[arg-type]
+            segmenter=AudioSegmenter(capture=capture, vad=MockVAD([0.1])),  # type: ignore[arg-type]
+            stt=MockSTT(),
+        )
+        raw_reply = "1. **Run** `pytest`\n~~~bash\npytest -q\n~~~"
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("cloud",)),
+            providers={"cloud": MockLLM(provider_name="cloud", responses=[raw_reply])},
+        )
+        tts = MockTTS()
+        bus = EventBus()
+        emitted: list[str] = []
+        bus.subscribe(lambda ev: emitted.append(str(ev.payload.get("text", ""))) if ev.type == EventType.ASSISTANT_RESPONSE else None)
+        store = MemoryStore(":memory:")
+        try:
+            assistant = VictorAssistant(
+                pipeline=pipeline,
+                llm=brain,
+                tts=tts,
+                tts_config=TTSConfig(post_tts_cooldown_s=0.01),
+                event_bus=bus,
+                memory_store=store,
+            )
+            assistant.process_text("how do I run tests", source="hud", speak=True)
+            self.assertEqual(emitted, [raw_reply])
+            self.assertEqual(store.list_turns()[0]["assistant_text"], raw_reply)
+            self.assertEqual(tts.spoken_texts, ["Run pytest I've printed the code in the terminal."])
+        finally:
+            store.close()
+
+    def test_reflex_continuity_and_ephemeral_live_context_snapshot(self) -> None:
+        from core.events import EventBus, EventType
+        from core.llm import HybridLLMBrain, LLMConfig, MockLLM
+        from core.memory import MemoryStore
+        from core.reflex import ReflexDispatcher
+
+        capture = _FakeCapture()
+        pipeline = VoicePipeline(
+            config=VoicePipelineConfig(drain_on_shutdown=False),
+            capture=capture,  # type: ignore[arg-type]
+            segmenter=AudioSegmenter(capture=capture, vad=MockVAD([0.1])),  # type: ignore[arg-type]
+            stt=MockSTT(),
+        )
+        mock_llm = MockLLM(provider_name="ollama", responses=["You're listening in Spotify."])
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",), max_history_turns=4),
+            providers={"ollama": mock_llm},
+        )
+        reader = lambda: {
+            "active": True,
+            "title": "Beggin'",
+            "artist": "Måneskin",
+            "playback_status": "playing",
+            "source_app": "Spotify.exe",
+        }
+        store = MemoryStore(":memory:")
+        bus = EventBus()
+        dispatcher = ReflexDispatcher(llm=brain, voice_mode=False, memory_store=store, media_reader=reader)
+        try:
+            assistant = VictorAssistant(
+                pipeline=pipeline,
+                dispatcher=dispatcher,
+                llm=brain,
+                tts=MockTTS(),
+                tts_config=TTSConfig(post_tts_cooldown_s=0.01),
+                event_bus=bus,
+                memory_store=store,
+            )
+            bus.emit(
+                EventType.TELEMETRY_UPDATED,
+                {
+                    "has_battery": True,
+                    "battery_pct": 73,
+                    "battery_plugged_in": True,
+                    "volume_pct": 30,
+                    "media": reader(),
+                },
+            )
+
+            # Turn 1: deterministic REFLEX turn
+            m1 = assistant.process_text("what's playing", source="hud", speak=False)
+            self.assertIsNotNone(m1)
+            self.assertEqual(m1.response_text, "Currently playing 'Beggin'' by Måneskin in Spotify.")
+            self.assertEqual(len(brain.history), 2)
+
+            # Turn 2: follow-up routed to LLM sees REFLEX turn + bounded [Live Context]
+            m2 = assistant.process_text("which app did I just check", source="hud", speak=False)
+            self.assertIsNotNone(m2)
+            self.assertEqual(m2.response_text, "You're listening in Spotify.")
+            llm_msgs = mock_llm.received_messages[0]
+            sys_prompt = llm_msgs[0].content
+            self.assertIn("[Live Context]", sys_prompt)
+            live_section = sys_prompt.split("[Live Context]\n", 1)[1]
+            self.assertLessEqual(len(live_section), 250)
+            self.assertIn("Spotify", live_section)
+            self.assertIn("Battery: 73% (Plugged)", live_section)
+            self.assertIn("Volume: 30%", live_section)
+            self.assertEqual(llm_msgs[1].content, "what's playing")
+            self.assertEqual(llm_msgs[2].content, "Currently playing 'Beggin'' by Måneskin in Spotify.")
+            self.assertFalse(any("[Live Context]" in msg.content for msg in brain.history))
+            self.assertFalse(any("[Live Context]" in t["assistant_text"] for t in store.list_turns()))
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

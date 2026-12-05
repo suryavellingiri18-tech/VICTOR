@@ -6,9 +6,26 @@ export type AssistantState =
   | "ERROR";
 
 export type OrbVisualState = AssistantState | "OFFLINE";
+export type OrbState = OrbVisualState;
 
 export type ThemeMode = "obsidian" | "porcelain";
 export type BackdropMode = "clean" | "grid";
+export type HudPreset = "stealth" | "focus" | "minimal" | "studio";
+
+export type TaskStageId =
+  | "REQUEST"
+  | "ANALYSIS"
+  | "PROCESSING"
+  | "VALIDATION"
+  | "COMPLETE";
+
+export interface TaskFlowState {
+  currentStage: TaskStageId;
+  activeLabel: string;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  hasError: boolean;
+}
 
 export type EventType =
   | "SNAPSHOT"
@@ -34,6 +51,16 @@ export interface VictorEvent {
   version?: string;
 }
 
+export interface MediaSessionSnapshot {
+  active: boolean;
+  title: string;
+  artist: string;
+  playback_status: "playing" | "paused" | "stopped";
+  duration_sec: number | null;
+  source_app: string;
+  thumbnail_b64: string | null;
+}
+
 export interface TelemetrySnapshot {
   cpu_pct: number | null;
   ram_pct: number | null;
@@ -50,6 +77,7 @@ export interface TelemetrySnapshot {
   volume_pct: number | null;
   network_connected: boolean | null;
   network_type: string | null;
+  media?: MediaSessionSnapshot | null;
 }
 
 export interface ToolCallChip {

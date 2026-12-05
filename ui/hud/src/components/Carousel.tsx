@@ -1,5 +1,6 @@
 import { PointerEvent, useEffect, useRef, useState } from "react";
 import { TurnEntry } from "../types/events";
+import { FormattedMessage } from "./FormattedMessage";
 
 interface CarouselProps {
   turns: TurnEntry[];
@@ -10,6 +11,7 @@ export function Carousel({ turns, pendingThinking = false }: CarouselProps) {
   const [index, setIndex] = useState(Math.max(0, turns.length - 1));
   const dragStartXRef = useRef<number | null>(null);
   const lastLenRef = useRef(turns.length);
+  const replyScrollRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Follow newly arriving turns automatically
   useEffect(() => {
@@ -18,6 +20,18 @@ export function Carousel({ turns, pendingThinking = false }: CarouselProps) {
     }
     lastLenRef.current = turns.length;
   }, [turns.length, index]);
+
+  const safeIdx = turns.length > 0 ? Math.max(0, Math.min(turns.length - 1, index)) : 0;
+  const activeTurn = turns[safeIdx];
+
+  // Prevent top-line clipping by resetting scrollTop when switching turns or updating active reply
+  useEffect(() => {
+    if (!activeTurn) return;
+    const el = replyScrollRefs.current[activeTurn.id];
+    if (el) {
+      el.scrollTop = 0;
+    }
+  }, [activeTurn?.id, activeTurn?.replyText, safeIdx]);
 
   if (turns.length === 0) {
     return (
@@ -29,12 +43,15 @@ export function Carousel({ turns, pendingThinking = false }: CarouselProps) {
     );
   }
 
-  const safeIdx = Math.max(0, Math.min(turns.length - 1, index));
-
   const goPrev = () => setIndex((i) => Math.max(0, i - 1));
   const goNext = () => setIndex((i) => Math.min(turns.length - 1, i + 1));
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("pre, code, button, a, input")) {
+      dragStartXRef.current = null;
+      return;
+    }
     dragStartXRef.current = e.clientX;
   };
 
@@ -93,8 +110,17 @@ export function Carousel({ turns, pendingThinking = false }: CarouselProps) {
               )}
 
               {(turn.replyText || pendingThinking) && (
-                <div className={`response-text ${turn.isError ? "error-text" : ""}`}>
-                  {turn.replyText || "Thinking"}
+                <div
+                  ref={(el) => {
+                    replyScrollRefs.current[turn.id] = el;
+                  }}
+                  className={`response-text ${turn.isError ? "error-text" : ""}`}
+                >
+                  {turn.replyText ? (
+                    <FormattedMessage text={turn.replyText} />
+                  ) : (
+                    "Thinking"
+                  )}
                 </div>
               )}
 

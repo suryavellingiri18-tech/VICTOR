@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from core.events.bus import EventBus
 from core.events.contracts import EventType, VictorEvent
+from core.events.media_session import MediaSessionReader
 
 logger = logging.getLogger("victor.events.telemetry")
 
@@ -223,6 +224,7 @@ class SystemTelemetrySampler:
         volume_reader: Callable[[], int | None] | None = None,
         iphlpapi: Any | None = None,
         network_reader: Callable[[], tuple[bool, str]] | None = None,
+        media_reader: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self.bus = bus
         self.interval_s = max(0.25, float(interval_s))
@@ -244,6 +246,8 @@ class SystemTelemetrySampler:
         self._run_fn = run_fn or subprocess.run
         self._volume_reader = volume_reader or _default_volume_reader
         self._network_reader = network_reader or (lambda: _read_win32_network(self._iphlpapi))
+        self._media_session_reader = MediaSessionReader() if media_reader is None else None
+        self._media_reader = media_reader or self._media_session_reader.read
 
         self._gpu_missing = False
         self._last_cpu_times: tuple[int, int, int] | None = None
@@ -303,6 +307,11 @@ class SystemTelemetrySampler:
             except Exception:
                 net_connected, net_type = False, "Offline"
 
+            try:
+                media_meta = self._media_reader()
+            except Exception:
+                media_meta = None
+
             return {
                 "cpu_pct": cpu_pct,
                 "ram_pct": mem.get("ram_pct"),
@@ -319,6 +328,7 @@ class SystemTelemetrySampler:
                 "volume_pct": volume_pct,
                 "network_connected": bool(net_connected),
                 "network_type": str(net_type),
+                "media": media_meta,
             }
 
     def emit_once(self) -> VictorEvent:

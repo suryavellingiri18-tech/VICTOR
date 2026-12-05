@@ -592,6 +592,122 @@ class TestAllowlistedLLMToolCalling(unittest.TestCase):
         brain.ask("text query", voice_mode=False)
         self.assertEqual(mock_llm.received_max_tokens, [140, 220])
 
+    def test_conversational_and_coding_turns_omit_tools_while_math_keeps_tools(self) -> None:
+        seen_payloads: list[dict[str, Any]] = []
+
+        def fake_ollama_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            payload = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append(payload)
+            return _FakeHTTPResponse({"message": {"role": "assistant", "content": "Clean reply."}})
+
+        ollama = OllamaLLM(
+            config=LLMConfig(ollama_model="llama3.2:3b"),
+            urlopen_fn=fake_ollama_urlopen,
+            connect_probe_fn=lambda *_a, **_kw: _FakeSocket(),
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": ollama},
+        )
+        executor = AllowlistedToolExecutor(
+            math_evaluator=SafeMathEvaluator(),
+            system_handler=SystemReflexHandler(action_backend=MockSystemActionBackend()),
+            window_handler=WindowControlHandler(backend=MockWindowBackend()),
+        )
+
+        conversational_prompts = [
+            "what is a recursion",
+            "the method opposite to recursion",
+            "a simple and complex program on that",
+            "whats my laptop gpu and its cpu",
+        ]
+        for q in conversational_prompts:
+            resp = brain.ask(
+                q,
+                voice_mode=False,
+                tools=ALLOWLISTED_TOOL_SCHEMAS,
+                tool_executor=executor,
+            )
+            self.assertEqual(resp.text, "Clean reply.")
+            self.assertEqual(resp.tool_results, ())
+            self.assertNotIn("tools", seen_payloads[-1], msg=f"tools unexpectedly sent for {q!r}")
+
+        brain.ask(
+            "calculate 248 * 19",
+            voice_mode=False,
+            tools=ALLOWLISTED_TOOL_SCHEMAS,
+            tool_executor=executor,
+        )
+        self.assertIn("tools", seen_payloads[-1])
+        self.assertEqual(len(seen_payloads[-1]["tools"]), len(ALLOWLISTED_TOOL_SCHEMAS))
+
+    def test_leaked_tool_json_reprompts_once_and_memory_honesty_injected(self) -> None:
+        mock_llm = MockLLM(
+            provider_name="ollama",
+            responses=[
+                '{"name":"iterate","parameters":{}}',
+                "Iteration uses a loop like for or while instead of recursive calls.",
+            ],
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": mock_llm},
+        )
+        executor = AllowlistedToolExecutor(
+            math_evaluator=SafeMathEvaluator(),
+            system_handler=SystemReflexHandler(action_backend=MockSystemActionBackend()),
+            window_handler=WindowControlHandler(backend=MockWindowBackend()),
+        )
+        resp = brain.ask(
+            "a simple and complex program on that",
+            voice_mode=False,
+            tools=ALLOWLISTED_TOOL_SCHEMAS,
+            tool_executor=executor,
+            memory_context="laptop_gpu: RTX 3060",
+        )
+        self.assertEqual(len(mock_llm.received_messages), 2)
+        self.assertEqual(mock_llm.received_tools, [None, None])
+        self.assertEqual(
+            resp.text,
+            "Iteration uses a loop like for or while instead of recursive calls.",
+        )
+        sys_prompt = mock_llm.received_messages[0][0].content
+        self.assertIn("[Local Memory]", sys_prompt)
+        self.assertIn("never guess or invent specifications", sys_prompt)
+
+    def test_record_turn_live_context_cap_and_anti_conflation_guard(self) -> None:
+        mock_llm = MockLLM(provider_name="ollama", responses=["It is Chrome."])
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",), max_history_turns=3),
+            providers={"ollama": mock_llm},
+        )
+        brain.record_turn("what's playing", "Paused on 'Homage' by Mild High Club in Chrome.")
+        brain.record_turn("", "ignored empty user")
+
+        oversized_live = "Time: Sun 01:45 AM | Media (paused): 'Homage' in Chrome | " + ("X" * 300)
+        resp = brain.ask(
+            "which app is that in",
+            voice_mode=False,
+            live_context=oversized_live,
+            memory_context="laptop_gpu: RTX 3060",
+        )
+        self.assertEqual(resp.text, "It is Chrome.")
+        msgs = mock_llm.received_messages[0]
+        sys_prompt = msgs[0].content
+        self.assertIn("[Live Context]", sys_prompt)
+        live_section = sys_prompt.split("[Live Context]\n", 1)[1].split("\n\n", 1)[0]
+        self.assertLessEqual(len(live_section), 250)
+        self.assertIn("only when directly relevant", sys_prompt)
+        self.assertIn("Never combine", sys_prompt)
+        # History sent to LLM contains the recorded REFLEX turn before the new user prompt
+        self.assertEqual(msgs[1].role, "user")
+        self.assertEqual(msgs[1].content, "what's playing")
+        self.assertEqual(msgs[2].role, "assistant")
+        self.assertEqual(msgs[2].content, "Paused on 'Homage' by Mild High Club in Chrome.")
+        # Live Context is ephemeral and never persisted in brain.history
+        self.assertFalse(any("[Live Context]" in m.content for m in brain.history))
+        self.assertEqual(len(brain.history), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,11 +2,26 @@ import { TelemetrySnapshot, ThemeMode } from "../types/events";
 import { VictorGlass } from "./VictorGlass";
 
 function formatRemaining(seconds: number | null): string | null {
-  if (seconds === null || seconds < 0) return null;
+  if (seconds === null || seconds <= 0) return null;
   const hrs = Math.floor(seconds / 3600);
   const mins = Math.floor((seconds % 3600) / 60);
-  if (hrs > 0) return `${hrs}h ${mins}m`;
-  return `${mins}m`;
+  if (hrs > 0) return `${hrs}h ${mins}m left`;
+  return `${mins}m left`;
+}
+
+type SeverityTier = "normal" | "amber" | "crimson";
+
+function getLoadTier(pct: number | null): SeverityTier {
+  if (pct === null) return "normal";
+  if (pct >= 85) return "crimson";
+  if (pct >= 65) return "amber";
+  return "normal";
+}
+
+function getTierColor(tier: SeverityTier): string | undefined {
+  if (tier === "crimson") return "var(--accent-crimson)";
+  if (tier === "amber") return "var(--accent-amber)";
+  return undefined;
 }
 
 export function BatteryTile({
@@ -18,7 +33,15 @@ export function BatteryTile({
 }) {
   const hasBattery = telemetry.has_battery === true && telemetry.battery_pct !== null;
   const pct = hasBattery ? Math.max(0, Math.min(100, telemetry.battery_pct!)) : null;
-  const critical = pct !== null && pct <= 15 && telemetry.battery_charging !== true;
+  const unplugged = telemetry.battery_charging !== true && telemetry.battery_plugged_in !== true;
+  const batteryTier: SeverityTier =
+    pct !== null && unplugged
+      ? pct <= 15
+        ? "crimson"
+        : pct <= 25
+          ? "amber"
+          : "normal"
+      : "normal";
 
   let statusText = "Pending";
   if (telemetry.has_battery === false) {
@@ -37,7 +60,7 @@ export function BatteryTile({
     <VictorGlass theme={theme} variant="bento" as="section" className="tile compact-tile" ariaLabel="Battery status">
       <div className="battery-split">
         <div className="battery-info">
-          <div className="battery-headline mono" style={critical ? { color: "#E11D48" } : undefined}>
+          <div className="battery-headline mono" style={getTierColor(batteryTier) ? { color: getTierColor(batteryTier) } : undefined}>
             <svg
               width="16"
               height="16"
@@ -59,7 +82,7 @@ export function BatteryTile({
         <div className="micro-gauge-wrap">
           <div className="micro-gauge-track">
             <div
-              className={`micro-gauge-fill ${critical ? "critical" : ""}`}
+              className={`micro-gauge-fill ${batteryTier !== "normal" ? batteryTier : ""}`}
               style={{ width: `${pct ?? 0}%` }}
             />
           </div>
@@ -177,9 +200,14 @@ export function SystemTelemetryTile({
         ? "Unavailable"
         : "";
 
-  const cpuHigh = telemetry.cpu_pct !== null && telemetry.cpu_pct >= 85;
-  const ramHigh = telemetry.ram_pct !== null && telemetry.ram_pct >= 85;
-  const gpuHigh = telemetry.gpu_pct !== null && telemetry.gpu_pct >= 85;
+  const cpuTier = getLoadTier(telemetry.cpu_pct);
+  const ramTier = getLoadTier(telemetry.ram_pct);
+  const gpuTier = getLoadTier(telemetry.gpu_pct);
+
+  const cpuStroke = getTierColor(cpuTier) ?? "var(--spark-cpu)";
+  const ramStroke = getTierColor(ramTier) ?? "var(--text-secondary)";
+  const gpuStroke = getTierColor(gpuTier) ?? "var(--text-muted)";
+  const cpuLabel = cpuTier === "crimson" ? "High load" : cpuTier === "amber" ? "Moderate" : "";
 
   return (
     <VictorGlass
@@ -192,34 +220,34 @@ export function SystemTelemetryTile({
       <div className="telemetry-col">
         <div>
           <div className="tel-head">CPU</div>
-          <div className="tel-val mono" style={cpuHigh ? { color: "#E11D48" } : undefined}>
+          <div className="tel-val mono" style={getTierColor(cpuTier) ? { color: getTierColor(cpuTier) } : undefined}>
             {telemetry.cpu_pct === null ? "--" : `${telemetry.cpu_pct.toFixed(0)}%`}
           </div>
-          <div className="tel-sub">{cpuHigh ? "High load" : ""}</div>
+          <div className="tel-sub">{cpuLabel}</div>
         </div>
-        <Sparkline values={cpuHistory} stroke={cpuHigh ? "#E11D48" : "var(--spark-cpu)"} />
+        <Sparkline values={cpuHistory} stroke={cpuStroke} />
       </div>
 
       <div className="telemetry-col bordered">
         <div>
           <div className="tel-head">RAM</div>
-          <div className="tel-val mono" style={ramHigh ? { color: "#E11D48" } : undefined}>
+          <div className="tel-val mono" style={getTierColor(ramTier) ? { color: getTierColor(ramTier) } : undefined}>
             {telemetry.ram_pct === null ? "--" : `${telemetry.ram_pct.toFixed(0)}%`}
           </div>
           <div className="tel-sub mono">{ramSub}</div>
         </div>
-        <Sparkline values={ramHistory} stroke={ramHigh ? "#E11D48" : "var(--text-secondary)"} />
+        <Sparkline values={ramHistory} stroke={ramStroke} />
       </div>
 
       <div className="telemetry-col bordered">
         <div>
           <div className="tel-head">GPU</div>
-          <div className="tel-val mono" style={gpuHigh ? { color: "#E11D48" } : undefined}>
+          <div className="tel-val mono" style={getTierColor(gpuTier) ? { color: getTierColor(gpuTier) } : undefined}>
             {telemetry.gpu_pct === null ? "--" : `${telemetry.gpu_pct.toFixed(0)}%`}
           </div>
           <div className="tel-sub mono">{gpuSub}</div>
         </div>
-        <Sparkline values={gpuHistory} stroke={gpuHigh ? "#E11D48" : "var(--text-muted)"} />
+        <Sparkline values={gpuHistory} stroke={gpuStroke} />
       </div>
     </VictorGlass>
   );

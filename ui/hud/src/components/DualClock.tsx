@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ThemeMode } from "../types/events";
 import { VictorGlass } from "./VictorGlass";
+
+export type ClockDisplayMode = "digital" | "analog";
 
 interface DualClockProps {
   use24h: boolean;
@@ -8,7 +10,10 @@ interface DualClockProps {
   onToggleFormat: () => void;
 }
 
+const CLOCK_MODE_KEY = "victor.hud.clock_mode";
 const TICKS = Array.from({ length: 60 }, (_, i) => i);
+const DIAL_NUMBERS = [12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] as const;
+const WEEKDAYS_SHORT = ["S", "M", "T", "W", "T", "F", "S"] as const;
 
 // 5x7 dot-matrix glyphs for 0-9 and ':'
 const FONT_5X7: Record<string, readonly number[]> = {
@@ -25,6 +30,13 @@ const FONT_5X7: Record<string, readonly number[]> = {
   ":": [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
 };
 
+function getGreeting(hours24: number): string {
+  if (hours24 >= 5 && hours24 < 12) return "GOOD MORNING";
+  if (hours24 >= 12 && hours24 < 17) return "GOOD AFTERNOON";
+  if (hours24 >= 17 && hours24 < 22) return "GOOD EVENING";
+  return "GOOD NIGHT";
+}
+
 function DotMatrixClockCanvas({
   text,
   colonVisible,
@@ -37,7 +49,9 @@ function DotMatrixClockCanvas({
   revealSeq: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const revealStartRef = useRef<number | null>(null);
+  const prevCharsRef = useRef<string[]>(text.split(""));
+  const prevRevealSeqRef = useRef<number>(revealSeq);
+  const slotRevealStartRef = useRef<Array<number | null>>([null, null, null, null, null]);
   const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
@@ -49,9 +63,24 @@ function DotMatrixClockCanvas({
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  // Trigger crisp per-digit reveal ONLY on changed numeric slots (or all slots on revealSeq bump)
   useEffect(() => {
-    revealStartRef.current = reducedMotion ? null : performance.now();
-  }, [revealSeq, reducedMotion]);
+    const nowTs = performance.now();
+    const nextChars = text.split("");
+    const prevChars = prevCharsRef.current;
+    const fullReset = revealSeq !== prevRevealSeqRef.current;
+    prevRevealSeqRef.current = revealSeq;
+
+    for (let ci = 0; ci < 5; ci += 1) {
+      if (ci === 2) continue; // colon never triggers digit-reveal sweep
+      if (reducedMotion) {
+        slotRevealStartRef.current[ci] = null;
+      } else if (fullReset || nextChars[ci] !== prevChars[ci]) {
+        slotRevealStartRef.current[ci] = nowTs;
+      }
+    }
+    prevCharsRef.current = nextChars;
+  }, [text, revealSeq, reducedMotion]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -65,7 +94,7 @@ function DotMatrixClockCanvas({
     const dpr = Math.max(1, Math.round(window.devicePixelRatio || 1));
 
     // Lock grid step to exact integer device pixels (zero shimmer)
-    const stepDev = Math.max(4, Math.round(5.2 * dpr));
+    const stepDev = Math.max(5, Math.round(6.2 * dpr));
     const cssW = (totalCols * stepDev) / dpr;
     const cssH = (totalRows * stepDev) / dpr;
     canvas.style.width = `${cssW}px`;
@@ -73,23 +102,19 @@ function DotMatrixClockCanvas({
     canvas.width = totalCols * stepDev;
     canvas.height = totalRows * stepDev;
 
-    const dotSize = Math.max(2, Math.floor(stepDev * 0.68));
+    const dotSize = Math.max(3, Math.floor(stepDev * 0.68));
     const offsetDev = Math.floor((stepDev - dotSize) / 2);
 
     const activeFill = theme === "obsidian" ? "#f3f4f6" : "#16181d";
     const ghostFill =
-      theme === "obsidian" ? "rgba(255, 255, 255, 0.06)" : "rgba(22, 24, 29, 0.07)";
+      theme === "obsidian" ? "rgba(255, 255, 255, 0.065)" : "rgba(22, 24, 29, 0.075)";
 
     let rafId = 0;
+    const sweepMs = 340;
 
     const renderDots = (ts: number) => {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-      let revealProgress = 1;
-      if (!reducedMotion && revealStartRef.current !== null) {
-        revealProgress = Math.min(1, (ts - revealStartRef.current) / 450);
-      }
 
       const chars = text.split("");
       const charOffsets = [0, 6, 11, 16, 22];
@@ -101,6 +126,8 @@ function DotMatrixClockCanvas({
         }
       }
 
+      let anyAnimating = false;
+
       for (let ci = 0; ci < chars.length && ci < charOffsets.length; ci += 1) {
         const ch = chars[ci];
         if (ch === ":" && !colonVisible) continue;
@@ -110,16 +137,27 @@ function DotMatrixClockCanvas({
         const widthCols = ch === ":" ? 3 : 5;
         const shift = ch === ":" ? 1 : 0;
 
+        let slotProgress = 1;
+        const slotStart = slotRevealStartRef.current[ci];
+        if (!reducedMotion && slotStart !== null) {
+          slotProgress = Math.min(1, (ts - slotStart) / sweepMs);
+          if (slotProgress < 1) {
+            anyAnimating = true;
+          } else {
+            slotRevealStartRef.current[ci] = null;
+          }
+        }
+
         for (let r = 0; r < totalRows; r += 1) {
           const rowBits = bitmap[r];
           for (let col = 0; col < widthCols; col += 1) {
             const bitIndex = 4 - (col + shift);
             if (((rowBits >> bitIndex) & 1) === 0) continue;
 
-            const absCol = colBase + col;
-            const threshold = (absCol / totalCols) * 0.72 + (r / totalRows) * 0.18;
-            if (revealProgress < threshold) continue;
+            const threshold = (col / Math.max(1, widthCols)) * 0.68 + (r / totalRows) * 0.22;
+            if (slotProgress < threshold) continue;
 
+            const absCol = colBase + col;
             ctx.fillStyle = activeFill;
             ctx.fillRect(
               absCol * stepDev + offsetDev,
@@ -131,10 +169,9 @@ function DotMatrixClockCanvas({
         }
       }
 
-      if (!reducedMotion && revealStartRef.current !== null && revealProgress < 1) {
+      if (anyAnimating) {
         rafId = window.requestAnimationFrame(renderDots);
       } else {
-        revealStartRef.current = null;
         rafId = 0;
       }
     };
@@ -154,7 +191,13 @@ function DotMatrixClockCanvas({
 
 export function DualClock({ use24h, theme, onToggleFormat }: DualClockProps) {
   const [now, setNow] = useState(() => new Date());
-  const [dotMatrix, setDotMatrix] = useState(false);
+  const [mode, setMode] = useState<ClockDisplayMode>(() => {
+    try {
+      return window.localStorage.getItem(CLOCK_MODE_KEY) === "analog" ? "analog" : "digital";
+    } catch {
+      return "digital";
+    }
+  });
   const [revealSeq, setRevealSeq] = useState(0);
 
   useEffect(() => {
@@ -173,134 +216,215 @@ export function DualClock({ use24h, theme, onToggleFormat }: DualClockProps) {
   const ampm = hours24 >= 12 ? "PM" : "AM";
   const colonVisible = seconds % 2 === 0;
 
-  const dateLabel = now.toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "2-digit",
-  });
+  const weekdayUpper = now.toLocaleDateString("en-US", { weekday: "long" }).toUpperCase();
+  const dayNum = String(now.getDate()).padStart(2, "0");
+  const monthShort = now.toLocaleDateString("en-US", { month: "short" }).toUpperCase();
+  const yearNum = now.getFullYear();
+  const dateCompact = `${dayNum} ${monthShort} ${yearNum}`;
+  const monthFullUpper = now.toLocaleDateString("en-US", { month: "long" }).toUpperCase();
+  const greeting = getGreeting(hours24);
 
+  const calendarCells = useMemo(() => {
+    const y = now.getFullYear();
+    const m = now.getMonth();
+    const firstDow = new Date(y, m, 1).getDay();
+    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    const cells: Array<number | null> = [];
+    for (let i = 0; i < firstDow; i += 1) cells.push(null);
+    for (let d = 1; d <= daysInMonth; d += 1) cells.push(d);
+    while (cells.length % 7 !== 0) cells.push(null);
+    return cells;
+  }, [now.getFullYear(), now.getMonth()]);
+
+  const todayDate = now.getDate();
   const secAngle = (seconds + ms / 1000) * 6;
   const minAngle = (minutes + seconds / 60) * 6;
   const hrAngle = ((hours24 % 12) + minutes / 60) * 30;
 
-  const toggleDotMode = () => {
-    setDotMatrix((prev) => {
-      const next = !prev;
-      if (next) setRevealSeq((s) => s + 1);
-      return next;
-    });
+  const selectMode = (nextMode: ClockDisplayMode) => {
+    setMode(nextMode);
+    if (nextMode === "digital") {
+      setRevealSeq((s) => s + 1);
+    }
+    try {
+      window.localStorage.setItem(CLOCK_MODE_KEY, nextMode);
+    } catch {
+      // ignore storage errors
+    }
   };
+
+  const clockControls = (
+    <div className="clock-controls-row">
+      <div className="clock-mode-pill" role="group" aria-label="Clock display mode">
+        <button
+          type="button"
+          className={`clock-pill-btn ${mode === "digital" ? "active" : ""}`}
+          aria-pressed={mode === "digital"}
+          onClick={() => selectMode("digital")}
+        >
+          Digital
+        </button>
+        <button
+          type="button"
+          className={`clock-pill-btn ${mode === "analog" ? "active" : ""}`}
+          aria-pressed={mode === "analog"}
+          onClick={() => selectMode("analog")}
+        >
+          Analog
+        </button>
+      </div>
+      <button
+        type="button"
+        className="micro-toggle specular-rim"
+        onClick={onToggleFormat}
+        title="Toggle 12h / 24h"
+      >
+        {use24h ? "24h" : "12h"}
+      </button>
+    </div>
+  );
 
   return (
     <VictorGlass
       theme={theme}
       variant="bento"
       as="section"
-      className="tile clock-card"
+      className={`tile clock-card mode-${mode}`}
       ariaLabel="Precision clock"
     >
-      <div className="digital-stack">
-        <div className="clock-meta-row">
-          <button
-            type="button"
-            className="micro-toggle specular-rim"
-            onClick={onToggleFormat}
-            title="Toggle 12h / 24h"
-          >
-            {use24h ? "24h" : "12h"}
-          </button>
-          <button
-            type="button"
-            className={`micro-toggle specular-rim ${dotMatrix ? "active" : ""}`}
-            onClick={toggleDotMode}
-            title="Toggle clean / DPR dot-matrix digits"
-          >
-            {dotMatrix ? "Dot" : "Std"}
-          </button>
-        </div>
-
-        <div className="digital-time-slot">
-          {dotMatrix ? (
-            <DotMatrixClockCanvas
-              text={`${hh}:${mm}`}
-              colonVisible={colonVisible}
-              theme={theme}
-              revealSeq={revealSeq}
-            />
-          ) : (
-            <div className="digital-time">
-              {hh}:{mm}
+      {mode === "digital" ? (
+        <>
+          <div className="clock-top-bar">
+            <div className="clock-date-stack mono">
+              <span className="clock-weekday">{weekdayUpper}</span>
+              <span className="clock-date-line">{dateCompact}</span>
             </div>
-          )}
+            {clockControls}
+          </div>
+
+          <div className="nothing-digital-body">
+            <div className="nothing-time-row">
+              <DotMatrixClockCanvas
+                text={`${hh}:${mm}`}
+                colonVisible={colonVisible}
+                theme={theme}
+                revealSeq={revealSeq}
+              />
+              {!use24h && <span className="digital-ampm mono">{ampm}</span>}
+            </div>
+
+            <div className="nothing-greeting-row">
+              <span className="nothing-greeting mono">{greeting}</span>
+              <span className="nothing-crimson-dot" aria-hidden="true" />
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="standby-layout">
+          <div className="standby-dial-wrap">
+            <svg className="standby-svg" viewBox="0 0 116 116" aria-hidden="true">
+              <circle
+                cx="58"
+                cy="58"
+                r="54"
+                fill="none"
+                stroke="currentColor"
+                strokeOpacity="0.16"
+                strokeWidth="1.15"
+              />
+              {TICKS.map((idx) => {
+                const major = idx % 5 === 0;
+                const r1 = major ? 46.2 : 49.4;
+                const r2 = 53;
+                const rad = ((idx * 6 - 90) * Math.PI) / 180;
+                return (
+                  <line
+                    key={idx}
+                    x1={58 + r1 * Math.cos(rad)}
+                    y1={58 + r1 * Math.sin(rad)}
+                    x2={58 + r2 * Math.cos(rad)}
+                    y2={58 + r2 * Math.sin(rad)}
+                    stroke="currentColor"
+                    strokeOpacity={major ? 0.82 : 0.24}
+                    strokeWidth={major ? 1.6 : 0.85}
+                  />
+                );
+              })}
+              {DIAL_NUMBERS.map((num, idx) => {
+                const rad = ((idx * 30 - 90) * Math.PI) / 180;
+                const rx = 58 + 36.6 * Math.cos(rad);
+                const ry = 58 + 36.6 * Math.sin(rad);
+                return (
+                  <text
+                    key={num}
+                    x={rx}
+                    y={ry}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill="currentColor"
+                    fillOpacity="0.92"
+                    fontSize="9.6"
+                    fontWeight="700"
+                    className="mono"
+                  >
+                    {num}
+                  </text>
+                );
+              })}
+              <line
+                x1="58"
+                y1="58"
+                x2={58 + 24 * Math.sin((hrAngle * Math.PI) / 180)}
+                y2={58 - 24 * Math.cos((hrAngle * Math.PI) / 180)}
+                stroke="currentColor"
+                strokeWidth="3.6"
+                strokeLinecap="round"
+              />
+              <line
+                x1="58"
+                y1="58"
+                x2={58 + 35 * Math.sin((minAngle * Math.PI) / 180)}
+                y2={58 - 35 * Math.cos((minAngle * Math.PI) / 180)}
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+              />
+              <line
+                x1={58 - 8 * Math.sin((secAngle * Math.PI) / 180)}
+                y1={58 + 8 * Math.cos((secAngle * Math.PI) / 180)}
+                x2={58 + 44 * Math.sin((secAngle * Math.PI) / 180)}
+                y2={58 - 44 * Math.cos((secAngle * Math.PI) / 180)}
+                stroke="var(--accent-crimson)"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+              />
+              <circle cx="58" cy="58" r="2.9" fill="var(--accent-crimson)" />
+            </svg>
+          </div>
+
+          <div className="standby-right-col">
+            <div className="standby-controls-bar">{clockControls}</div>
+            <div className="standby-calendar" aria-label={`${monthFullUpper} calendar`}>
+              <div className="standby-cal-month mono">{monthFullUpper}</div>
+              <div className="standby-cal-grid standby-cal-head mono">
+                {WEEKDAYS_SHORT.map((d, idx) => (
+                  <span key={idx}>{d}</span>
+                ))}
+              </div>
+              <div className="standby-cal-grid mono">
+                {calendarCells.map((day, idx) => (
+                  <span
+                    key={idx}
+                    className={`standby-cal-cell ${day === todayDate ? "today" : ""}`}
+                  >
+                    {day ?? ""}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
-
-        <div className="digital-sub">
-          <span>{dateLabel}</span>
-          {!use24h && <span className="digital-ampm">{ampm}</span>}
-        </div>
-      </div>
-
-      <div className="clock-hairline" aria-hidden="true" />
-
-      <div className="analog-slot">
-        <svg className="analog-svg" viewBox="0 0 100 100" aria-hidden="true">
-        <circle
-          cx="50"
-          cy="50"
-          r="46"
-          fill="none"
-          stroke="currentColor"
-          strokeOpacity="0.14"
-          strokeWidth="1"
-        />
-        {TICKS.map((idx) => {
-          const major = idx % 5 === 0;
-          const r1 = major ? 39.5 : 42.5;
-          const r2 = 45.2;
-          const rad = ((idx * 6 - 90) * Math.PI) / 180;
-          return (
-            <line
-              key={idx}
-              x1={50 + r1 * Math.cos(rad)}
-              y1={50 + r1 * Math.sin(rad)}
-              x2={50 + r2 * Math.cos(rad)}
-              y2={50 + r2 * Math.sin(rad)}
-              stroke="currentColor"
-              strokeOpacity={major ? 0.56 : 0.2}
-              strokeWidth={major ? 1.35 : 0.85}
-            />
-          );
-        })}
-        <line
-          x1="50"
-          y1="50"
-          x2={50 + 21 * Math.sin((hrAngle * Math.PI) / 180)}
-          y2={50 - 21 * Math.cos((hrAngle * Math.PI) / 180)}
-          stroke="currentColor"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-        />
-        <line
-          x1="50"
-          y1="50"
-          x2={50 + 32 * Math.sin((minAngle * Math.PI) / 180)}
-          y2={50 - 32 * Math.cos((minAngle * Math.PI) / 180)}
-          stroke="currentColor"
-          strokeWidth="1.45"
-          strokeLinecap="round"
-        />
-        <line
-          x1="50"
-          y1="50"
-          x2={50 + 38 * Math.sin((secAngle * Math.PI) / 180)}
-          y2={50 - 38 * Math.cos((secAngle * Math.PI) / 180)}
-          stroke="#E11D48"
-          strokeWidth="1.05"
-          strokeLinecap="round"
-        />
-        <circle cx="50" cy="50" r="2.1" fill="#E11D48" />
-      </svg>
-      </div>
+      )}
     </VictorGlass>
   );
 }

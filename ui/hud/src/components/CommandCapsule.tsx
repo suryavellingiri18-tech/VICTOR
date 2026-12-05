@@ -13,6 +13,7 @@ interface CommandCapsuleProps {
   onCloseResponse: () => void;
   onSubmitAsk: (text: string, anchorRect?: DOMRect) => boolean;
   onStopTts: () => void;
+  onSfx?: (kind?: "tap" | "detent" | "submit") => void;
   inputRef: RefObject<HTMLInputElement>;
 }
 
@@ -25,6 +26,7 @@ export function CommandCapsule({
   onCloseResponse,
   onSubmitAsk,
   onStopTts,
+  onSfx,
   inputRef,
 }: CommandCapsuleProps) {
   const [draft, setDraft] = useState("");
@@ -41,6 +43,7 @@ export function CommandCapsule({
     e.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed) return;
+    onSfx?.("submit");
     const rect = submitWrapRef.current?.getBoundingClientRect();
     const sent = onSubmitAsk(trimmed, rect);
     if (sent) {

@@ -16,6 +16,8 @@ export function NotificationsTile({
   onDismiss,
   onClearAll,
 }: NotificationsTileProps) {
+  const clearableCount = notices.filter((item) => item.kind !== "error").length;
+
   return (
     <VictorGlass
       theme={theme}
@@ -31,14 +33,18 @@ export function NotificationsTile({
             <span className="mono">{notices.length}</span>{" "}
             {notices.length === 1 ? "notice" : "notices"}
           </span>
-          {notices.length > 0 && (
+          {clearableCount > 0 && (
             <button
               type="button"
               className="micro-action-btn specular-rim"
               onClick={onClearAll}
-              title="Clear all notices"
+              title={
+                clearableCount < notices.length
+                  ? "Clear non-critical notices (critical errors stay until dismissed)"
+                  : "Clear all notices"
+              }
             >
-              Clear
+              {clearableCount < notices.length ? "Clear info" : "Clear"}
             </button>
           )}
         </div>

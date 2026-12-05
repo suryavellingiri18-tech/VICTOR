@@ -648,6 +648,78 @@ class TestStage3CHardening(unittest.TestCase):
         )
         self.assertIn(("LockWorkStation", True), events)
 
+    def test_media_now_playing_reflex_routing_and_dispatch(self) -> None:
+        router = IntentRouter()
+        phrases = [
+            "what's playing",
+            "whats playing",
+            "what song is playing?",
+            "what track is this",
+            "now playing",
+            "current song",
+            "currently playing",
+        ]
+        for utterance in phrases:
+            with self.subTest(utterance=utterance):
+                route = router.classify(utterance)
+                self.assertEqual(route.route, RouteType.REFLEX)
+                self.assertEqual(route.intent, "media.now_playing")
+
+        class _MockMediaReader:
+            def __init__(self, payload: dict[str, Any] | None) -> None:
+                self.payload = payload
+
+            def read(self) -> dict[str, Any] | None:
+                return self.payload
+
+        class _BombLLM:
+            def ask(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("LLM must not be called for media.now_playing reflex")
+
+        reader = _MockMediaReader(
+            {
+                "active": True,
+                "title": "Beggin'",
+                "artist": "Måneskin",
+                "playback_status": "playing",
+                "source_app": "Spotify.exe",
+            }
+        )
+        disp = ReflexDispatcher(llm=_BombLLM(), media_reader=reader)
+        res = disp.dispatch(router.classify("what's playing"))
+        self.assertTrue(res.handled)
+        self.assertEqual(res.intent, "media.now_playing")
+        self.assertEqual(res.response_text, "Currently playing 'Beggin'' by Måneskin in Spotify.")
+
+        reader.payload = {"active": True, "title": "Midnight City", "artist": "", "playback_status": "playing"}
+        res_no_artist = disp.dispatch(router.classify("current song"))
+        self.assertEqual(res_no_artist.response_text, "Currently playing 'Midnight City'.")
+
+        reader.payload = {
+            "active": True,
+            "title": "Homage",
+            "artist": "Mild High Club",
+            "playback_status": "paused",
+            "source_app": "chrome.exe",
+        }
+        res_paused = disp.dispatch(router.classify("what track is this"))
+        self.assertEqual(res_paused.response_text, "Paused on 'Homage' by Mild High Club in Chrome.")
+
+        reader.payload = {
+            "active": True,
+            "title": "Let It Happen",
+            "artist": "Tame Impala",
+            "playback_status": "playing",
+            "source_app": "msedge.exe",
+        }
+        res_edge = disp.dispatch(router.classify("now playing"))
+        self.assertEqual(res_edge.response_text, "Currently playing 'Let It Happen' by Tame Impala in Edge.")
+
+        reader.payload = None
+        res_idle = disp.dispatch(router.classify("now playing"))
+        self.assertTrue(res_idle.handled)
+        self.assertEqual(res_idle.response_text, "Nothing is currently playing.")
+
 
 if __name__ == "__main__":
     unittest.main()

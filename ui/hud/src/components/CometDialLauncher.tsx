@@ -22,6 +22,7 @@ interface CometDialLauncherProps {
   theme: ThemeMode;
   onLaunch: (appId: string) => void;
   onClose: (restoreFocus?: boolean) => void;
+  onSfx?: (kind?: "tap" | "detent" | "submit") => void;
 }
 
 const DIAL_SIZE = 224;
@@ -45,6 +46,7 @@ export function CometDialLauncher({
   theme,
   onLaunch,
   onClose,
+  onSfx,
 }: CometDialLauncherProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -79,6 +81,9 @@ export function CometDialLauncher({
 
   const snapToIndex = (nextIdx: number) => {
     const idx = wrapIdx(nextIdx);
+    if (idx !== focusedIdx) {
+      onSfx?.("detent");
+    }
     setFocusedIdx(idx);
     const desired = -90 + idx * STEP_DEG;
     const diff = shortestAngleDiff(animRef.current.angleDeg, desired);
@@ -255,6 +260,7 @@ export function CometDialLauncher({
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (connected) {
+        onSfx?.("submit");
         onLaunch(DIAL_APPS[focusedIdx].id);
         onClose();
       }
@@ -291,6 +297,7 @@ export function CometDialLauncher({
         disabled={!connected}
         className="comet-dial-hub specular-rim"
         onClick={() => {
+          onSfx?.("submit");
           onLaunch(focusedApp.id);
           onClose();
         }}
@@ -329,6 +336,7 @@ export function CometDialLauncher({
             onFocus={() => snapToIndex(idx)}
             onClick={() => {
               if (movedDuringDragRef.current) return;
+              onSfx?.("submit");
               onLaunch(app.id);
               onClose();
             }}

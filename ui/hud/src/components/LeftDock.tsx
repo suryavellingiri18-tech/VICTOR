@@ -9,8 +9,10 @@ interface LeftDockProps {
   theme: ThemeMode;
   backdropMode: BackdropMode;
   visionActive?: boolean;
+  uiSoundEnabled?: boolean;
   onSelect: (section: DockSection) => void;
   onContextAction?: (action: string) => void;
+  onSfx?: () => void;
 }
 
 const BASE_SCALE = 1.0;
@@ -114,8 +116,10 @@ export function LeftDock({
   theme,
   backdropMode,
   visionActive = false,
+  uiSoundEnabled = true,
   onSelect,
   onContextAction,
+  onSfx,
 }: LeftDockProps) {
   const navRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -257,6 +261,7 @@ export function LeftDock({
                 type="button"
                 className={`dock-item ${isActive || isVisionLive ? "active" : ""}`}
                 onClick={() => {
+                  onSfx?.();
                   setCtxMenu(null);
                   onSelect(item.id);
                 }}
@@ -304,6 +309,7 @@ export function LeftDock({
               role="menuitem"
               className="dock-ctx-btn specular-rim"
               onClick={() => {
+                onSfx?.();
                 onContextAction?.(ctxMenu.item.contextAction);
                 setCtxMenu(null);
               }}
@@ -315,6 +321,7 @@ export function LeftDock({
               role="menuitem"
               className="dock-ctx-btn specular-rim"
               onClick={() => {
+                onSfx?.();
                 onContextAction?.("cycle_backdrop");
                 setCtxMenu(null);
               }}
@@ -326,6 +333,18 @@ export function LeftDock({
               role="menuitem"
               className="dock-ctx-btn specular-rim"
               onClick={() => {
+                onContextAction?.("toggle_sound");
+                setCtxMenu(null);
+              }}
+            >
+              UI Sound: {uiSoundEnabled ? "On" : "Off"}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="dock-ctx-btn specular-rim"
+              onClick={() => {
+                onSfx?.();
                 onContextAction?.("toggle_mute");
                 setCtxMenu(null);
               }}

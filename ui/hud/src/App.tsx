@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ArchiveStrip, ArchiveTab } from "./components/ArchiveStrip";
+import { ArchiveDrawer, ArchiveStrip, ArchiveTab } from "./components/ArchiveStrip";
+import { AudioWaveform } from "./components/AudioWaveform";
 import { ClickSpark, ClickSparkHandle } from "./components/ClickSpark";
 import { CommandCapsule } from "./components/CommandCapsule";
 import { DualClock } from "./components/DualClock";
@@ -7,8 +8,9 @@ import { GestureWindow } from "./components/GestureWindow";
 import { DockSection, LeftDock } from "./components/LeftDock";
 import { MediaTile } from "./components/MediaTile";
 import { NotificationsTile } from "./components/NotificationsTile";
-import { ParticlesOrb } from "./components/ParticlesOrb";
+import { Orb } from "./components/Orb";
 import { QuickActionsDock } from "./components/QuickActionsDock";
+import { TaskStageBar } from "./components/TaskStageBar";
 import {
   BatteryTile,
   ConnectivityTile,
@@ -18,21 +20,50 @@ import { TopHeader } from "./components/TopHeader";
 import { WeatherTile } from "./components/WeatherTile";
 import { WorldMapBackdrop } from "./components/WorldMapBackdrop";
 import { useVictorBridge } from "./hooks/useVictorBridge";
-import { BackdropMode, OrbVisualState, ThemeMode } from "./types/events";
+import { BackdropMode, HudPreset, OrbVisualState, ThemeMode } from "./types/events";
+import { FeltSfxKind, playFeltSfx } from "./utils/feltSfx";
 
-const THEME_STORAGE_KEY = "victor.hud.theme";
+const PRESET_STORAGE_KEY = "victor.hudPreset";
+const LEGACY_THEME_KEY = "victor.hud.theme";
+const LEGACY_LAYOUT_KEY = "victor.hud.layout_mode";
 const BACKDROP_STORAGE_KEY = "victor.hud.backdrop";
+const UI_SOUND_STORAGE_KEY = "victor.hud.ui_sound";
+
+function loadInitialPreset(): HudPreset {
+  try {
+    const urlPreset = new URLSearchParams(window.location.search).get("preset");
+    if (
+      urlPreset === "stealth" ||
+      urlPreset === "focus" ||
+      urlPreset === "minimal" ||
+      urlPreset === "studio"
+    ) {
+      return urlPreset;
+    }
+    const saved = window.localStorage.getItem(PRESET_STORAGE_KEY);
+    if (saved === "stealth" || saved === "focus" || saved === "minimal" || saved === "studio") {
+      return saved;
+    }
+    const oldTheme = window.localStorage.getItem(LEGACY_THEME_KEY);
+    const oldLayout = window.localStorage.getItem(LEGACY_LAYOUT_KEY);
+    if (oldTheme === "porcelain") {
+      return oldLayout === "compact" ? "minimal" : "studio";
+    }
+    if (oldTheme === "obsidian") {
+      return oldLayout === "focus" ? "focus" : "stealth";
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "stealth";
+}
 
 export function App() {
   const bridge = useVictorBridge();
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    try {
-      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-      return saved === "porcelain" ? "porcelain" : "obsidian";
-    } catch {
-      return "obsidian";
-    }
-  });
+  const [hudPreset, setHudPreset] = useState<HudPreset>(loadInitialPreset);
+  const theme: ThemeMode =
+    hudPreset === "minimal" || hudPreset === "studio" ? "porcelain" : "obsidian";
+  const isCompactPreset = hudPreset === "stealth" || hudPreset === "minimal";
   const [use24h, setUse24h] = useState(false);
   const [dockSection, setDockSection] = useState<DockSection>("home");
   const [responseOpen, setResponseOpen] = useState(false);
@@ -41,6 +72,13 @@ export function App() {
   const [mutedToggle, setMutedToggle] = useState(false);
   const [visionRequested, setVisionRequested] = useState(false);
   const [orbImpulseSeq, setOrbImpulseSeq] = useState(0);
+  const [uiSoundEnabled, setUiSoundEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(UI_SOUND_STORAGE_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [backdropMode, setBackdropMode] = useState<BackdropMode>(() => {
     try {
       const saved = window.localStorage.getItem(BACKDROP_STORAGE_KEY);
@@ -60,11 +98,11 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      window.localStorage.setItem(PRESET_STORAGE_KEY, hudPreset);
     } catch {
       // ignore storage errors
     }
-  }, [theme]);
+  }, [theme, hudPreset]);
 
   // Auto-open the compact response drawer when a new assistant reply arrives
   useEffect(() => {
@@ -144,8 +182,13 @@ export function App() {
 
   const isMuted = bridge.telemetry.volume_pct === 0 || mutedToggle;
 
-  const toggleTheme = () => {
-    setTheme((prev) => (prev === "obsidian" ? "porcelain" : "obsidian"));
+  const toggleThemePair = () => {
+    setHudPreset((prev) => {
+      if (prev === "stealth") return "minimal";
+      if (prev === "minimal") return "stealth";
+      if (prev === "focus") return "studio";
+      return "focus";
+    });
   };
 
   const cycleBackdropMode = () => {
@@ -158,6 +201,33 @@ export function App() {
       }
       return next;
     });
+  };
+
+  const triggerSfx = (kind: FeltSfxKind = "tap") => {
+    if (!uiSoundEnabled) return;
+    // Echo-guard safe: stay completely silent while microphone is listening or TTS is speaking
+    if (bridge.assistantState === "LISTENING" || bridge.assistantState === "SPEAKING") return;
+    playFeltSfx(kind);
+  };
+
+  const toggleUiSound = () => {
+    setUiSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(UI_SOUND_STORAGE_KEY, next ? "true" : "false");
+      } catch {
+        // ignore storage errors
+      }
+      if (next && bridge.assistantState !== "LISTENING" && bridge.assistantState !== "SPEAKING") {
+        playFeltSfx("tap");
+      }
+      return next;
+    });
+  };
+
+  const handleChangePreset = (nextPreset: HudPreset) => {
+    triggerSfx("tap");
+    setHudPreset(nextPreset);
   };
 
   const handleToggleMute = () => {
@@ -190,8 +260,10 @@ export function App() {
     } else if (section === "vision") {
       handleToggleVision();
     } else if (section === "system") {
+      setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
       setArchiveTab((prev) => (prev === "logs" ? null : "logs"));
     } else if (section === "archive") {
+      setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
       setArchiveTab((prev) => (prev ? null : "history"));
     } else if (section === "settings") {
       cycleBackdropMode();
@@ -203,10 +275,16 @@ export function App() {
     else if (action === "search") handleDockSelect("search");
     else if (action === "media_toggle") bridge.sendMediaControl("play_pause");
     else if (action === "toggle_vision") handleToggleVision();
-    else if (action === "system") setArchiveTab("logs");
-    else if (action === "archive") setArchiveTab("history");
-    else if (action === "settings") toggleTheme();
+    else if (action === "system") {
+      setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
+      setArchiveTab("logs");
+    } else if (action === "archive") {
+      setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
+      setArchiveTab("history");
+    }
+    else if (action === "settings") toggleThemePair();
     else if (action === "cycle_backdrop") cycleBackdropMode();
+    else if (action === "toggle_sound") toggleUiSound();
     else if (action === "toggle_mute") handleToggleMute();
   };
 
@@ -214,12 +292,18 @@ export function App() {
     bridge.visionState.active || (visionRequested && Boolean(bridge.visionState.error));
 
   const handleToggleArchiveFromHeader = () => {
-    setArchiveTab((prev) => (prev ? null : "history"));
+    setArchiveTab((prev) => {
+      const next = prev ? null : "history";
+      if (next !== null) {
+        setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
+      }
+      return next;
+    });
   };
 
   return (
     <ClickSpark ref={sparkRef} theme={theme}>
-      <div className="hud-shell">
+      <div className="hud-shell" data-hud-preset={hudPreset}>
         <WorldMapBackdrop
           theme={theme}
           mode={backdropMode}
@@ -229,8 +313,8 @@ export function App() {
 
         <TopHeader
           connected={bridge.connected}
-          theme={theme}
-          onToggleTheme={toggleTheme}
+          preset={hudPreset}
+          onChangePreset={handleChangePreset}
           archiveOpen={archiveTab !== null}
           onToggleArchive={handleToggleArchiveFromHeader}
         />
@@ -240,8 +324,10 @@ export function App() {
           theme={theme}
           backdropMode={backdropMode}
           visionActive={bridge.visionState.active}
+          uiSoundEnabled={uiSoundEnabled}
           onSelect={handleDockSelect}
           onContextAction={handleDockContextAction}
+          onSfx={() => triggerSfx("tap")}
         />
 
         <main className="hud-main">
@@ -255,10 +341,12 @@ export function App() {
                   onToggleFormat={() => setUse24h((v) => !v)}
                 />
 
-                <div className="dual-compact-row">
-                  <BatteryTile telemetry={bridge.telemetry} theme={theme} />
-                  <ConnectivityTile telemetry={bridge.telemetry} theme={theme} />
-                </div>
+                {!isCompactPreset && (
+                  <div className="dual-compact-row">
+                    <BatteryTile telemetry={bridge.telemetry} theme={theme} />
+                    <ConnectivityTile telemetry={bridge.telemetry} theme={theme} />
+                  </div>
+                )}
               </div>
 
               {showGestureWindow && (
@@ -271,27 +359,39 @@ export function App() {
                 />
               )}
 
-              <MediaTile
-                connected={bridge.connected}
-                theme={theme}
-                volumePct={bridge.telemetry.volume_pct}
-                onMediaControl={bridge.sendMediaControl}
-                onSetVolume={bridge.sendSetVolume}
-              />
+              {!isCompactPreset && (
+                <MediaTile
+                  connected={bridge.connected}
+                  theme={theme}
+                  volumePct={bridge.telemetry.volume_pct}
+                  media={bridge.telemetry.media}
+                  onMediaControl={bridge.sendMediaControl}
+                  onSetVolume={bridge.sendSetVolume}
+                  onSfx={() => triggerSfx("tap")}
+                />
+              )}
             </div>
 
             {/* CENTER COLUMN: Monumental Dead-Center ParticlesOrb + Command Capsule */}
             <div className="bento-col col-center">
               <div className="center-hero-stage">
-                <ParticlesOrb
+                <Orb
                   state={orbState}
                   connected={bridge.connected}
                   theme={theme}
                   impulseSeq={orbImpulseSeq}
                 />
+                <AudioWaveform
+                  state={bridge.assistantState}
+                  connected={bridge.connected}
+                />
               </div>
 
               <div ref={capsuleAnchorRef} className="center-controls-stack">
+                <TaskStageBar
+                  flow={bridge.taskFlow}
+                  onDismiss={bridge.dismissTaskFlow}
+                />
                 <CommandCapsule
                   connected={bridge.connected}
                   state={bridge.assistantState}
@@ -312,74 +412,91 @@ export function App() {
                     return sent;
                   }}
                   onStopTts={handleStopTts}
+                  onSfx={triggerSfx}
                   inputRef={commandInputRef}
                 />
               </div>
             </div>
 
-            {/* RIGHT COLUMN: Compact top stack + Quick Actions anchored at bottom */}
-            <div className="bento-col col-right">
-              <div className="bento-group">
-                <NotificationsTile
+            {/* RIGHT COLUMN: Compact top stack + On-Demand Archive + Quick Actions anchored at bottom */}
+            {!isCompactPreset ? (
+              <div className="bento-col col-right">
+                <div className="bento-group">
+                  <NotificationsTile
+                    connected={bridge.connected}
+                    theme={theme}
+                    notices={bridge.notices}
+                    onDismiss={bridge.dismissNotice}
+                    onClearAll={bridge.clearNotices}
+                  />
+
+                  <WeatherTile theme={theme} />
+
+                  <SystemTelemetryTile
+                    telemetry={bridge.telemetry}
+                    theme={theme}
+                    cpuHistory={bridge.cpuHistory}
+                    ramHistory={bridge.ramHistory}
+                    gpuHistory={bridge.gpuHistory}
+                  />
+                </div>
+
+                {archiveTab !== null && (
+                  <ArchiveDrawer
+                    activeTab={archiveTab}
+                    onClose={() => setArchiveTab(null)}
+                    connected={bridge.connected}
+                    theme={theme}
+                    assistantState={bridge.assistantState}
+                    stateReason={bridge.stateReason}
+                    wsUrl={bridge.wsUrl}
+                    seq={bridge.seq}
+                    telemetry={bridge.telemetry}
+                    feed={bridge.feed}
+                    notices={bridge.notices}
+                    recentTools={bridge.recentTools}
+                    persistedTurns={bridge.persistedTurns}
+                    memoryFacts={bridge.memoryFacts}
+                    tasks={bridge.tasks}
+                    onMemoryDelete={bridge.sendMemoryDelete}
+                    onMemoryClear={bridge.sendMemoryClear}
+                    onTaskAdd={bridge.sendTaskAdd}
+                    onTaskToggle={bridge.sendTaskToggle}
+                    onTaskDelete={bridge.sendTaskDelete}
+                  />
+                )}
+
+                <QuickActionsDock
                   connected={bridge.connected}
                   theme={theme}
-                  notices={bridge.notices}
-                  onDismiss={bridge.dismissNotice}
-                  onClearAll={bridge.clearNotices}
-                />
-
-                <WeatherTile theme={theme} />
-
-                <SystemTelemetryTile
-                  telemetry={bridge.telemetry}
-                  theme={theme}
-                  cpuHistory={bridge.cpuHistory}
-                  ramHistory={bridge.ramHistory}
-                  gpuHistory={bridge.gpuHistory}
+                  isMuted={isMuted}
+                  radialOpen={radialOpen}
+                  onToggleRadial={() => setRadialOpen((v) => !v)}
+                  onCloseRadial={() => setRadialOpen(false)}
+                  onToggleTheme={toggleThemePair}
+                  onToggleMute={handleToggleMute}
+                  onFocusCommand={() => commandInputRef.current?.focus()}
+                  onOpenApp={bridge.sendOpenApp}
+                  onQuickLock={bridge.sendQuickLock}
+                  onSfx={triggerSfx}
                 />
               </div>
-
-              <QuickActionsDock
-                connected={bridge.connected}
-                theme={theme}
-                isMuted={isMuted}
-                radialOpen={radialOpen}
-                onToggleRadial={() => setRadialOpen((v) => !v)}
-                onCloseRadial={() => setRadialOpen(false)}
-                onToggleTheme={toggleTheme}
-                onToggleMute={handleToggleMute}
-                onFocusCommand={() => commandInputRef.current?.focus()}
-                onOpenApp={bridge.sendOpenApp}
-                onQuickLock={bridge.sendQuickLock}
-              />
-            </div>
+            ) : (
+              <div className="bento-col col-right" aria-hidden="true" />
+            )}
           </div>
         </main>
 
-        <footer className="hud-footer">
-          <ArchiveStrip
-            activeTab={archiveTab}
-            onSelectTab={setArchiveTab}
-            connected={bridge.connected}
-            theme={theme}
-            assistantState={bridge.assistantState}
-            stateReason={bridge.stateReason}
-            wsUrl={bridge.wsUrl}
-            seq={bridge.seq}
-            telemetry={bridge.telemetry}
-            feed={bridge.feed}
-            notices={bridge.notices}
-            recentTools={bridge.recentTools}
-            persistedTurns={bridge.persistedTurns}
-            memoryFacts={bridge.memoryFacts}
-            tasks={bridge.tasks}
-            onMemoryDelete={bridge.sendMemoryDelete}
-            onMemoryClear={bridge.sendMemoryClear}
-            onTaskAdd={bridge.sendTaskAdd}
-            onTaskToggle={bridge.sendTaskToggle}
-            onTaskDelete={bridge.sendTaskDelete}
-          />
-        </footer>
+        {!isCompactPreset && (
+          <footer className="hud-footer">
+            <ArchiveStrip
+              activeTab={archiveTab}
+              onSelectTab={setArchiveTab}
+              onSfx={() => triggerSfx("tap")}
+              theme={theme}
+            />
+          </footer>
+        )}
       </div>
     </ClickSpark>
   );

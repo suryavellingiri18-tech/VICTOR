@@ -12,6 +12,7 @@ interface PillNavProps<T extends string = string> {
   activeId: T | null;
   theme: ThemeMode;
   onSelect: (id: T) => void;
+  onSfx?: () => void;
   ariaLabel?: string;
 }
 
@@ -20,6 +21,7 @@ export function PillNav<T extends string = string>({
   activeId,
   theme,
   onSelect,
+  onSfx,
   ariaLabel = "Navigation tabs",
 }: PillNavProps<T>) {
   const navRef = useRef<HTMLElement>(null);
@@ -85,7 +87,10 @@ export function PillNav<T extends string = string>({
               type="button"
               className={`pill-nav-btn ${isActive ? "active" : ""}`}
               onMouseEnter={() => setHoverId(item.id)}
-              onClick={() => onSelect(item.id)}
+              onClick={() => {
+                onSfx?.();
+                onSelect(item.id);
+              }}
               aria-pressed={isActive}
             >
               <span>{item.label}</span>

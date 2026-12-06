@@ -13,6 +13,84 @@ from typing import Any, Sequence
 DEFAULT_MEMORY_DB_PATH = Path("data") / "victor_memory.db"
 _CURRENT_SCHEMA_VERSION = 1
 _WORD_RE = re.compile(r"[a-z0-9]+")
+_MEMORY_STOPWORDS = frozenset(
+    {
+        "about",
+        "am",
+        "an",
+        "and",
+        "any",
+        "app",
+        "are",
+        "at",
+        "be",
+        "been",
+        "but",
+        "by",
+        "can",
+        "could",
+        "current",
+        "currently",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "get",
+        "give",
+        "has",
+        "have",
+        "here",
+        "how",
+        "in",
+        "is",
+        "it",
+        "its",
+        "just",
+        "know",
+        "me",
+        "music",
+        "my",
+        "now",
+        "of",
+        "on",
+        "or",
+        "play",
+        "playing",
+        "please",
+        "should",
+        "show",
+        "song",
+        "tell",
+        "that",
+        "the",
+        "there",
+        "this",
+        "to",
+        "track",
+        "use",
+        "was",
+        "were",
+        "what",
+        "whats",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
+_SELF_MEMORY_QUERY_RE = re.compile(
+    r"(?:\babout\s+me\b|\bdo\s+you\s+remember\b|\bwhat\s+do\s+you\s+(?:know|remember)\b|"
+    r"\bwho\s+am\s+i\b|\bremember\s+about\s+me\b|\bwhat(?:'s|s|\s+is|\s+are)?\s+my\b|"
+    r"\bmy\s+(?:laptop|pc|computer|gpu|cpu|ram|specs|setup|system|name|age|job|work|"
+    r"city|home|favorite|editor|theme|language|preferences?|details?|info|profile)\b)",
+    re.IGNORECASE,
+)
 
 
 def _utc_now_iso() -> str:
@@ -477,25 +555,48 @@ class MemoryStore:
             conn.commit()
             return cur.rowcount > 0
 
-    def build_context_snippet(self, query: str, *, max_chars: int = 600, max_facts: int = 8) -> str:
-        """Build a compact <= max_chars fact snippet ranked by query overlap then recency."""
+    def build_context_snippet(
+        self,
+        query: str,
+        *,
+        previous_query: str = "",
+        max_chars: int = 600,
+        max_facts: int = 8,
+    ) -> str:
+        """Build a <= max_chars fact snippet filtered by keyword relevance or self-memory recall."""
         if max_chars <= 0:
             return ""
         facts = self.list_facts(limit=50)
         if not facts:
             return ""
 
-        query_tokens = {tok for tok in _WORD_RE.findall((query or "").lower()) if len(tok) >= 2}
+        combined_text = f"{query or ''} {previous_query or ''}".lower()
+        query_tokens = {
+            tok
+            for tok in _WORD_RE.findall(combined_text)
+            if len(tok) >= 2 and tok not in _MEMORY_STOPWORDS
+        }
+
+        ordered: list[dict[str, Any]] = []
         if query_tokens:
             scored: list[tuple[int, int, dict[str, Any]]] = []
             for idx, fact in enumerate(facts):
-                fact_tokens = set(_WORD_RE.findall(f"{fact['key']} {fact['value']}".lower()))
+                fact_tokens = {
+                    tok
+                    for tok in _WORD_RE.findall(f"{fact['key']} {fact['value']}".lower())
+                    if len(tok) >= 2 and tok not in _MEMORY_STOPWORDS
+                }
                 overlap = len(query_tokens & fact_tokens)
-                scored.append((overlap, -idx, fact))
+                if overlap > 0:
+                    scored.append((overlap, -idx, fact))
             scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
             ordered = [item[2] for item in scored[:max_facts]]
-        else:
-            ordered = facts[:max_facts]
+
+        if not ordered:
+            if _SELF_MEMORY_QUERY_RE.search(query or ""):
+                ordered = facts[:max_facts]
+            else:
+                return ""
 
         lines: list[str] = []
         used = 0

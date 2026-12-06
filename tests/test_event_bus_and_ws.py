@@ -426,6 +426,109 @@ class TestAssistantAndCLIBridgeIntegration(unittest.TestCase):
         self.assertTrue(t_args.bridge)
         self.assertIsNone(t_args.ws_port)
 
+    def test_hud_command_continuity_live_context_and_memory_relevance(self) -> None:
+        from core.assistant import bind_dispatcher_live_context
+        from core.main import _dispatch_text_turn_to_bus
+        from core.memory import MemoryStore
+        from core.router import IntentRouter
+
+        mock_llm = MockLLM(
+            provider_name="ollama",
+            responses=[
+                "It is playing in Chrome.",
+                "Your laptop has an RTX 3050.",
+            ],
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",), max_history_turns=4),
+            providers={"ollama": mock_llm},
+        )
+        media_snapshot = {
+            "active": True,
+            "title": "Homage",
+            "artist": "Mild High Club",
+            "playback_status": "playing",
+            "source_app": "chrome.exe",
+        }
+        store = MemoryStore(":memory:")
+        store.save_fact("laptop_gpu", "my laptop has an RTX 3050")
+        bus = EventBus()
+        router = IntentRouter()
+        dispatch_lock = threading.Lock()
+        dispatcher = ReflexDispatcher(
+            llm=brain,
+            voice_mode=False,
+            memory_store=store,
+            media_reader=lambda: media_snapshot,
+        )
+        bind_dispatcher_live_context(dispatcher, bus)
+
+        try:
+            bus.emit(
+                EventType.TELEMETRY_UPDATED,
+                {
+                    "has_battery": True,
+                    "battery_pct": 80,
+                    "battery_plugged_in": False,
+                    "volume_pct": 45,
+                    "media": media_snapshot,
+                },
+            )
+
+            # Turn 1: HUD REFLEX turn recorded into brain history
+            r1, res1 = _dispatch_text_turn_to_bus(
+                "whats playing",
+                router=router,
+                dispatcher=dispatcher,
+                dispatch_lock=dispatch_lock,
+                bus=bus,
+                source="hud",
+                memory_store=store,
+            )
+            self.assertEqual(r1.intent, "media.now_playing")
+            self.assertEqual(res1.response_text, "Currently playing 'Homage' by Mild High Club in Chrome.")
+            self.assertEqual(len(brain.history), 2)
+
+            # Turn 2: Follow-up HUD LLM turn sees prior REFLEX turn + [Live Context], but NO unrelated RTX 3050 memory
+            _r2, res2 = _dispatch_text_turn_to_bus(
+                "where is it playing from?",
+                router=router,
+                dispatcher=dispatcher,
+                dispatch_lock=dispatch_lock,
+                bus=bus,
+                source="hud",
+                memory_store=store,
+            )
+            self.assertEqual(res2.response_text, "It is playing in Chrome.")
+            msgs_turn2 = mock_llm.received_messages[0]
+            sys_turn2 = msgs_turn2[0].content
+            self.assertIn("[Live Context]", sys_turn2)
+            live_section = sys_turn2.split("[Live Context]\n", 1)[1].split("\n\n", 1)[0]
+            self.assertLessEqual(len(live_section), 250)
+            self.assertIn("Chrome", live_section)
+            self.assertIn("Battery: 80%", live_section)
+            self.assertIn("Volume: 45%", live_section)
+            self.assertNotIn("[Local Memory]\n", sys_turn2)
+            self.assertNotIn("RTX 3050", sys_turn2)
+            self.assertEqual(msgs_turn2[1].content, "whats playing")
+            self.assertEqual(msgs_turn2[2].content, "Currently playing 'Homage' by Mild High Club in Chrome.")
+
+            # Turn 3: Direct GPU memory query DOES inject RTX 3050
+            _r3, _res3 = _dispatch_text_turn_to_bus(
+                "whats my laptop gpu",
+                router=router,
+                dispatcher=dispatcher,
+                dispatch_lock=dispatch_lock,
+                bus=bus,
+                source="hud",
+                memory_store=store,
+            )
+            sys_turn3 = mock_llm.received_messages[1][0].content
+            self.assertIn("[Local Memory]", sys_turn3)
+            self.assertIn("RTX 3050", sys_turn3)
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

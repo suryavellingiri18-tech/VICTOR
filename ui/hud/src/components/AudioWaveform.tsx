@@ -5,6 +5,7 @@ interface AudioWaveformProps {
   state: AssistantState;
   connected: boolean;
   micLevel?: number;
+  hidden?: boolean;
 }
 
 const BAR_COUNT = 32;
@@ -17,9 +18,11 @@ const BAR_WEIGHTS = Array.from({ length: BAR_COUNT }, (_, idx) => {
   return Math.max(0.22, Math.min(1, bell * asym + 0.14));
 });
 
-export function AudioWaveform({ state, connected, micLevel = 0 }: AudioWaveformProps) {
+export function AudioWaveform({ state, connected, micLevel = 0, hidden = false }: AudioWaveformProps) {
   const active =
-    connected && (state === "LISTENING" || state === "THINKING" || state === "SPEAKING");
+    !hidden &&
+    connected &&
+    (state === "LISTENING" || state === "THINKING" || state === "SPEAKING");
   const [phase, setPhase] = useState(0);
   const [reducedMotion, setReducedMotion] = useState(false);
 

@@ -67,6 +67,10 @@ export function App() {
   const [use24h, setUse24h] = useState(false);
   const [dockSection, setDockSection] = useState<DockSection>("home");
   const [responseOpen, setResponseOpen] = useState(false);
+  const [drawerActive, setDrawerActive] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 1139px)").matches : false,
+  );
   const [archiveTab, setArchiveTab] = useState<ArchiveTab | null>(null);
   const [radialOpen, setRadialOpen] = useState(false);
   const [mutedToggle, setMutedToggle] = useState(false);
@@ -94,6 +98,15 @@ export function App() {
   const sparkRef = useRef<ClickSparkHandle>(null);
   const lastSeenResponseIdRef = useRef<string | null>(null);
   const lastSeenToolIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.("(max-width: 1139px)");
+    if (!mq) return undefined;
+    setIsCompactViewport(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsCompactViewport(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -384,14 +397,17 @@ export function App() {
                 <AudioWaveform
                   state={bridge.assistantState}
                   connected={bridge.connected}
+                  hidden={drawerActive}
                 />
               </div>
 
               <div ref={capsuleAnchorRef} className="center-controls-stack">
-                <TaskStageBar
-                  flow={bridge.taskFlow}
-                  onDismiss={bridge.dismissTaskFlow}
-                />
+                {!drawerActive && (
+                  <TaskStageBar
+                    flow={bridge.taskFlow}
+                    onDismiss={bridge.dismissTaskFlow}
+                  />
+                )}
                 <CommandCapsule
                   connected={bridge.connected}
                   state={bridge.assistantState}
@@ -414,7 +430,20 @@ export function App() {
                   onStopTts={handleStopTts}
                   onSfx={triggerSfx}
                   inputRef={commandInputRef}
+                  taskFlow={bridge.taskFlow}
+                  onDismissTaskFlow={bridge.dismissTaskFlow}
+                  onDrawerOpenChange={setDrawerActive}
                 />
+                {!isCompactPreset && isCompactViewport && (
+                  <div className="center-archive-inline">
+                    <ArchiveStrip
+                      activeTab={archiveTab}
+                      onSelectTab={setArchiveTab}
+                      onSfx={() => triggerSfx("tap")}
+                      theme={theme}
+                    />
+                  </div>
+                )}
               </div>
             </div>
 
@@ -487,7 +516,7 @@ export function App() {
           </div>
         </main>
 
-        {!isCompactPreset && (
+        {!isCompactPreset && !isCompactViewport && (
           <footer className="hud-footer">
             <ArchiveStrip
               activeTab={archiveTab}

@@ -45,6 +45,15 @@ def _dispatch_text_turn_to_bus(
         route_res = router.classify(text)
         reflex_res = dispatcher.dispatch(route_res)
 
+    reply_text = (reflex_res.response_text or "").strip()
+    if route_res.route != RouteType.CONVERSATION and clean and reply_text:
+        llm_brain = getattr(dispatcher, "llm", None)
+        if llm_brain is not None and hasattr(llm_brain, "record_turn"):
+            try:
+                llm_brain.record_turn(clean, reply_text)
+            except Exception:
+                pass
+
     data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
     if bus is not None:
         bus.emit(
@@ -616,6 +625,10 @@ def run_text_cli(
     dispatch_lock = threading.Lock()
     bus: EventBus | None = event_bus if event_bus is not None else (EventBus() if bridge_enabled else None)
     _wire_memory_callbacks(active_dispatcher, bus, active_memory_store)
+    if bus is not None:
+        from core.assistant import bind_dispatcher_live_context
+
+        bind_dispatcher_live_context(active_dispatcher, bus)
     hud_ctrl: _HudBridgeController | None = None
 
     if bus is not None:
@@ -947,6 +960,9 @@ def run_hud_cli(
     dispatch_lock = threading.Lock()
     bus = event_bus or EventBus()
     _wire_memory_callbacks(active_dispatcher, bus, active_memory_store)
+    from core.assistant import bind_dispatcher_live_context
+
+    bind_dispatcher_live_context(active_dispatcher, bus)
 
     prev_tool_cb = getattr(active_dispatcher, "on_tool_call", None)
 

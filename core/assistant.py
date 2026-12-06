@@ -13,7 +13,7 @@ import logging
 import re
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable, Mapping
 
 from core.audio.contracts import STTResult, TTSConfig, VoicePipelineConfig
 from core.audio.pipeline import VoicePipeline
@@ -73,6 +73,91 @@ class TurnMetrics:
     total_ms: float
 
 
+def build_live_context_snapshot(telemetry: Mapping[str, Any] | None = None) -> str:
+    """Build a compact <= 250-char ephemeral live telemetry snapshot for LLM requests."""
+    now_local = datetime.now()
+    time_str = now_local.strftime("%a %I:%M %p").lstrip("0")
+    parts: list[str] = [f"Time: {time_str}"]
+
+    snap = dict(telemetry or {})
+    media = snap.get("media")
+    if isinstance(media, Mapping) and media.get("active", True):
+        title = str(media.get("title") or "").strip()
+        status = str(media.get("playback_status") or "playing").strip().lower()
+        if title and status != "stopped":
+            artist = str(media.get("artist") or "").strip()
+            clean_app = format_media_source_app(str(media.get("source_app") or ""))
+            media_seg = f"Media ({status}): '{title}'"
+            if artist:
+                media_seg = f"{media_seg} by {artist}"
+            if clean_app:
+                media_seg = f"{media_seg} in {clean_app}"
+            parts.append(media_seg)
+
+    has_battery = snap.get("has_battery")
+    battery_pct = snap.get("battery_pct")
+    if has_battery and battery_pct is not None:
+        try:
+            pct = int(round(float(battery_pct)))
+            pwr_state = "Plugged" if snap.get("battery_plugged_in") else "Battery"
+            parts.append(f"Battery: {pct}% ({pwr_state})")
+        except (TypeError, ValueError):
+            pass
+
+    volume_pct = snap.get("volume_pct")
+    if volume_pct is not None:
+        try:
+            vol = int(round(float(volume_pct)))
+            parts.append(f"Volume: {vol}%")
+        except (TypeError, ValueError):
+            pass
+
+    summary = " | ".join(parts)
+    if len(summary) > 250:
+        summary = f"{summary[:247].rstrip()}..."
+    return summary
+
+
+def bind_dispatcher_live_context(dispatcher: Any, bus: EventBus | None) -> Callable[[], str]:
+    """Attach EventBus telemetry caching and live_context_fn cleanly to a dispatcher."""
+    lock = threading.Lock()
+    latest: dict[str, Any] = {}
+
+    if bus is not None:
+        try:
+            snap = bus.get_snapshot(limit=40)
+            for ev in snap.get("events", ()):
+                if isinstance(ev, dict) and ev.get("type") == EventType.TELEMETRY_UPDATED.value:
+                    payload = ev.get("payload")
+                    if isinstance(payload, dict):
+                        with lock:
+                            latest.update(payload)
+        except Exception:
+            pass
+
+        def _on_telemetry(ev: object) -> None:
+            if getattr(ev, "type", None) == EventType.TELEMETRY_UPDATED:
+                payload = getattr(ev, "payload", None)
+                if isinstance(payload, dict):
+                    with lock:
+                        latest.clear()
+                        latest.update(payload)
+
+        bus.subscribe(_on_telemetry)
+
+    def _build() -> str:
+        with lock:
+            snap = dict(latest)
+        return build_live_context_snapshot(snap)
+
+    if getattr(dispatcher, "live_context_fn", None) is None:
+        try:
+            dispatcher.live_context_fn = _build
+        except Exception:
+            pass
+    return _build
+
+
 class VictorAssistant:
     """Coordinator tying VoicePipeline, IntentRouter, ReflexDispatcher, and BaseTTS."""
 
@@ -110,88 +195,16 @@ class VictorAssistant:
 
         self._turn_lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
-        self._telemetry_lock = threading.Lock()
-        self._latest_telemetry: dict[str, object] = {}
         self._turn_history: list[TurnMetrics] = []
         self._stopping = False
 
-        if getattr(self.dispatcher, "live_context_fn", None) is None:
-            try:
-                self.dispatcher.live_context_fn = self._build_live_context
-            except Exception:
-                pass
+        self._build_live_context = bind_dispatcher_live_context(self.dispatcher, self.event_bus)
 
         if self.event_bus is not None:
             self._wire_event_bus(self.event_bus)
 
-    def _build_live_context(self) -> str:
-        """Build a compact <= 250-char ephemeral live telemetry snapshot for LLM requests."""
-        now_local = datetime.now()
-        time_str = now_local.strftime("%a %I:%M %p").lstrip("0")
-        parts: list[str] = [f"Time: {time_str}"]
-
-        with self._telemetry_lock:
-            snap = dict(self._latest_telemetry)
-
-        media = snap.get("media")
-        if isinstance(media, dict) and media.get("active", True):
-            title = str(media.get("title") or "").strip()
-            status = str(media.get("playback_status") or "playing").strip().lower()
-            if title and status != "stopped":
-                artist = str(media.get("artist") or "").strip()
-                clean_app = format_media_source_app(str(media.get("source_app") or ""))
-                media_seg = f"Media ({status}): '{title}'"
-                if artist:
-                    media_seg = f"{media_seg} by {artist}"
-                if clean_app:
-                    media_seg = f"{media_seg} in {clean_app}"
-                parts.append(media_seg)
-
-        has_battery = snap.get("has_battery")
-        battery_pct = snap.get("battery_pct")
-        if has_battery and battery_pct is not None:
-            try:
-                pct = int(round(float(battery_pct)))
-                pwr_state = "Plugged" if snap.get("battery_plugged_in") else "Battery"
-                parts.append(f"Battery: {pct}% ({pwr_state})")
-            except (TypeError, ValueError):
-                pass
-
-        volume_pct = snap.get("volume_pct")
-        if volume_pct is not None:
-            try:
-                vol = int(round(float(volume_pct)))
-                parts.append(f"Volume: {vol}%")
-            except (TypeError, ValueError):
-                pass
-
-        summary = " | ".join(parts)
-        if len(summary) > 250:
-            summary = f"{summary[:247].rstrip()}..."
-        return summary
-
     def _wire_event_bus(self, bus: EventBus) -> None:
         """Attach EventBus listeners to dispatcher tools and pipeline notifications cleanly."""
-        try:
-            snap = bus.get_snapshot(limit=40)
-            for ev in snap.get("events", ()):
-                if isinstance(ev, dict) and ev.get("type") == EventType.TELEMETRY_UPDATED.value:
-                    payload = ev.get("payload")
-                    if isinstance(payload, dict):
-                        with self._telemetry_lock:
-                            self._latest_telemetry = dict(payload)
-        except Exception:
-            pass
-
-        def _on_bus_event(ev: object) -> None:
-            if getattr(ev, "type", None) == EventType.TELEMETRY_UPDATED:
-                payload = getattr(ev, "payload", None)
-                if isinstance(payload, dict):
-                    with self._telemetry_lock:
-                        self._latest_telemetry = dict(payload)
-
-        bus.subscribe(_on_bus_event)
-
         prev_tool_cb = getattr(self.dispatcher, "on_tool_call", None)
 
         def _on_tool(tool_info: dict[str, object]) -> None:

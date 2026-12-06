@@ -1,7 +1,8 @@
 import { FormEvent, RefObject, useEffect, useRef, useState } from "react";
-import { AssistantState, ThemeMode, TurnEntry } from "../types/events";
+import { AssistantState, TaskFlowState, ThemeMode, TurnEntry } from "../types/events";
 import { Carousel } from "./Carousel";
 import { SpecularButton } from "./SpecularButton";
+import { TaskStageBar } from "./TaskStageBar";
 import { VictorGlass } from "./VictorGlass";
 
 interface CommandCapsuleProps {
@@ -15,6 +16,9 @@ interface CommandCapsuleProps {
   onStopTts: () => void;
   onSfx?: (kind?: "tap" | "detent" | "submit") => void;
   inputRef: RefObject<HTMLInputElement>;
+  taskFlow?: TaskFlowState | null;
+  onDismissTaskFlow?: () => void;
+  onDrawerOpenChange?: (open: boolean) => void;
 }
 
 export function CommandCapsule({
@@ -28,6 +32,9 @@ export function CommandCapsule({
   onStopTts,
   onSfx,
   inputRef,
+  taskFlow = null,
+  onDismissTaskFlow,
+  onDrawerOpenChange,
 }: CommandCapsuleProps) {
   const [draft, setDraft] = useState("");
   const [offlineError, setOfflineError] = useState(false);
@@ -57,6 +64,10 @@ export function CommandCapsule({
   const showDrawer =
     responseOpen &&
     (offlineError || turns.length > 0 || state === "THINKING" || state === "SPEAKING");
+
+  useEffect(() => {
+    onDrawerOpenChange?.(showDrawer);
+  }, [showDrawer, onDrawerOpenChange]);
 
   return (
     <div className="capsule-wrap">
@@ -161,6 +172,10 @@ export function CommandCapsule({
               </svg>
             </button>
           </div>
+
+          {!offlineError && (
+            <TaskStageBar flow={taskFlow} onDismiss={onDismissTaskFlow} compact />
+          )}
 
           {offlineError ? (
             <div className="response-text error-text" role="alert">

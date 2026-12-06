@@ -4,6 +4,7 @@ import { TaskFlowState, TaskStageId } from "../types/events";
 interface TaskStageBarProps {
   flow: TaskFlowState | null;
   onDismiss?: () => void;
+  compact?: boolean;
 }
 
 const STAGES: ReadonlyArray<{ id: TaskStageId; label: string }> = [
@@ -14,7 +15,7 @@ const STAGES: ReadonlyArray<{ id: TaskStageId; label: string }> = [
   { id: "COMPLETE", label: "Complete" },
 ];
 
-export function TaskStageBar({ flow, onDismiss }: TaskStageBarProps) {
+export function TaskStageBar({ flow, onDismiss, compact = false }: TaskStageBarProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -36,7 +37,7 @@ export function TaskStageBar({ flow, onDismiss }: TaskStageBarProps) {
 
   return (
     <div
-      className={`task-stage-bar ${flow.hasError ? "has-error" : ""}`}
+      className={`task-stage-bar ${compact ? "compact" : ""} ${flow.hasError ? "has-error" : ""}`.trim()}
       role="status"
       aria-label="Execution pipeline stages"
     >

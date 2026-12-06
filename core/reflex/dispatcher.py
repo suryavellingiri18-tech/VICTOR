@@ -220,7 +220,21 @@ class ReflexDispatcher:
             )
             memory_context = ""
             if self.memory_store is not None and supports_memory:
-                memory_context = self.memory_store.build_context_snippet(query, max_chars=600)
+                prev_user_query = ""
+                history_seq = getattr(self.llm, "history", ()) or ()
+                for hist_msg in reversed(history_seq):
+                    if getattr(hist_msg, "role", "") == "user":
+                        prev_user_query = str(getattr(hist_msg, "content", "") or "").strip()
+                        break
+                snippet_sig = inspect.signature(self.memory_store.build_context_snippet).parameters
+                if "previous_query" in snippet_sig:
+                    memory_context = self.memory_store.build_context_snippet(
+                        query,
+                        previous_query=prev_user_query,
+                        max_chars=600,
+                    )
+                else:
+                    memory_context = self.memory_store.build_context_snippet(query, max_chars=600)
             live_context = ""
             if self.live_context_fn is not None and supports_live:
                 try:

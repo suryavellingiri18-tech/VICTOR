@@ -356,6 +356,30 @@ class HudMemoryBridgeTests(unittest.TestCase):
             self.assertEqual(len(created_stores), 1)
             self.assertTrue(created_stores[0].closed)
 
+    def test_relevance_filtering_prevents_unrelated_memory_leakage(self) -> None:
+        with MemoryStore(":memory:") as store:
+            store.save_fact("laptop_gpu", "my laptop has an RTX 3050")
+            store.save_fact("favorite_drink", "espresso")
+
+            # Unrelated turn + unrelated immediate previous turn -> empty memory snippet
+            self.assertEqual(
+                store.build_context_snippet(
+                    "where is it playing from?",
+                    previous_query="whats playing",
+                ),
+                "",
+            )
+            self.assertEqual(store.build_context_snippet("explain recursion cleanly"), "")
+
+            # Direct keyword match -> injects only matching fact
+            gpu_snippet = store.build_context_snippet("whats my laptop gpu")
+            self.assertIn("RTX 3050", gpu_snippet)
+            self.assertNotIn("espresso", gpu_snippet)
+
+            # Broad self-memory recall -> returns saved facts cleanly
+            bio_snippet = store.build_context_snippet("what do you know about me?")
+            self.assertIn("RTX 3050", bio_snippet)
+
 
 if __name__ == "__main__":
     unittest.main()

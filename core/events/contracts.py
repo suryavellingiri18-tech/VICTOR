@@ -38,6 +38,8 @@ class EventType(str, Enum):
     MEMORY_UPDATED = "MEMORY_UPDATED"
     TASKS_UPDATED = "TASKS_UPDATED"
     HISTORY_UPDATED = "HISTORY_UPDATED"
+    VOICE_STATE = "VOICE_STATE"
+    AUDIO_LEVEL = "audio_level"
     ERROR = "ERROR"
     TELEMETRY_UPDATED = "telemetry_updated"
 

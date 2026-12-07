@@ -10,6 +10,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import base64
 import logging
+import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -274,3 +276,57 @@ class MockTTS(BaseTTS):
     def close(self) -> None:
         self.stop()
         self.closed = True
+
+
+def create_tts_engine(
+    engine: str | None = None,
+    *,
+    config: TTSConfig | None = None,
+    voice: str | None = None,
+    speed: float | None = None,
+    model_path: str | Path = "",
+    voices_path: str | Path = "",
+    models_dir: str | Path = "models/kokoro",
+    kokoro_cls: Any | None = None,
+    sapi_cls: Any | None = None,
+) -> BaseTTS:
+    """Create the active BaseTTS backend ('auto', 'kokoro', or 'sapi') with safe SAPI fallback."""
+    cfg = config or TTSConfig()
+    selected = (engine or os.getenv("VICTOR_TTS_ENGINE", "auto") or "auto").strip().lower()
+    if selected not in {"auto", "kokoro", "sapi"}:
+        logger.warning("[TTS] Unknown engine '%s'; defaulting to 'auto'.", selected)
+        selected = "auto"
+
+    sapi_factory = sapi_cls or WindowsSapiTTS
+    if selected == "sapi":
+        logger.info("[TTS] Using WindowsSapiTTS backend.")
+        return sapi_factory(config=cfg)
+
+    try:
+        if kokoro_cls is None:
+            from core.audio.tts_kokoro import KokoroOnnxTTS
+
+            kokoro_factory = KokoroOnnxTTS
+        else:
+            kokoro_factory = kokoro_cls
+
+        backend = kokoro_factory(
+            config=cfg,
+            model_path=model_path,
+            voices_path=voices_path,
+            models_dir=models_dir,
+            voice=voice,
+            speed=speed,
+        )
+        logger.info(
+            "[TTS] Using KokoroOnnxTTS backend (voice=%s, speed=%.2f).",
+            getattr(backend, "voice", voice or "default"),
+            getattr(backend, "speed", speed or 1.05),
+        )
+        return backend
+    except Exception as exc:
+        logger.warning(
+            "[TTS] KokoroOnnxTTS unavailable (%s); falling back to WindowsSapiTTS.",
+            exc,
+        )
+        return sapi_factory(config=cfg)

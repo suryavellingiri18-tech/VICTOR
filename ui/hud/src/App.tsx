@@ -174,6 +174,11 @@ export function App() {
         setArchiveTab(null);
         return;
       }
+      if (bridge.assistantState === "LISTENING") {
+        setOrbImpulseSeq((s) => s + 1);
+        bridge.sendCancelListen();
+        return;
+      }
       if (bridge.assistantState === "SPEAKING") {
         setOrbImpulseSeq((s) => s + 1);
         bridge.sendStopTts();
@@ -303,6 +308,8 @@ export function App() {
 
   const showGestureWindow =
     bridge.visionState.active || (visionRequested && Boolean(bridge.visionState.error));
+  const backdropActive =
+    orbState === "LISTENING" || orbState === "THINKING" || orbState === "SPEAKING";
 
   const handleToggleArchiveFromHeader = () => {
     setArchiveTab((prev) => {
@@ -314,8 +321,31 @@ export function App() {
     });
   };
 
+  const handleOrbClick = () => {
+    setOrbImpulseSeq((s) => s + 1);
+    if (!bridge.connected) return;
+    if (bridge.assistantState === "LISTENING") {
+      triggerSfx("tap");
+      bridge.sendCancelListen();
+      return;
+    }
+    if (bridge.assistantState === "SPEAKING") {
+      triggerSfx("tap");
+      bridge.sendStopTts();
+      return;
+    }
+    if (bridge.assistantState === "IDLE") {
+      triggerSfx("tap");
+      bridge.sendListenOnce();
+    }
+  };
+
   return (
     <ClickSpark ref={sparkRef} theme={theme}>
+      <div
+        className={`hud-image-backdrop ${backdropActive ? "is-active" : ""}`}
+        aria-hidden="true"
+      />
       <div className="hud-shell" data-hud-preset={hudPreset}>
         <WorldMapBackdrop
           theme={theme}
@@ -393,10 +423,12 @@ export function App() {
                   connected={bridge.connected}
                   theme={theme}
                   impulseSeq={orbImpulseSeq}
+                  onClickOrb={handleOrbClick}
                 />
                 <AudioWaveform
                   state={bridge.assistantState}
                   connected={bridge.connected}
+                  micLevel={bridge.micLevel}
                   hidden={drawerActive}
                 />
               </div>
@@ -428,6 +460,10 @@ export function App() {
                     return sent;
                   }}
                   onStopTts={handleStopTts}
+                  voiceOutputEnabled={bridge.voiceOutputEnabled}
+                  onListenOnce={bridge.sendListenOnce}
+                  onCancelListen={bridge.sendCancelListen}
+                  onToggleVoiceOutput={() => bridge.sendSetVoiceOutput(!bridge.voiceOutputEnabled)}
                   onSfx={triggerSfx}
                   inputRef={commandInputRef}
                   taskFlow={bridge.taskFlow}

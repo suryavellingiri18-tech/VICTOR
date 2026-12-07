@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import re
 import time
 from typing import Any, Callable
 
@@ -511,6 +512,48 @@ class ReflexDispatcher:
                 intent=intent,
                 response_text=f"I didn't find any saved memory matching '{topic}'.",
                 data={"deleted": 0, "topic": topic},
+            )
+
+        if intent == "memory.resume":
+            turns = self.memory_store.list_turns(limit=6)
+            filtered = [
+                t
+                for t in turns
+                if not re.search(
+                    r"\b(?:where\s+did\s+we\s+leave\s+off|continue\s+what\s+we\s+were\s+doing)\b",
+                    str(t.get("user_text") or ""),
+                    re.IGNORECASE,
+                )
+            ]
+            chosen = list(reversed(filtered[:2]))
+            if not chosen:
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text="We haven't saved any earlier turns in this session yet — what would you like to start on?",
+                    data={"turns": []},
+                )
+
+            def _clip(text: str, limit: int = 130) -> str:
+                clean = " ".join((text or "").split())
+                return f"{clean[: limit - 3].rstrip()}..." if len(clean) > limit else clean
+
+            latest = chosen[-1]
+            latest_u = _clip(str(latest.get("user_text") or ""), 80)
+            latest_a = _clip(str(latest.get("assistant_text") or ""), 130)
+            if len(chosen) == 1:
+                msg = f"Last time you asked '{latest_u}' and I replied: {latest_a}"
+            else:
+                prev_u = _clip(str(chosen[0].get("user_text") or ""), 70)
+                msg = (
+                    f"Earlier we covered '{prev_u}', and most recently you asked "
+                    f"'{latest_u}': {latest_a} Ready to continue."
+                )
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=msg,
+                data={"turns": chosen},
             )
 
         return ReflexResult(

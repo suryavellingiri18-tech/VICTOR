@@ -40,6 +40,8 @@ export type EventType =
   | "MEMORY_UPDATED"
   | "TASKS_UPDATED"
   | "HISTORY_UPDATED"
+  | "VOICE_STATE"
+  | "audio_level"
   | "ERROR"
   | "telemetry_updated";
 

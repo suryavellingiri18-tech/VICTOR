@@ -84,6 +84,8 @@ export interface VictorBridgeHook {
   lastSignalKind: "tool" | "cloud" | null;
   visionState: VisionState;
   handLandmarks: HandLandmarksState;
+  micLevel: number;
+  voiceOutputEnabled: boolean;
   memoryFacts: MemoryFact[];
   tasks: TaskItem[];
   persistedTurns: PersistedTurn[];
@@ -97,6 +99,9 @@ export interface VictorBridgeHook {
   sendSetVolume: (level: number) => boolean;
   sendSetMute: (mute: boolean) => boolean;
   sendStopTts: () => boolean;
+  sendListenOnce: () => boolean;
+  sendCancelListen: () => boolean;
+  sendSetVoiceOutput: (enabled: boolean) => boolean;
   sendOpenApp: (app: string) => boolean;
   sendMediaControl: (action: "play_pause" | "next" | "prev") => boolean;
   sendQuickLock: () => boolean;
@@ -130,6 +135,8 @@ export function useVictorBridge(): VictorBridgeHook {
   const [lastSignalKind, setLastSignalKind] = useState<"tool" | "cloud" | null>(null);
   const [visionState, setVisionState] = useState<VisionState>(INITIAL_VISION_STATE);
   const [handLandmarks, setHandLandmarks] = useState<HandLandmarksState>(INITIAL_HAND_LANDMARKS);
+  const [micLevel, setMicLevel] = useState(0);
+  const [voiceOutputEnabled, setVoiceOutputEnabled] = useState(true);
   const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [persistedTurns, setPersistedTurns] = useState<PersistedTurn[]>([]);
@@ -179,6 +186,7 @@ export function useVictorBridge(): VictorBridgeHook {
       setLastSignalKind(null);
       setVisionState(INITIAL_VISION_STATE);
       setHandLandmarks(INITIAL_HAND_LANDMARKS);
+      setMicLevel(0);
       for (const item of buffered) {
         applyEvent(item, true);
       }
@@ -190,6 +198,9 @@ export function useVictorBridge(): VictorBridgeHook {
       const reasonStr = typeof p.reason === "string" ? p.reason : "";
       setAssistantState(nextState);
       setStateReason(reasonStr);
+      if (nextState !== "LISTENING") {
+        setMicLevel(0);
+      }
       if (!fromSnapshot) {
         if (nextState === "THINKING") {
           clearTaskTimer();
@@ -223,6 +234,19 @@ export function useVictorBridge(): VictorBridgeHook {
           );
           scheduleTaskHide(3200);
         }
+      }
+      return;
+    }
+
+    if (ev.type === "audio_level") {
+      const rms = typeof p.rms === "number" && Number.isFinite(p.rms) ? p.rms : 0;
+      setMicLevel(Math.max(0, Math.min(1, rms)));
+      return;
+    }
+
+    if (ev.type === "VOICE_STATE") {
+      if (typeof p.voice_output === "boolean") {
+        setVoiceOutputEnabled(p.voice_output);
       }
       return;
     }
@@ -656,6 +680,7 @@ export function useVictorBridge(): VictorBridgeHook {
         setStateReason("Reconnecting...");
         setVisionState(INITIAL_VISION_STATE);
         setHandLandmarks(INITIAL_HAND_LANDMARKS);
+        setMicLevel(0);
         reconnectTimerRef.current = window.setTimeout(connect, 1500);
       });
 
@@ -745,6 +770,23 @@ export function useVictorBridge(): VictorBridgeHook {
   const sendStopTts = useCallback((): boolean => {
     return sendPayload({ cmd: "stop_tts" });
   }, [sendPayload]);
+
+  const sendListenOnce = useCallback((): boolean => {
+    return sendPayload({ cmd: "listen_once" });
+  }, [sendPayload]);
+
+  const sendCancelListen = useCallback((): boolean => {
+    return sendPayload({ cmd: "cancel_listen" });
+  }, [sendPayload]);
+
+  const sendSetVoiceOutput = useCallback(
+    (enabled: boolean): boolean => {
+      const target = Boolean(enabled);
+      setVoiceOutputEnabled(target);
+      return sendPayload({ cmd: "set_voice_output", enabled: target });
+    },
+    [sendPayload],
+  );
 
   const sendOpenApp = useCallback(
     (app: string): boolean => {
@@ -844,6 +886,8 @@ export function useVictorBridge(): VictorBridgeHook {
     lastSignalKind,
     visionState,
     handLandmarks,
+    micLevel,
+    voiceOutputEnabled,
     memoryFacts,
     tasks,
     persistedTurns,
@@ -857,6 +901,9 @@ export function useVictorBridge(): VictorBridgeHook {
     sendSetVolume,
     sendSetMute,
     sendStopTts,
+    sendListenOnce,
+    sendCancelListen,
+    sendSetVoiceOutput,
     sendOpenApp,
     sendMediaControl,
     sendQuickLock,

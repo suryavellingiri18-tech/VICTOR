@@ -14,6 +14,7 @@ interface OrbProps {
   highlight?: number;
   clickPulse?: boolean;
   intro?: boolean;
+  onClickOrb?: () => void;
 }
 
 const DEFAULT_COLORS: readonly [string, string, string] = ["#4a0202", "#ef4444", "#17171c"];
@@ -238,6 +239,7 @@ export function Orb({
   highlight = 1.2,
   clickPulse = true,
   intro = true,
+  onClickOrb,
 }: OrbProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const reducedMotion = usePrefersReducedMotion();
@@ -597,6 +599,7 @@ export function Orb({
     if (clickPulse && !reducedMotion) {
       pulseRef.current = 1.0;
     }
+    onClickOrb?.();
   };
 
   const effectiveState: OrbVisualState = !connected ? "OFFLINE" : state;

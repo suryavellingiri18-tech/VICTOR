@@ -8,12 +8,16 @@ CONVERSATION routing through ReflexDispatcher and VictorAssistant (MockTTS).
 
 from __future__ import annotations
 
+from datetime import datetime
 import io
 import json
 import os
 import queue
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 from typing import Any
 import urllib.error
 
@@ -35,7 +39,16 @@ from core.llm import (
     LLMToolCall,
     MockLLM,
     OllamaLLM,
+    clear_live_lookup_cache,
+    expand_locale_abbreviations,
+    extract_turn_topic,
+    extract_wikipedia_infobox_facts,
+    fetch_live_web_context,
+    is_coding_query,
+    is_complex_query,
     load_dotenv_file,
+    needs_live_lookup,
+    resolve_followup_query,
 )
 from core.reflex import (
     MockSystemActionBackend,
@@ -110,6 +123,9 @@ class TestProvidersMockedHTTP(unittest.TestCase):
         self.assertEqual(captured["url"], "http://localhost:11434/api/chat")
         self.assertFalse(captured["payload"]["stream"])
         self.assertEqual(captured["payload"]["model"], "llama3.2:3b")
+        self.assertEqual(captured["payload"]["options"]["num_ctx"], 2048)
+        self.assertEqual(captured["payload"]["options"]["num_predict"], 180)
+        self.assertEqual(cfg.live_lookup_timeout_s, 1.5)
 
     def test_ollama_fast_fail_when_unreachable(self) -> None:
         urlopen_called = False
@@ -186,7 +202,7 @@ class TestHybridLLMBrainFailoverAndHistory(unittest.TestCase):
         cloud_ok = MockLLM(provider_name="cloud", model="cloud-fast", responses=["Here is a concise answer."])
 
         brain = HybridLLMBrain(
-            config=LLMConfig(provider_order=("ollama", "cloud")),
+            config=LLMConfig(provider_order=("ollama", "cloud"), live_lookup_enabled=False),
             providers={"ollama": ollama_down, "cloud": cloud_ok},
         )
         resp = brain.ask("Explain gravity briefly", voice_mode=True)
@@ -202,7 +218,7 @@ class TestHybridLLMBrainFailoverAndHistory(unittest.TestCase):
 
     def test_both_providers_down_returns_offline_message(self) -> None:
         brain = HybridLLMBrain(
-            config=LLMConfig(provider_order=("ollama", "cloud")),
+            config=LLMConfig(provider_order=("ollama", "cloud"), live_lookup_enabled=False),
             providers={
                 "ollama": MockLLM(provider_name="ollama", error_to_raise=RuntimeError("conn refused")),
                 "cloud": MockLLM(provider_name="cloud", error_to_raise=RuntimeError("missing key")),
@@ -217,7 +233,7 @@ class TestHybridLLMBrainFailoverAndHistory(unittest.TestCase):
     def test_bounded_rolling_history_and_clear(self) -> None:
         cloud_ok = MockLLM(provider_name="cloud", responses=["a1", "a2", "a3"])
         brain = HybridLLMBrain(
-            config=LLMConfig(provider_order=("cloud",), max_history_turns=2),
+            config=LLMConfig(provider_order=("cloud",), max_history_turns=2, live_lookup_enabled=False),
             providers={"cloud": cloud_ok},
         )
         brain.ask("q1")
@@ -283,7 +299,7 @@ class TestConversationWiringEndToEnd(unittest.TestCase):
             stt=MockSTT(),
         )
         brain = HybridLLMBrain(
-            config=LLMConfig(provider_order=("ollama", "cloud")),
+            config=LLMConfig(provider_order=("ollama", "cloud"), live_lookup_enabled=False),
             providers={
                 "ollama": MockLLM(provider_name="ollama", error_to_raise=RuntimeError("down")),
                 "cloud": MockLLM(
@@ -585,7 +601,7 @@ class TestAllowlistedLLMToolCalling(unittest.TestCase):
     def test_voice_mode_uses_concise_max_tokens(self) -> None:
         mock_llm = MockLLM(provider_name="cloud", responses=["Short voice answer.", "Longer text answer."])
         brain = HybridLLMBrain(
-            config=LLMConfig(provider_order=("cloud",), max_tokens=220, voice_max_tokens=140),
+            config=LLMConfig(provider_order=("cloud",), max_tokens=220, voice_max_tokens=140, live_lookup_enabled=False),
             providers={"cloud": mock_llm},
         )
         brain.ask("voice query", voice_mode=True)
@@ -707,6 +723,793 @@ class TestAllowlistedLLMToolCalling(unittest.TestCase):
         # Live Context is ephemeral and never persisted in brain.history
         self.assertFalse(any("[Live Context]" in m.content for m in brain.history))
         self.assertEqual(len(brain.history), 4)
+
+    def test_ollama_payload_includes_keep_alive_30m_and_locale_grounding(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResponse(
+                {"message": {"role": "assistant", "content": "Pollachi is in Tamil Nadu, India."}}
+            )
+
+        ollama = OllamaLLM(
+            config=LLMConfig(ollama_model="llama3.2:3b"),
+            urlopen_fn=fake_urlopen,
+            connect_probe_fn=lambda *_a, **_kw: _FakeSocket(),
+        )
+        fixed_now = datetime(2026, 12, 6, 19, 40)
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": ollama},
+            live_lookup_fn=lambda _q: "",
+            now_fn=lambda: fixed_now,
+        )
+        resp = brain.ask("where am I located", voice_mode=False)
+        self.assertEqual(resp.text, "Pollachi is in Tamil Nadu, India.")
+        self.assertEqual(captured["payload"]["keep_alive"], "30m")
+
+        sys_prompt = captured["payload"]["messages"][0]["content"]
+        self.assertIn("[Locale & Time]", sys_prompt)
+        self.assertIn("Pollachi, Tamil Nadu, India", sys_prompt)
+        self.assertIn("IST (UTC+05:30)", sys_prompt)
+        self.assertIn("metric, °C, INR (₹)", sys_prompt)
+        self.assertIn("Sun 06 Dec 2026, 7:40 PM", sys_prompt)
+        self.assertIn("TN = Tamil Nadu", sys_prompt)
+        self.assertIn("Never guess or invent current officeholders", sys_prompt)
+        self.assertIn("does not explicitly name the current person", sys_prompt)
+        self.assertIn("NEVER fill it in from pre-cutoff training memory", sys_prompt)
+        self.assertIn("Do NOT pad your answer with unverified co-stars", sys_prompt)
+        self.assertIn("NEVER mention, quote, or refer to internal prompt tags", sys_prompt)
+        self.assertNotIn("tools", captured["payload"])
+
+    def test_live_lookup_triggers_expands_indian_abbreviations_and_stays_tool_free(self) -> None:
+        # World knowledge topics (default-ON)
+        for q in (
+            "CSK",
+            "Pollachi",
+            "Kodaikanal",
+            "RTX 5060",
+            "Bengal tiger",
+            "Inception movie",
+            "who is the cm of tn",
+            "latest price of gold in india",
+            "about educational minister of tn",
+            "tell me about pollachi",
+            "coimbatore district collector",
+        ):
+            self.assertTrue(needs_live_lookup(q), msg=f"Expected live lookup for {q!r}")
+
+        # Small talk, coding/math/writing, local/device, and standalone pronouns skip search
+        for q in (
+            "hi",
+            "hello",
+            "thanks",
+            "bye",
+            "how are you?",
+            "what is recursion",
+            "tell me about python recursion",
+            "write python code",
+            "debug this stack trace",
+            "12 + 8",
+            "translate hello to tamil",
+            "draft an email to my manager",
+            "about my laptop",
+            "about 12 + 8",
+            "battery status",
+            "what's playing",
+            "my memory",
+            "about yourself",
+            "set alarm for 7 pm",
+            "where am I located",
+            "which app is that in",
+            "which app did I just check",
+            "about him",
+            "tell me more",
+            "him",
+            "it",
+            "more",
+            "who is their captain?",
+            "price?",
+        ):
+            self.assertFalse(needs_live_lookup(q), msg=f"Expected skip lookup for {q!r}")
+        self.assertEqual(
+            expand_locale_abbreviations("who is the CM of TN at 7 PM"),
+            "who is the Chief Minister of Tamil Nadu at 7 PM",
+        )
+        self.assertEqual(
+            extract_wikipedia_infobox_facts(
+                "| office = Chief Minister of Tamil Nadu\n"
+                "| incumbent = [[M. K. Stalin|M. K. Stalin]]<ref>cite</ref>\n"
+                "| since = {{Start date|2021|5|7}}\n"
+            ),
+            "Incumbent: M. K. Stalin, Since: 2021-05-07",
+        )
+        self.assertEqual(
+            extract_wikipedia_infobox_facts(
+                "| office = Chief Minister of Tamil Nadu\n"
+                "| incumbent = [[C. Joseph Vijay]]<ref>cite</ref>\n"
+                "| party = [[Tamilaga Vettri Kazhagam]]\n"
+                "| since = {{nowrap|10 May 2026}}\n"
+            ),
+            "Incumbent: C. Joseph Vijay, Party: Tamilaga Vettri Kazhagam, Since: 10 May 2026",
+        )
+
+        class _RawTextResp:
+            def __init__(self, body: str) -> None:
+                self._raw = body.encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _RawTextResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        seen_urls: list[str] = []
+        long_padding = "Historical office background covering constitutional powers and assembly mandate. " * 8
+        long_extract = f"The Chief Minister of Tamil Nadu leads the state cabinet. {long_padding}The incumbent since 2021 is Muthuvel Karunanidhi Stalin."
+
+        def fake_lookup_urlopen(req: Any, timeout: float = 0.0) -> Any:
+            seen_urls.append(req.full_url)
+            if "html.duckduckgo.com" in req.full_url:
+                return _RawTextResp(
+                    '<div class="result"><a class="result__snippet" href="#">M. K. Stalin serves as Chief Minister of Tamil Nadu.</a></div>'
+                )
+            if "api.duckduckgo.com" in req.full_url:
+                # Duplicate snippet on purpose to verify deduplication
+                return _FakeHTTPResponse(
+                    {
+                        "AbstractText": "M. K. Stalin serves as Chief Minister of Tamil Nadu.",
+                        "Answer": "",
+                    }
+                )
+            return _FakeHTTPResponse(
+                {
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "index": 0,
+                                "title": "Chief Minister of Tamil Nadu",
+                                "extract": long_extract,
+                                "revisions": [
+                                    {
+                                        "slots": {
+                                            "main": {
+                                                "*": "| incumbent = [[M. K. Stalin]]\n| since = {{Start date|2021|5|7}}\n"
+                                            }
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                }
+            )
+
+        snippet = fetch_live_web_context(
+            "who is the cm of tn?",
+            timeout_s=1.5,
+            urlopen_fn=fake_lookup_urlopen,
+        )
+        self.assertIn("Incumbent: M. K. Stalin", snippet)
+        self.assertIn("Muthuvel Karunanidhi Stalin", snippet)
+        # Full intro (> 600 chars) is preserved rather than truncated at 350 chars
+        self.assertGreater(len(snippet), 650)
+        # Duplicate snippet from DDG Instant is deduplicated away
+        self.assertEqual(snippet.count("M. K. Stalin serves as Chief Minister of Tamil Nadu."), 1)
+        self.assertTrue(any("Tamil+Nadu" in u or "Tamil%20Nadu" in u for u in seen_urls))
+        wiki_urls = [u for u in seen_urls if "wikipedia.org" in u]
+        self.assertTrue(wiki_urls)
+        self.assertTrue(any("gsrsearch=Chief+Minister+of+Tamil+Nadu" in u for u in wiki_urls))
+
+        # Verify "about educational minister of tn" strips "about " and expands "TN" -> "Tamil Nadu"
+        edu_urls: list[str] = []
+
+        def fake_edu_urlopen(req: Any, timeout: float = 0.0) -> Any:
+            edu_urls.append(req.full_url)
+            if "html.duckduckgo.com" in req.full_url:
+                return _RawTextResp(
+                    '<a class="result__snippet" href="#">Anbil Mahesh Poyyamozhi is the Minister for School Education of Tamil Nadu.</a>'
+                )
+            if "api.duckduckgo.com" in req.full_url:
+                return _FakeHTTPResponse({"AbstractText": "", "Answer": ""})
+            return _FakeHTTPResponse({"query": {"pages": {}}})
+
+        edu_mock = MockLLM(
+            provider_name="ollama",
+            responses=["Anbil Mahesh Poyyamozhi is the School Education Minister of Tamil Nadu."],
+        )
+        edu_brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": edu_mock},
+            live_lookup_fn=lambda q: fetch_live_web_context(q, urlopen_fn=fake_edu_urlopen),
+        )
+        edu_resp = edu_brain.ask("about educational minister of tn", voice_mode=False)
+        self.assertIn("Anbil Mahesh Poyyamozhi", edu_resp.text)
+        edu_sys = edu_mock.received_messages[0][0].content
+        self.assertIn("Anbil Mahesh Poyyamozhi", edu_sys)
+        self.assertIn("2-3 concise sentences", edu_sys)
+        self.assertIn("current role or context", edu_sys)
+        self.assertIn("portfolios", edu_sys)
+        self.assertIn("never invent or assume facts not stated in the snippet", edu_sys)
+        self.assertTrue(
+            any("educational+minister+of+Tamil+Nadu" in u or "educational%20minister%20of%20Tamil%20Nadu" in u for u in edu_urls)
+        )
+
+        # Also check "tell me about ..." prefix triggers the same 2-3 sentence summary guidance
+        edu_brain.ask("tell me about pollachi", voice_mode=False)
+        self.assertIn("2-3 concise sentences", edu_mock.received_messages[1][0].content)
+
+        seen_payloads: list[dict[str, Any]] = []
+
+        def fake_ollama_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse(
+                {"message": {"role": "assistant", "content": "M. K. Stalin is the Chief Minister of Tamil Nadu."}}
+            )
+
+        ollama = OllamaLLM(
+            config=LLMConfig(ollama_model="llama3.2:3b"),
+            urlopen_fn=fake_ollama_urlopen,
+            connect_probe_fn=lambda *_a, **_kw: _FakeSocket(),
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": ollama},
+            live_lookup_fn=lambda q: fetch_live_web_context(q, urlopen_fn=fake_lookup_urlopen),
+        )
+        executor = AllowlistedToolExecutor(
+            math_evaluator=SafeMathEvaluator(),
+            system_handler=SystemReflexHandler(action_backend=MockSystemActionBackend()),
+            window_handler=WindowControlHandler(backend=MockWindowBackend()),
+        )
+        resp = brain.ask(
+            "who is the cm of tn",
+            voice_mode=True,
+            tools=ALLOWLISTED_TOOL_SCHEMAS,
+            tool_executor=executor,
+        )
+        self.assertIn("M. K. Stalin", resp.text)
+        self.assertEqual(seen_payloads[0]["keep_alive"], "30m")
+        self.assertNotIn("tools", seen_payloads[0])
+        sys_prompt = seen_payloads[0]["messages"][0]["content"]
+        self.assertIn("[Live Web Context]", sys_prompt)
+        self.assertIn("M. K. Stalin", sys_prompt)
+        self.assertNotIn("2-3 concise sentences", sys_prompt)
+        self.assertFalse(any("[Live Web Context]" in m.content for m in brain.history))
+
+    def test_live_lookup_offline_fallback_injects_unavailable_guard(self) -> None:
+        def offline_urlopen(_req: Any, timeout: float = 0.0) -> Any:
+            raise urllib.error.URLError("offline")
+
+        self.assertEqual(
+            fetch_live_web_context("who is the current pm of india", urlopen_fn=offline_urlopen),
+            "",
+        )
+
+        mock_llm = MockLLM(
+            provider_name="ollama",
+            responses=["Live search is currently unavailable offline, so I can't verify the current officeholder."],
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": mock_llm},
+            live_lookup_fn=lambda q: fetch_live_web_context(q, urlopen_fn=offline_urlopen),
+        )
+        resp = brain.ask("who is the current pm of india", voice_mode=False)
+        self.assertIn("unavailable", resp.text.lower())
+        sys_prompt = mock_llm.received_messages[0][0].content
+        self.assertIn("[Live Web Context]", sys_prompt)
+        self.assertIn("Unavailable (offline or no matching live results)", sys_prompt)
+
+    def test_prewarm_and_groq_cloud_fallback_defaults(self) -> None:
+        self.assertTrue(needs_live_lookup("who won the match yesterday"))
+        self.assertTrue(needs_live_lookup("current gold price"))
+
+        prewarm_payloads: list[dict[str, Any]] = []
+
+        def fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            prewarm_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse({"done": True})
+
+        ollama = OllamaLLM(
+            config=LLMConfig(ollama_model="llama3.2:3b", ollama_keep_alive="30m"),
+            urlopen_fn=fake_urlopen,
+            connect_probe_fn=lambda *_a, **_kw: _FakeSocket(),
+        )
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama", "cloud")),
+            providers={"ollama": ollama},
+        )
+        self.assertTrue(brain.prewarm())
+        self.assertEqual(prewarm_payloads[0]["keep_alive"], "30m")
+        self.assertEqual(prewarm_payloads[0]["messages"], [])
+
+        offline_ollama = OllamaLLM(
+            config=LLMConfig(ollama_connect_timeout_s=0.1),
+            urlopen_fn=fake_urlopen,
+            connect_probe_fn=lambda *_a, **_kw: (_ for _ in ()).throw(ConnectionRefusedError("down")),
+        )
+        self.assertFalse(offline_ollama.prewarm())
+
+        with mock.patch.dict(
+            os.environ,
+            {"VICTOR_CLOUD_API_KEY": "gsk_test_key_123"},
+            clear=False,
+        ):
+            os.environ.pop("VICTOR_CLOUD_BASE_URL", None)
+            os.environ.pop("VICTOR_CLOUD_MODEL", None)
+            cfg = LLMConfig.from_env()
+            self.assertEqual(cfg.cloud_base_url, "https://api.groq.com/openai/v1")
+            self.assertEqual(cfg.cloud_model, "llama-3.3-70b-versatile")
+            self.assertEqual(cfg.ollama_keep_alive, "30m")
+
+    def test_complexity_escalation_and_429_offline_ollama_fallback_and_nim_gemini(self) -> None:
+        self.assertFalse(is_complex_query("what is recursion"))
+        self.assertFalse(is_complex_query("good evening"))
+        self.assertTrue(
+            is_complex_query("Design a microservices architecture with step-by-step trade-offs for a multi-file refactor.")
+        )
+
+        # 1. Everyday query stays on local ollama even when Groq cloud key is set
+        ollama_mock = MockLLM(provider_name="ollama", model="llama3.2:3b", responses=["Local ollama answer."])
+        cloud_mock = MockLLM(provider_name="cloud", model="llama-3.3-70b-versatile", responses=["Groq 70B answer."])
+        brain = HybridLLMBrain(
+            config=LLMConfig(
+                provider_order=("ollama", "cloud"),
+                cloud_api_key="gsk_test",
+                cloud_base_url="https://api.groq.com/openai/v1",
+                cloud_model="llama-3.3-70b-versatile",
+            ),
+            providers={"ollama": ollama_mock, "cloud": cloud_mock},
+        )
+        simple_resp = brain.ask("explain recursion briefly", voice_mode=False)
+        self.assertEqual(simple_resp.provider, "ollama")
+        self.assertEqual(simple_resp.text, "Local ollama answer.")
+        self.assertFalse(simple_resp.used_fallback)
+        self.assertEqual(len(cloud_mock.received_messages), 0)
+
+        # 2. Complex query routes to cloud (Groq) first when configured
+        complex_resp = brain.ask(
+            "Design a multi-file event-driven architecture with trade-offs and step-by-step plan.",
+            voice_mode=False,
+        )
+        self.assertEqual(complex_resp.provider, "cloud")
+        self.assertEqual(complex_resp.text, "Groq 70B answer.")
+        self.assertFalse(complex_resp.used_fallback)
+
+        # 3. Complex query falls back seamlessly to local ollama when Groq hits HTTP 429 or timeout
+        def _rate_limit_429(req: Any, timeout: float = 0.0) -> Any:
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {}, None  # type: ignore[arg-type]
+            )
+
+        rate_limited_cloud = CloudOpenAILLM(
+            config=LLMConfig(
+                cloud_api_key="gsk_test",
+                cloud_base_url="https://api.groq.com/openai/v1",
+                cloud_model="llama-3.3-70b-versatile",
+            ),
+            urlopen_fn=_rate_limit_429,
+        )
+        ollama_fallback_mock = MockLLM(
+            provider_name="ollama",
+            model="llama3.2:3b",
+            responses=["Local ollama backup plan."],
+        )
+        brain_429 = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama", "cloud")),
+            providers={"ollama": ollama_fallback_mock, "cloud": rate_limited_cloud},
+        )
+        fallback_resp = brain_429.ask(
+            "Debug this race condition across multiple files with root cause analysis.",
+            voice_mode=False,
+        )
+        self.assertEqual(fallback_resp.provider, "ollama")
+        self.assertEqual(fallback_resp.text, "Local ollama backup plan.")
+        self.assertTrue(fallback_resp.used_fallback)
+
+        # 4. Secondary NIM & Gemini env vars wire safely without leaking keys in repr()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "VICTOR_CLOUD_API_KEY": "",
+                "VICTOR_NIM_API_KEY": "nvapi-secret-999",
+                "VICTOR_GEMINI_API_KEY": "AIza-secret-888",
+            },
+            clear=False,
+        ):
+            cfg_sec = LLMConfig.from_env()
+            self.assertNotIn("nvapi-secret-999", repr(cfg_sec))
+            self.assertNotIn("AIza-secret-888", repr(cfg_sec))
+            brain_sec = HybridLLMBrain(config=cfg_sec)
+            self.assertIn("nim", brain_sec.providers)
+            self.assertIn("gemini", brain_sec.providers)
+            resolved = brain_sec._resolve_provider_order(
+                "Comprehensive system architecture and multi-file refactor plan."
+            )
+            self.assertEqual(resolved, ["nim", "gemini", "ollama"])
+
+    def test_followup_query_rewriting_active_topic_and_zero_tag_leakage(self) -> None:
+        # Stopword/pronoun guard: never open network sockets for bare pronouns/filler
+        net_calls: list[str] = []
+
+        def guard_urlopen(req: Any, timeout: float = 0.0) -> Any:
+            net_calls.append(req.full_url)
+            raise AssertionError(f"Unexpected HTTP call for {req.full_url}")
+
+        for bare in ("about him", "him", "it", "more", "tell me more", "price?"):
+            self.assertEqual(fetch_live_web_context(bare, urlopen_fn=guard_urlopen), "")
+        self.assertEqual(net_calls, [])
+
+        # Standalone "about him" in a fresh HybridLLMBrain skips web lookup
+        standalone_lookups: list[str] = []
+        standalone_llm = MockLLM(
+            provider_name="ollama",
+            responses=["Could you clarify who you are asking about?"],
+        )
+        standalone_brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": standalone_llm},
+            live_lookup_fn=lambda q: standalone_lookups.append(q) or "",
+        )
+        standalone_brain.ask("about him", voice_mode=False)
+        self.assertEqual(standalone_lookups, [])
+
+        # Unit checks for resolve_followup_query & topic switching
+        self.assertEqual(resolve_followup_query("about him", active_topic="C. Joseph Vijay"), "C. Joseph Vijay")
+        self.assertEqual(resolve_followup_query("who is their captain?", active_topic="CSK"), "CSK captain")
+        self.assertEqual(
+            resolve_followup_query("who is their captain?", active_topic="Chennai Super Kings"),
+            "Chennai Super Kings captain",
+        )
+        self.assertEqual(resolve_followup_query("price in India?", active_topic="RTX 5060"), "RTX 5060 price in India")
+        self.assertEqual(resolve_followup_query("where is it?", active_topic="Pollachi"), "where is Pollachi")
+        # Topic switch does not inherit old subject
+        self.assertEqual(resolve_followup_query("tell me about Pollachi", active_topic="RTX 5060"), "tell me about Pollachi")
+        self.assertEqual(resolve_followup_query("who is the CEO of Apple?", active_topic="RTX 5060"), "who is the CEO of Apple?")
+        self.assertEqual(resolve_followup_query("CSK", active_topic="RTX 5060"), "CSK")
+
+        # Multi-turn flow 1: "about the cm of tn" -> "about him" + zero tag leakage
+        cm_lookups: list[str] = []
+
+        def cm_lookup(q: str) -> str:
+            cm_lookups.append(q)
+            if "Joseph Vijay" in q:
+                return "C. Joseph Vijay: Indian politician and actor serving as Chief Minister of Tamil Nadu since May 2026."
+            return "Incumbent: C. Joseph Vijay, Party: Tamilaga Vettri Kazhagam, Since: 10 May 2026 (Chief Minister of Tamil Nadu)"
+
+        cm_llm = MockLLM(
+            provider_name="ollama",
+            responses=[
+                "[Live Web Context] C. Joseph Vijay is the Chief Minister of Tamil Nadu since May 2026.",
+                "C. Joseph Vijay is the founder of Tamilaga Vettri Kazhagam and took office as Chief Minister of Tamil Nadu in May 2026.",
+            ],
+        )
+        cm_brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": cm_llm},
+            live_lookup_fn=cm_lookup,
+        )
+        r1 = cm_brain.ask("about the cm of tn", voice_mode=False)
+        self.assertNotIn("[Live Web Context]", r1.text)
+        self.assertIn("C. Joseph Vijay", r1.text)
+        self.assertEqual(cm_brain.active_topic, "C. Joseph Vijay")
+
+        r2 = cm_brain.ask("about him", voice_mode=False)
+        self.assertIn("Tamilaga Vettri Kazhagam", r2.text)
+        self.assertEqual(cm_lookups, ["about the cm of tn", "C. Joseph Vijay"])
+        # Chat history retains both turns cleanly while never persisting internal context tags
+        self.assertEqual(len(cm_brain.history), 4)
+        self.assertEqual([m.content for m in cm_brain.history if m.role == "user"], ["about the cm of tn", "about him"])
+        self.assertFalse(any("[Live Web Context]" in m.content for m in cm_brain.history))
+
+        # Multi-turn flow 2: "Chennai Super Kings" -> "who is their captain?" -> topic switch "RTX 5060" -> "price in India?"
+        team_lookups: list[str] = []
+
+        def team_lookup(q: str) -> str:
+            team_lookups.append(q)
+            return f"Live facts for {q}."
+
+        team_llm = MockLLM(
+            provider_name="ollama",
+            responses=[
+                "Chennai Super Kings (CSK) is a five-time IPL franchise based in Chennai.",
+                "Ruturaj Gaikwad is the captain of Chennai Super Kings.",
+                "NVIDIA GeForce RTX 5060 is a mainstream Blackwell desktop GPU.",
+                "The RTX 5060 launched in India around INR 31,999.",
+                "The RTX 5060 features 8 GB GDDR7 memory.",
+            ],
+        )
+        team_brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": team_llm},
+            live_lookup_fn=team_lookup,
+        )
+        team_brain.ask("Chennai Super Kings", voice_mode=False)
+        self.assertEqual(team_brain.active_topic, "Chennai Super Kings")
+        team_brain.ask("who is their captain?", voice_mode=False)
+        # Switch to a brand-new topic: must NOT inherit CSK or captain
+        team_brain.ask("RTX 5060", voice_mode=False)
+        self.assertEqual(team_brain.active_topic, "RTX 5060")
+        team_brain.ask("price in India?", voice_mode=False)
+        self.assertEqual(team_brain.active_topic, "RTX 5060")
+        team_brain.ask("specs?", voice_mode=False)
+        self.assertEqual(
+            team_lookups,
+            [
+                "Chennai Super Kings",
+                "Chennai Super Kings captain",
+                "RTX 5060",
+                "RTX 5060 price in India",
+                "RTX 5060 specs",
+            ],
+        )
+
+        # Verify DDG web snippets + Wikipedia always blend within 1,400 chars
+        class _HtmlResp:
+            def __init__(self, body: str) -> None:
+                self._b = body.encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._b
+
+            def __enter__(self) -> _HtmlResp:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        def blended_urlopen(req: Any, timeout: float = 0.0) -> Any:
+            if "html.duckduckgo.com" in req.full_url:
+                return _HtmlResp(
+                    '<a class="result__snippet" href="#">CSK won five IPL titles and is led by Ruturaj Gaikwad.</a>'
+                )
+            if "api.duckduckgo.com" in req.full_url:
+                return _FakeHTTPResponse({"AbstractText": "", "Answer": ""})
+            return _FakeHTTPResponse(
+                {
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "index": 0,
+                                "title": "Chennai Super Kings",
+                                "extract": "Chennai Super Kings is a professional cricket franchise in the Indian Premier League. " + ("History note. " * 40),
+                            }
+                        }
+                    }
+                }
+            )
+
+        blended = fetch_live_web_context("CSK", timeout_s=2.5, urlopen_fn=blended_urlopen)
+        self.assertIn("Chennai Super Kings", blended)
+        self.assertIn("Ruturaj Gaikwad", blended)
+        self.assertLessEqual(len(blended), 1400)
+
+    def test_parallel_live_lookup_ttl_cache_and_multiconstraint_cloud_escalation(self) -> None:
+        clear_live_lookup_cache()
+        fake_clock = [1000.0]
+        call_lock = threading.Lock()
+        net_calls: list[str] = []
+
+        class _SlowHtml:
+            def __init__(self, body: str) -> None:
+                self._b = body.encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._b
+
+            def __enter__(self) -> _SlowHtml:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        def concurrent_urlopen(req: Any, timeout: float = 0.0) -> Any:
+            # 120ms per HTTP source -> sequential >= 360ms, concurrent <= 200ms
+            time.sleep(0.12)
+            with call_lock:
+                net_calls.append(req.full_url)
+            if "html.duckduckgo.com" in req.full_url:
+                return _SlowHtml('<a class="result__snippet" href="#">Kodaikanal is a hill station in Dindigul district, Tamil Nadu.</a>')
+            if "api.duckduckgo.com" in req.full_url:
+                return _FakeHTTPResponse({"AbstractText": "", "Answer": ""})
+            return _FakeHTTPResponse(
+                {
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "index": 0,
+                                "title": "Kodaikanal",
+                                "extract": "Kodaikanal is known as the Princess of Hill Stations in Tamil Nadu.",
+                            }
+                        }
+                    }
+                }
+            )
+
+        t_start = time.perf_counter()
+        first = fetch_live_web_context(
+            "Kodaikanal",
+            timeout_s=1.5,
+            urlopen_fn=concurrent_urlopen,
+            ttl_s=300.0,
+            clock_fn=lambda: fake_clock[0],
+        )
+        first_s = time.perf_counter() - t_start
+        self.assertIn("Princess of Hill Stations", first)
+        self.assertIn("Dindigul district", first)
+        self.assertEqual(len(net_calls), 3)
+        self.assertLess(first_s, 0.32)
+
+        # Second call within 5 min hits TTL cache in < 5ms with zero network requests
+        t_cached = time.perf_counter()
+        second = fetch_live_web_context(
+            "  kodaikanal? ",
+            timeout_s=1.5,
+            urlopen_fn=concurrent_urlopen,
+            ttl_s=300.0,
+            clock_fn=lambda: fake_clock[0] + 60.0,
+        )
+        cached_ms = (time.perf_counter() - t_cached) * 1000.0
+        self.assertEqual(second, first)
+        self.assertEqual(len(net_calls), 3)
+        self.assertLess(cached_ms, 10.0)
+
+        # After 5 min TTL expires, refetches cleanly
+        fake_clock[0] += 305.0
+        fetch_live_web_context(
+            "Kodaikanal",
+            timeout_s=1.5,
+            urlopen_fn=concurrent_urlopen,
+            ttl_s=300.0,
+            clock_fn=lambda: fake_clock[0],
+        )
+        self.assertEqual(len(net_calls), 6)
+
+        # Comparative / multi-constraint escalation triggers & local-query preservation
+        for complex_q in (
+            "Which IPL team haven't I mentioned earlier?",
+            "Name all Tamil Nadu hill stations except Ooty",
+            "Compare CSK vs Mumbai Indians trophies",
+            "Which is Vijay's highest grossing film?",
+            "Which one is better for gaming?",
+        ):
+            self.assertTrue(is_complex_query(complex_q), msg=f"Expected escalation for {complex_q!r}")
+        for simple_q in ("CSK", "Pollachi", "who is the cm of tn?", "who is their captain?"):
+            self.assertFalse(is_complex_query(simple_q), msg=f"Unexpected escalation for {simple_q!r}")
+
+        # Verify Groq cloud escalation on multi-constraint query + seamless Ollama fallback on timeout/429
+        ollama_ok = MockLLM(provider_name="ollama", model="llama3.2:3b", responses=["Fallback local answer."])
+        cloud_ok = MockLLM(provider_name="cloud", model="llama-3.3-70b-versatile", responses=["Groq 70B logic answer."])
+        esc_brain = HybridLLMBrain(
+            config=LLMConfig(
+                provider_order=("ollama", "cloud"),
+                cloud_api_key="gsk_test",
+                cloud_base_url="https://api.groq.com/openai/v1",
+                cloud_model="llama-3.3-70b-versatile",
+                live_lookup_enabled=False,
+            ),
+            providers={"ollama": ollama_ok, "cloud": cloud_ok},
+        )
+        esc_resp = esc_brain.ask("Which IPL team haven't I mentioned earlier?", voice_mode=False)
+        self.assertEqual(esc_resp.provider, "cloud")
+        self.assertEqual(esc_resp.text, "Groq 70B logic answer.")
+
+        def timeout_cloud(_req: Any, timeout: float = 0.0) -> Any:
+            raise TimeoutError("Groq timeout")
+
+        timed_out_cloud = CloudOpenAILLM(
+            config=LLMConfig(
+                cloud_api_key="gsk_test",
+                cloud_base_url="https://api.groq.com/openai/v1",
+                cloud_model="llama-3.3-70b-versatile",
+            ),
+            urlopen_fn=timeout_cloud,
+        )
+        fallback_brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama", "cloud"), live_lookup_enabled=False),
+            providers={"ollama": ollama_ok, "cloud": timed_out_cloud},
+        )
+        fb_resp = fallback_brain.ask("Compare RTX 5060 vs RTX 4060", voice_mode=False)
+        self.assertEqual(fb_resp.provider, "ollama")
+        self.assertEqual(fb_resp.text, "Fallback local answer.")
+        self.assertTrue(fb_resp.used_fallback)
+
+    def test_coding_max_tokens_768_cloud_first_and_partial_name_anchoring(self) -> None:
+        # 1. Coding query triggers >= 512 (768) max_tokens and cloud_first escalation, while chat stays 180
+        coding_prompt = "write a Python token-bucket rate limiter class"
+        self.assertTrue(is_coding_query(coding_prompt))
+        self.assertTrue(is_complex_query(coding_prompt))
+        self.assertFalse(is_coding_query("who is the cm of tn?"))
+
+        ollama_payloads: list[dict[str, Any]] = []
+
+        def fake_ollama_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            ollama_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse({"message": {"role": "assistant", "content": "class TokenBucket: pass"}})
+
+        ollama_client = OllamaLLM(
+            config=LLMConfig(ollama_model="llama3.2:3b"),
+            urlopen_fn=fake_ollama_urlopen,
+            connect_probe_fn=lambda *_a, **_kw: _FakeSocket(),
+        )
+        cloud_coding = MockLLM(
+            provider_name="cloud",
+            model="llama-3.3-70b-versatile",
+            responses=["class TokenBucket:\n    pass"],
+        )
+        coding_brain = HybridLLMBrain(
+            config=LLMConfig(
+                provider_order=("ollama", "cloud"),
+                cloud_api_key="gsk_test",
+                cloud_base_url="https://api.groq.com/openai/v1",
+                cloud_model="llama-3.3-70b-versatile",
+                live_lookup_enabled=False,
+            ),
+            providers={"ollama": ollama_client, "cloud": cloud_coding},
+        )
+        self.assertEqual(
+            coding_brain._resolve_provider_order(coding_prompt),
+            ["cloud", "ollama"],
+        )
+        coding_resp = coding_brain.ask(coding_prompt, voice_mode=False)
+        self.assertEqual(coding_resp.provider, "cloud")
+        self.assertGreaterEqual(cloud_coding.received_max_tokens[0], 512)
+        self.assertEqual(cloud_coding.received_max_tokens[0], 768)
+
+        # Fallback to Ollama on offline/missing cloud must also keep max_tokens=768 for coding vs 180 for chat
+        ollama_only_brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",), live_lookup_enabled=False),
+            providers={"ollama": ollama_client},
+        )
+        ollama_only_brain.ask(coding_prompt, voice_mode=False)
+        ollama_only_brain.ask("hello", voice_mode=False)
+        self.assertGreaterEqual(ollama_payloads[0]["options"]["num_predict"], 512)
+        self.assertEqual(ollama_payloads[0]["options"]["num_predict"], 768)
+        self.assertEqual(ollama_payloads[0]["options"]["num_ctx"], 2048)
+        self.assertEqual(ollama_payloads[1]["options"]["num_predict"], 180)
+        self.assertEqual(ollama_payloads[1]["options"]["num_ctx"], 2048)
+
+        # 2. Partial-name & bare-noun follow-up anchoring ("C. Joseph Vijay" -> "vijay films" -> "C. Joseph Vijay films")
+        self.assertEqual(resolve_followup_query("vijay films", active_topic="C. Joseph Vijay"), "C. Joseph Vijay films")
+        self.assertEqual(resolve_followup_query("vijay", active_topic="C. Joseph Vijay"), "C. Joseph Vijay")
+        self.assertEqual(resolve_followup_query("films", active_topic="C. Joseph Vijay"), "C. Joseph Vijay films")
+        self.assertEqual(resolve_followup_query("movies", active_topic="C. Joseph Vijay"), "C. Joseph Vijay movies")
+        self.assertEqual(resolve_followup_query("age", active_topic="C. Joseph Vijay"), "C. Joseph Vijay age")
+        self.assertEqual(resolve_followup_query("net worth", active_topic="C. Joseph Vijay"), "C. Joseph Vijay net worth")
+        self.assertEqual(resolve_followup_query("stalin", active_topic="M. K. Stalin"), "M. K. Stalin")
+        self.assertEqual(resolve_followup_query("captain", active_topic="Chennai Super Kings"), "Chennai Super Kings captain")
+        # Must NOT hijack a different entity sharing a partial name
+        self.assertEqual(resolve_followup_query("Vijay Sethupathi", active_topic="C. Joseph Vijay"), "Vijay Sethupathi")
+
+        # End-to-end multi-turn anchoring through HybridLLMBrain.ask()
+        anchor_lookups: list[str] = []
+        anchor_llm = MockLLM(
+            provider_name="ollama",
+            responses=[
+                "C. Joseph Vijay is the Chief Minister of Tamil Nadu.",
+                "C. Joseph Vijay's notable films include Jana Nayagan.",
+                "C. Joseph Vijay is 52 years old.",
+            ],
+        )
+        anchor_brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": anchor_llm},
+            live_lookup_fn=lambda q: anchor_lookups.append(q) or f"Facts for {q}",
+        )
+        anchor_brain.ask("who is the cm of tn?", voice_mode=False)
+        self.assertEqual(anchor_brain.active_topic, "C. Joseph Vijay")
+        anchor_brain.ask("vijay films", voice_mode=False)
+        self.assertEqual(anchor_brain.active_topic, "C. Joseph Vijay")
+        anchor_brain.ask("age", voice_mode=False)
+        self.assertEqual(
+            anchor_lookups,
+            ["who is the cm of tn?", "C. Joseph Vijay films", "C. Joseph Vijay age"],
+        )
 
 
 if __name__ == "__main__":

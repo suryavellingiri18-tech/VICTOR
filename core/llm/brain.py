@@ -7,6 +7,7 @@ prompting, bounded rolling conversation memory, and stdlib .env loading.
 from __future__ import annotations
 
 import collections
+from datetime import datetime
 import json
 import logging
 import os
@@ -15,6 +16,12 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from core.llm.contracts import LLMConfig, LLMMessage, LLMResponse, LLMToolCall
+from core.llm.live_lookup import (
+    extract_turn_topic,
+    fetch_live_web_context,
+    needs_live_lookup,
+    resolve_followup_query,
+)
 from core.llm.providers import BaseLLM, CloudOpenAILLM, OllamaLLM
 
 logger = logging.getLogger("victor.llm.brain")
@@ -38,6 +45,64 @@ _ANTI_CONFLATION_INSTRUCTION = (
     "or inject unrelated saved facts (such as hardware specs) into an unrelated "
     "question, and if a requested detail is genuinely unavailable, state that plainly."
 )
+
+_FACTUAL_HONESTY_INSTRUCTION = (
+    "\n\nStrict Factual Rule: Never guess or invent current officeholders "
+    "(such as CM, PM, ministers, governors, CEOs), recent events, live prices, "
+    "sports scores, or uncertain dates/facts from pre-cutoff training memory. If "
+    "[Live Web Context] is provided but does not explicitly name the current person, "
+    "price, or value asked for, state clearly in natural language that live search results "
+    "did not include the current name or value — NEVER fill it in from pre-cutoff training memory. "
+    "Do NOT pad your answer with unverified co-stars, filmographies, release years, stats, "
+    "box-office numbers, or championship streaks when the live snippet does not state them — "
+    "keep your answer strictly to confirmed facts (1–2 concise sentences is far better than guessing extra trivia)."
+)
+
+_NO_TAG_LEAKAGE_INSTRUCTION = (
+    "\n\nNatural Conversational Rule: Respond naturally and directly as VICTOR using full "
+    "conversation context. NEVER mention, quote, or refer to internal prompt tags or labels "
+    "such as [Live Web Context], [Live Context], [Local Memory], [Locale & Time], or "
+    "\"system prompt\" in your reply."
+)
+
+_ABOUT_SUMMARY_PREFIX_RE = re.compile(r"^(?:tell\s+me\s+)?about\s+\S+", re.IGNORECASE)
+_ABOUT_SUMMARY_INSTRUCTION = (
+    "\n\nSummary Format: Reply in 2-3 concise sentences (or 1-2 sentences if live facts are brief) "
+    "covering who the person or topic is, their current role or context, and key details or portfolios "
+    "present in the live info. Still never invent or assume facts not stated in the snippet, "
+    "and never pad with unverified co-stars, years, or streaks."
+)
+_EXPLORATORY_TOPIC_INSTRUCTION = (
+    "\n\nExploratory Format: Reply naturally in 2-4 concise conversational sentences (shorter if "
+    "few live facts are available) explaining what the person, team, place, product, or concept is "
+    "strictly using confirmed details from the live info, without padding trivia or leaking any internal tags."
+)
+_LEAKED_TAG_RE = re.compile(
+    r"\[(?:Live Web Context|Live Context|Local Memory|Locale & Time)\]\s*:?\s*",
+    re.IGNORECASE,
+)
+
+
+def _strip_leaked_internal_tags(text: str) -> str:
+    """Defense-in-depth removal of internal bracketed context tags if echoed by small models."""
+    if not text or not _LEAKED_TAG_RE.search(text):
+        return text
+    cleaned = _LEAKED_TAG_RE.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def _build_locale_context_block(config: LLMConfig, now_dt: datetime | None = None) -> str:
+    """Build ephemeral locale + IST/local temporal grounding block for the LLM system prompt."""
+    now = now_dt or datetime.now()
+    date_part = now.strftime("%a %d %b %Y")
+    time_part = now.strftime("%I:%M %p").lstrip("0")
+    return (
+        "[Locale & Time]\n"
+        f"User Location: {config.user_location} | Timezone: {config.user_timezone} | Units: {config.user_units}\n"
+        f"Local Date/Time: {date_part}, {time_part}\n"
+        "Resolve Indian/Tamil Nadu abbreviations (TN = Tamil Nadu, CM = Chief Minister, "
+        "PM = Prime Minister, IST, INR/₹) and relative dates accurately using this context."
+    )
 
 _MATH_EXPR_RE = re.compile(
     r"(?:\d+(?:\.\d+)?\s*(?:[+\-*/^%×÷]|times|plus|minus|divided by|multiplied by)\s*\d+(?:\.\d+)?)"
@@ -65,6 +130,62 @@ _DESKTOP_ACTION_RE = re.compile(
     r"|\b(?:screen\s+ready|set\s+(?:a\s+)?timer)\b",
     re.IGNORECASE,
 )
+
+
+_COMPLEX_KEYWORDS_RE = re.compile(
+    r"(?:\b(?:architect(?:ure)?|system\s+design|microservices?|distributed\s+systems?|"
+    r"scalability|multi[- ]?file|refactor|code\s+review|debug(?:ging)?|root\s+cause|"
+    r"stack\s+trace|traceback|syntax\s+error|race\s+condition|deadlock|memory\s+leak|"
+    r"bottleneck|trade[- ]?offs?|pros\s+and\s+cons|step[- ]by[- ]step|in[- ]depth|comprehensive|"
+    r"detailed\s+(?:analysis|guide|plan|breakdown|design|comparison|explanation)|"
+    r"deep\s+dive|end[- ]to[- ]end|implementation\s+plan|migration\s+plan|roadmap|"
+    r"fix\s+this\s+(?:bug|error|crash|traceback)|unit\s*tests?\s+for|"
+    r"except|excluding|besides|other\s+than|left\s+out|remaining\s+one|"
+    r"compare|comparison|versus|vs\.?|difference(?:s)?\s+between|better\s+than|which\s+one|"
+    r"highest[- ]?grossing|lowest[- ]?grossing|most\s+successful|best\s+(?:among|of|between)|"
+    r"explain\s+why|analyze|analyse|evaluate|summarize\s+(?:our|the)\s+(?:conversation|discussion))\b"
+    r"|\b(?:haven'?t|have\s+not|didn'?t|did\s+not|not)\s+(?:(?:i|we|you|they|yet)\s+)*(?:mention(?:ed)?|list(?:ed)?|nam(?:e|ed)|includ(?:e|ed))\b)",
+    re.IGNORECASE,
+)
+
+
+_CODING_REQUEST_RE = re.compile(
+    r"(?:\b(?:write|create|build|implement|generate|code|refactor|debug(?:ging)?|fix|program|solve)\b"
+    r".*\b(?:code|script|class|function|method|algorithm|limiter|rate\s*limiter|api|module|program|"
+    r"python|javascript|typescript|java|c\+\+|c#|rust|golang|sql|regex|bug|error|traceback|crash)\b"
+    r"|\b(?:python|javascript|typescript|java|c\+\+|rust|golang)\b.*\b(?:code|script|class|function|method|program|bug|error)\b"
+    r"|\b(?:stack\s+trace|traceback|syntax\s+error|code\s+review|refactor|debug(?:ging)?|unit\s*tests?)\b"
+    r"|```)",
+    re.IGNORECASE,
+)
+
+
+def is_coding_query(prompt_text: str) -> bool:
+    """Return True when the prompt asks to write, implement, refactor, or debug code/classes/functions."""
+    q = " ".join((prompt_text or "").split())
+    if not q:
+        return False
+    return bool(_CODING_REQUEST_RE.search(q))
+
+
+def is_complex_query(prompt_text: str) -> bool:
+    """Return True when a prompt calls for coding, debugging, deep reasoning, or multi-constraint/comparison logic."""
+    q = (prompt_text or "").strip()
+    if not q:
+        return False
+    if is_coding_query(q) or _COMPLEX_KEYWORDS_RE.search(q):
+        return True
+    if "```" in q or len(q) >= 260 or len(q.split()) >= 45:
+        return True
+    return q.count("?") >= 2 and len(q) >= 90
+
+
+def _provider_is_ready(provider: BaseLLM | None) -> bool:
+    if provider is None:
+        return False
+    if isinstance(provider, CloudOpenAILLM):
+        return bool(provider.api_key and provider.base_url and provider.model_name)
+    return True
 
 
 def _prompt_needs_tools(prompt_text: str) -> bool:
@@ -139,18 +260,45 @@ class HybridLLMBrain:
         self,
         config: LLMConfig | None = None,
         providers: Mapping[str, BaseLLM] | None = None,
+        live_lookup_fn: Callable[[str], str] | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config or LLMConfig()
-        self.providers: dict[str, BaseLLM] = (
-            dict(providers)
-            if providers is not None
-            else {
+        if providers is not None:
+            self.providers: dict[str, BaseLLM] = dict(providers)
+        else:
+            default_providers: dict[str, BaseLLM] = {
                 "ollama": OllamaLLM(config=self.config),
                 "cloud": CloudOpenAILLM(config=self.config),
             }
-        )
+            if getattr(self.config, "nim_api_key", ""):
+                default_providers["nim"] = CloudOpenAILLM(
+                    config=self.config,
+                    provider_name="nim",
+                    api_key=self.config.nim_api_key,
+                    base_url=self.config.nim_base_url,
+                    model=self.config.nim_model,
+                )
+            if getattr(self.config, "gemini_api_key", ""):
+                default_providers["gemini"] = CloudOpenAILLM(
+                    config=self.config,
+                    provider_name="gemini",
+                    api_key=self.config.gemini_api_key,
+                    base_url=self.config.gemini_base_url,
+                    model=self.config.gemini_model,
+                )
+            self.providers = default_providers
+        if live_lookup_fn is not None:
+            self._live_lookup_fn: Callable[[str], str] | None = live_lookup_fn
+        elif self.config.live_lookup_enabled:
+            timeout_s = float(getattr(self.config, "live_lookup_timeout_s", 1.5))
+            self._live_lookup_fn = lambda q: fetch_live_web_context(q, timeout_s=timeout_s)
+        else:
+            self._live_lookup_fn = None
+        self._now_fn: Callable[[], datetime] = now_fn or datetime.now
         max_msgs = max(0, int(self.config.max_history_turns) * 2)
         self._history: collections.deque[LLMMessage] = collections.deque(maxlen=max_msgs)
+        self._active_topic: str = ""
 
     @classmethod
     def from_env(cls, dotenv_path: str = ".env") -> HybridLLMBrain:
@@ -163,9 +311,28 @@ class HybridLLMBrain:
         """Return a snapshot copy of the bounded conversation history."""
         return list(self._history)
 
+    @property
+    def active_topic(self) -> str:
+        """Return the active conversational world topic tracked across turns."""
+        return self._active_topic
+
     def clear_history(self) -> None:
-        """Clear all stored rolling conversation turns."""
+        """Clear all stored rolling conversation turns and reset active topic."""
         self._history.clear()
+        self._active_topic = ""
+
+    def prewarm(self) -> bool:
+        """Pre-warm local provider(s) cleanly without raising if offline."""
+        warmed = False
+        for name in self.config.provider_order:
+            provider = self.providers.get(name)
+            if provider is not None and hasattr(provider, "prewarm"):
+                try:
+                    if provider.prewarm():
+                        warmed = True
+                except Exception as exc:
+                    logger.debug("[HybridLLMBrain] Prewarm failed for %s: %s", name, exc)
+        return warmed
 
     def record_turn(self, user_text: str, assistant_reply: str) -> None:
         """Append a completed turn (e.g. from a REFLEX handler) to rolling history."""
@@ -175,6 +342,11 @@ class HybridLLMBrain:
             return
         self._history.append(LLMMessage(role="user", content=u))
         self._history.append(LLMMessage(role="assistant", content=a))
+        self._active_topic = extract_turn_topic(
+            u,
+            assistant_reply=a,
+            previous_topic=self._active_topic,
+        )
 
     @staticmethod
     def _synthesize_from_tool_results(tool_results: Sequence[dict[str, Any]]) -> str:
@@ -185,6 +357,27 @@ class HybridLLMBrain:
         ]
         parts = [p for p in parts if p]
         return " ".join(parts) if parts else "Done."
+
+    def _resolve_provider_order(self, prompt_text: str) -> list[str]:
+        order: list[str] = list(self.config.provider_order)
+        for secondary in ("nim", "gemini"):
+            if secondary not in order and _provider_is_ready(self.providers.get(secondary)):
+                order.append(secondary)
+
+        if getattr(self.config, "complexity_escalation", True) and is_complex_query(prompt_text):
+            cloud_first = [
+                name
+                for name in order
+                if name != "ollama" and _provider_is_ready(self.providers.get(name))
+            ]
+            if cloud_first:
+                remaining = [
+                    name
+                    for name in order
+                    if name not in cloud_first and _provider_is_ready(self.providers.get(name))
+                ]
+                return [*cloud_first, *remaining]
+        return order
 
     def ask(
         self,
@@ -218,6 +411,27 @@ class HybridLLMBrain:
         )
         if active_tools:
             sys_prompt = f"{sys_prompt}{_TOOL_SYSTEM_INSTRUCTION}"
+
+        locale_block = _build_locale_context_block(self.config, now_dt=self._now_fn())
+        sys_prompt = (
+            f"{sys_prompt}{_FACTUAL_HONESTY_INSTRUCTION}"
+            f"{_NO_TAG_LEAKAGE_INSTRUCTION}\n\n{locale_block}"
+        )
+
+        lookup_query = resolve_followup_query(
+            prompt_text,
+            active_topic=self._active_topic,
+            history=self._history,
+        )
+        should_lookup = needs_live_lookup(lookup_query)
+
+        if _ABOUT_SUMMARY_PREFIX_RE.match(prompt_text):
+            sys_prompt = f"{sys_prompt}{_ABOUT_SUMMARY_INSTRUCTION}"
+        elif should_lookup and len(lookup_query.split()) <= 4 and not re.match(
+            r"^(?:who|what|when|where|why|how|which)\b", lookup_query, re.IGNORECASE
+        ):
+            sys_prompt = f"{sys_prompt}{_EXPLORATORY_TOPIC_INSTRUCTION}"
+
         clean_memory = (memory_context or "").strip()
         clean_live = (live_context or "").strip()
         if len(clean_live) > 250:
@@ -228,6 +442,25 @@ class HybridLLMBrain:
 
         if clean_live:
             sys_prompt = f"{sys_prompt}\n\n[Live Context]\n{clean_live}"
+
+        live_web_snippet = ""
+        if should_lookup:
+            if self._live_lookup_fn is not None:
+                try:
+                    live_web_snippet = str(self._live_lookup_fn(lookup_query) or "").strip()
+                except Exception as exc:
+                    logger.debug("[HybridLLMBrain] Live lookup failed cleanly: %s", exc)
+                    live_web_snippet = ""
+            if live_web_snippet:
+                if len(live_web_snippet) > 1400:
+                    live_web_snippet = f"{live_web_snippet[:1397].rstrip()}..."
+                sys_prompt = f"{sys_prompt}\n\n[Live Web Context]\n{live_web_snippet}"
+            else:
+                sys_prompt = (
+                    f"{sys_prompt}\n\n[Live Web Context]\n"
+                    "Unavailable (offline or no matching live results). Do not guess current "
+                    "officeholders, prices, scores, or recent events; tell the user live info is unavailable."
+                )
 
         if clean_memory:
             if len(clean_memory) > 600:
@@ -246,8 +479,10 @@ class HybridLLMBrain:
         errors: list[str] = []
         rounds_limit = max(0, int(max_tool_rounds))
         effective_max_tokens = self.config.voice_max_tokens if voice_mode else self.config.max_tokens
+        if is_coding_query(prompt_text):
+            effective_max_tokens = max(effective_max_tokens, 768)
 
-        for idx, name in enumerate(self.config.provider_order):
+        for idx, name in enumerate(self._resolve_provider_order(prompt_text)):
             provider = self.providers.get(name)
             if provider is None:
                 errors.append(f"{name}: unknown provider")
@@ -317,7 +552,7 @@ class HybridLLMBrain:
                         )
 
                 assert raw_resp is not None
-                final_text = raw_resp.text.strip()
+                final_text = _strip_leaked_internal_tags(raw_resp.text.strip())
                 if not collected_results and _looks_like_leaked_tool_json(final_text):
                     retry_messages = [
                         *base_messages,
@@ -334,7 +569,7 @@ class HybridLLMBrain:
                         temperature=self.config.temperature,
                         max_tokens=effective_max_tokens,
                     )
-                    retry_text = retry_resp.text.strip()
+                    retry_text = _strip_leaked_internal_tags(retry_resp.text.strip())
                     if retry_text and not _looks_like_leaked_tool_json(retry_text):
                         raw_resp = retry_resp
                         final_text = retry_text
@@ -346,7 +581,15 @@ class HybridLLMBrain:
                     final_text = self._synthesize_from_tool_results(collected_results)
 
                 used_fallback = idx > 0
+                prev_topic = self._active_topic
                 self.record_turn(prompt_text, final_text)
+                self._active_topic = extract_turn_topic(
+                    prompt_text,
+                    resolved_query=lookup_query,
+                    assistant_reply=final_text,
+                    live_snippet=live_web_snippet,
+                    previous_topic=prev_topic,
+                )
 
                 total_provider_ms = (time.perf_counter() - provider_t0) * 1000.0
                 return LLMResponse(

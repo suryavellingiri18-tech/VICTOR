@@ -14,6 +14,10 @@ interface CommandCapsuleProps {
   onCloseResponse: () => void;
   onSubmitAsk: (text: string, anchorRect?: DOMRect) => boolean;
   onStopTts: () => void;
+  voiceOutputEnabled: boolean;
+  onListenOnce: () => boolean;
+  onCancelListen: () => boolean;
+  onToggleVoiceOutput: () => boolean;
   onSfx?: (kind?: "tap" | "detent" | "submit") => void;
   inputRef: RefObject<HTMLInputElement>;
   taskFlow?: TaskFlowState | null;
@@ -30,6 +34,10 @@ export function CommandCapsule({
   onCloseResponse,
   onSubmitAsk,
   onStopTts,
+  voiceOutputEnabled,
+  onListenOnce,
+  onCancelListen,
+  onToggleVoiceOutput,
   onSfx,
   inputRef,
   taskFlow = null,
@@ -93,13 +101,35 @@ export function CommandCapsule({
           ref={inputRef}
           type="text"
           className="command-input"
-          placeholder={connected ? "Ask VICTOR" : "Bridge offline. Start core/main.py --hud"}
+          placeholder={
+            !connected
+              ? "Bridge offline. Start core/main.py --hud"
+              : state === "LISTENING"
+                ? "Listening... speak now"
+                : "Ask VICTOR"
+          }
           value={draft}
           onChange={(e) => {
             setDraft(e.target.value);
             if (offlineError) setOfflineError(false);
           }}
         />
+
+        {state === "LISTENING" && (
+          <button
+            type="button"
+            className="stop-tts-pill specular-rim accent-spark"
+            onClick={() => {
+              onSfx?.("tap");
+              onCancelListen();
+            }}
+            title="Cancel listening (Esc)"
+          >
+            <span className="pending-dot" aria-hidden="true" />
+            <span>Listening</span>
+            <kbd className="keycap mono">Esc</kbd>
+          </button>
+        )}
 
         {state === "THINKING" && (
           <span className="capsule-pending" aria-live="polite" aria-busy="true">
@@ -120,11 +150,71 @@ export function CommandCapsule({
           </button>
         )}
 
-        {!draft && state !== "SPEAKING" && state !== "THINKING" && (
+        {!draft && state !== "SPEAKING" && state !== "THINKING" && state !== "LISTENING" && (
           <kbd className="keycap mono capsule-shortcut" title="Focus command input (/ or Ctrl+K)">
             /
           </kbd>
         )}
+
+        <button
+          type="button"
+          className={`capsule-icon-btn specular-rim ${!voiceOutputEnabled ? "is-muted" : ""}`}
+          disabled={!connected}
+          aria-pressed={!voiceOutputEnabled}
+          aria-label={voiceOutputEnabled ? "Mute voice replies" : "Enable voice replies"}
+          title={
+            !connected
+              ? "Bridge offline"
+              : voiceOutputEnabled
+                ? "Voice replies: On (click to mute)"
+                : "Voice replies: Muted (click to unmute)"
+          }
+          onClick={() => {
+            onSfx?.("detent");
+            onToggleVoiceOutput();
+          }}
+        >
+          {voiceOutputEnabled ? (
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+              <path d="M11 5L6 9H3v6h3l5 4V5z" strokeLinejoin="round" />
+              <path d="M15.5 8.5a5 5 0 0 1 0 7" strokeLinecap="round" />
+              <path d="M18.5 6a8.5 8.5 0 0 1 0 12" strokeLinecap="round" />
+            </svg>
+          ) : (
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+              <path d="M11 5L6 9H3v6h3l5 4V5z" strokeLinejoin="round" />
+              <path d="M22 9l-6 6M16 9l6 6" strokeLinecap="round" />
+            </svg>
+          )}
+        </button>
+
+        <button
+          type="button"
+          className={`capsule-icon-btn capsule-mic-btn specular-rim accent-spark ${state === "LISTENING" ? "is-listening" : ""}`}
+          disabled={!connected || state === "THINKING"}
+          aria-pressed={state === "LISTENING"}
+          aria-label={state === "LISTENING" ? "Cancel listening" : "Click to talk"}
+          title={
+            !connected
+              ? "Bridge offline"
+              : state === "LISTENING"
+                ? "Cancel listening (Esc)"
+                : "Click to talk (single utterance)"
+          }
+          onClick={() => {
+            onSfx?.("tap");
+            if (state === "LISTENING") {
+              onCancelListen();
+            } else {
+              onListenOnce();
+            }
+          }}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+            <rect x="9" y="3" width="6" height="11" rx="3" />
+            <path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7" strokeLinecap="round" />
+          </svg>
+        </button>
 
         {/* WebGL2 SpecularButton #2 */}
         <div ref={submitWrapRef} className="capsule-submit-wrap">

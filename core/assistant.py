@@ -76,8 +76,9 @@ class TurnMetrics:
 def build_live_context_snapshot(telemetry: Mapping[str, Any] | None = None) -> str:
     """Build a compact <= 250-char ephemeral live telemetry snapshot for LLM requests."""
     now_local = datetime.now()
-    time_str = now_local.strftime("%a %I:%M %p").lstrip("0")
-    parts: list[str] = [f"Time: {time_str}"]
+    date_part = now_local.strftime("%a %d %b %Y")
+    time_part = now_local.strftime("%I:%M %p").lstrip("0")
+    parts: list[str] = [f"Time: {date_part}, {time_part}"]
 
     snap = dict(telemetry or {})
     media = snap.get("media")

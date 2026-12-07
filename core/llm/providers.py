@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import json
+import re
 import socket
 import time
 from typing import Any, Callable, Sequence
@@ -199,7 +200,7 @@ class OllamaLLM(BaseLLM):
         messages: Sequence[LLMMessage],
         *,
         temperature: float = 0.4,
-        max_tokens: int = 220,
+        max_tokens: int | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         if not self.config.ollama_base_url or not self.config.ollama_model:
@@ -208,14 +209,32 @@ class OllamaLLM(BaseLLM):
         t0 = time.perf_counter()
         self._probe_reachable()
 
+        num_ctx = int(getattr(self.config, "ollama_num_ctx", 2048) or 2048)
+        default_predict = int(getattr(self.config, "ollama_num_predict", 180) or 180)
+        if max_tokens is not None:
+            num_predict = int(max_tokens)
+        else:
+            last_user = next((m.content for m in reversed(messages) if m.role == "user"), "")
+            looks_like_code = bool(
+                re.search(
+                    r"\b(?:write\s+(?:a\s+)?(?:python|javascript|typescript|java|c\+\+|rust|code|script|class|function)"
+                    r"|class\s+\w+|def\s+\w+|debug(?:ging)?|stack\s+trace|traceback|refactor)\b",
+                    last_user,
+                    re.IGNORECASE,
+                )
+            )
+            num_predict = max(default_predict, 768) if looks_like_code else default_predict
+
         url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
         payload: dict[str, Any] = {
             "model": self.config.ollama_model,
             "messages": _serialize_ollama_messages(messages),
             "stream": False,
+            "keep_alive": getattr(self.config, "ollama_keep_alive", "30m") or "30m",
             "options": {
                 "temperature": temperature,
-                "num_predict": max_tokens,
+                "num_ctx": num_ctx,
+                "num_predict": num_predict,
             },
         }
         if tools:
@@ -244,6 +263,30 @@ class OllamaLLM(BaseLLM):
             tool_calls=tool_calls,
         )
 
+    def prewarm(self) -> bool:
+        """Warm Ollama model weights into memory with keep_alive without generating tokens."""
+        if not self.config.ollama_base_url or not self.config.ollama_model:
+            return False
+        try:
+            self._probe_reachable()
+            url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
+            payload: dict[str, Any] = {
+                "model": self.config.ollama_model,
+                "messages": [],
+                "stream": False,
+                "keep_alive": getattr(self.config, "ollama_keep_alive", "30m") or "30m",
+            }
+            _post_json(
+                url=url,
+                payload=payload,
+                headers={},
+                timeout_s=self.config.ollama_read_timeout_s,
+                urlopen_fn=self._urlopen,
+            )
+            return True
+        except Exception:
+            return False
+
 
 class CloudOpenAILLM(BaseLLM):
     """OpenAI-compatible cloud chat completions client (Groq, OpenRouter, Gemini, OmniRoute)."""
@@ -254,13 +297,30 @@ class CloudOpenAILLM(BaseLLM):
         self,
         config: LLMConfig | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
+        *,
+        provider_name: str = "cloud",
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
     ) -> None:
         self.config = config or LLMConfig()
         self._urlopen = urlopen_fn or urllib.request.urlopen
+        self.provider_name = provider_name
+        self._api_key_override = api_key
+        self._base_url_override = base_url
+        self._model_override = model
+
+    @property
+    def api_key(self) -> str:
+        return (self._api_key_override if self._api_key_override is not None else self.config.cloud_api_key).strip()
+
+    @property
+    def base_url(self) -> str:
+        return (self._base_url_override if self._base_url_override is not None else self.config.cloud_base_url).strip()
 
     @property
     def model_name(self) -> str:
-        return self.config.cloud_model
+        return (self._model_override if self._model_override is not None else self.config.cloud_model).strip()
 
     def generate(
         self,
@@ -270,17 +330,17 @@ class CloudOpenAILLM(BaseLLM):
         max_tokens: int = 220,
         tools: Sequence[dict[str, Any]] | None = None,
     ) -> LLMResponse:
-        if not self.config.cloud_api_key or not self.config.cloud_base_url or not self.config.cloud_model:
+        if not self.api_key or not self.base_url or not self.model_name:
             raise RuntimeError(
-                "Cloud LLM is not configured (VICTOR_CLOUD_API_KEY, VICTOR_CLOUD_BASE_URL, or VICTOR_CLOUD_MODEL missing)."
+                f"Cloud LLM '{self.provider_name}' is not configured (API key, base URL, or model missing)."
             )
 
-        base = self.config.cloud_base_url.rstrip("/")
+        base = self.base_url.rstrip("/")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
         t0 = time.perf_counter()
         payload: dict[str, Any] = {
-            "model": self.config.cloud_model,
+            "model": self.model_name,
             "messages": _serialize_openai_messages(messages),
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -292,7 +352,7 @@ class CloudOpenAILLM(BaseLLM):
             url=url,
             payload=payload,
             headers={
-                "Authorization": f"Bearer {self.config.cloud_api_key}",
+                "Authorization": f"Bearer {self.api_key}",
                 "User-Agent": "VICTOR/0.3.0",
                 "Accept": "application/json",
             },
@@ -316,7 +376,7 @@ class CloudOpenAILLM(BaseLLM):
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return LLMResponse(
             provider=self.provider_name,
-            model=self.config.cloud_model,
+            model=self.model_name,
             text=text,
             latency_ms=round(latency_ms, 2),
             used_fallback=False,

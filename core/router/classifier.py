@@ -743,6 +743,23 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
+        # Session resume: "continue what we were doing", "where did we leave off"
+        if re.fullmatch(
+            r"(?:continue\s+(?:what\s+we\s+were\s+doing|where\s+we\s+left\s+off|our\s+(?:last\s+)?session|last\s+session)|"
+            r"(?:resume|pick\s+up)\s+(?:what\s+we\s+were\s+doing|where\s+we\s+left\s+off|last\s+session)|"
+            r"where\s+did\s+we\s+leave\s+off|what\s+were\s+we\s+(?:doing|working\s+on|talking\s+about)|"
+            r"(?:recap|summarize)\s+(?:what\s+we\s+were\s+doing|our\s+last\s+(?:session|conversation)))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.resume",
+                args={},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
         # Memory recall: "what do you remember", "what do you remember about <topic>"
         if re.fullmatch(
             r"(?:what\s+do\s+you\s+remember|show\s+(?:my\s+)?memor(?:y|ies)|list\s+(?:my\s+)?memor(?:y|ies)|show\s+(?:my\s+)?facts|list\s+(?:my\s+)?facts)",
@@ -981,6 +998,23 @@ class IntentRouter:
                     "category": "preference" if "favorite" in key.lower() or "prefer" in body.lower() else "general",
                     "explicit_kv": explicit_kv,
                 },
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Session resume: "continue what we were doing", "where did we leave off"
+        if re.fullmatch(
+            r"(?:continue\s+(?:what\s+we\s+were\s+doing|where\s+we\s+left\s+off|our\s+(?:last\s+)?session|last\s+session)|"
+            r"(?:resume|pick\s+up)\s+(?:what\s+we\s+were\s+doing|where\s+we\s+left\s+off|last\s+session)|"
+            r"where\s+did\s+we\s+leave\s+off|what\s+were\s+we\s+(?:doing|working\s+on|talking\s+about)|"
+            r"(?:recap|summarize)\s+(?:what\s+we\s+were\s+doing|our\s+last\s+(?:session|conversation)))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.resume",
+                args={},
                 confidence=0.95,
                 normalized_text=normalized,
                 raw_text=raw_text,
@@ -1239,6 +1273,23 @@ class IntentRouter:
                     "category": "preference" if "favorite" in key.lower() or "prefer" in body.lower() else "general",
                     "explicit_kv": explicit_kv,
                 },
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Session resume: "continue what we were doing", "where did we leave off"
+        if re.fullmatch(
+            r"(?:continue\s+(?:what\s+we\s+were\s+doing|where\s+we\s+left\s+off|our\s+(?:last\s+)?session|last\s+session)|"
+            r"(?:resume|pick\s+up)\s+(?:what\s+we\s+were\s+doing|where\s+we\s+left\s+off|last\s+session)|"
+            r"where\s+did\s+we\s+leave\s+off|what\s+were\s+we\s+(?:doing|working\s+on|talking\s+about)|"
+            r"(?:recap|summarize)\s+(?:what\s+we\s+were\s+doing|our\s+last\s+(?:session|conversation)))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="memory.resume",
+                args={},
                 confidence=0.95,
                 normalized_text=normalized,
                 raw_text=raw_text,

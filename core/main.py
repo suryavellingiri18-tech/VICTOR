@@ -13,11 +13,17 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import os
+from pathlib import Path
 import platform
+import socket
+import sqlite3
 import sys
 import threading
 import time
 from typing import Any, Callable, Sequence
+import urllib.parse
+import urllib.request
 
 from core import __app_name__, __phase__, __version__
 
@@ -31,6 +37,7 @@ def _dispatch_text_turn_to_bus(
     bus: Any | None,
     source: str = "text",
     memory_store: Any | None = None,
+    idle_on_complete: bool = True,
 ) -> tuple[Any, Any]:
     """Classify and dispatch one text turn safely with EventBus updates."""
     from core.events import AssistantState, EventType
@@ -77,7 +84,8 @@ def _dispatch_text_turn_to_bus(
                     "message": reflex_res.error or reflex_res.response_text,
                 },
             )
-        bus.set_state(AssistantState.IDLE, reason="turn_complete")
+        if idle_on_complete:
+            bus.set_state(AssistantState.IDLE, reason="turn_complete")
 
     if memory_store is not None and clean and not getattr(memory_store, "closed", False):
         try:
@@ -113,6 +121,10 @@ class _HudBridgeController:
         on_set_volume: Callable[[int], tuple[bool, str]] | None = None,
         on_system_intent: Callable[[str, dict[str, Any]], Any] | None = None,
         on_stop_tts: Callable[[], None] | None = None,
+        on_listen_once: Callable[[], bool] | None = None,
+        on_cancel_listen: Callable[[], None] | None = None,
+        on_set_voice_output: Callable[[bool], bool] | None = None,
+        on_emit_voice_state: Callable[[], None] | None = None,
         output_fn: Callable[[str], None] = print,
         telemetry_sampler: Any | None = None,
         vision_engine: Any | None = None,
@@ -127,6 +139,10 @@ class _HudBridgeController:
         self._on_set_volume = on_set_volume
         self._on_system_intent = on_system_intent
         self._on_stop_tts = on_stop_tts
+        self._on_listen_once = on_listen_once
+        self._on_cancel_listen = on_cancel_listen
+        self._on_set_voice_output = on_set_voice_output
+        self._on_emit_voice_state = on_emit_voice_state
         self._output_fn = output_fn
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="VictorHUDCmd")
         self._closing = False
@@ -145,6 +161,8 @@ class _HudBridgeController:
         else:
             self.bus.emit(self._event_type.VISION_STATE, self.vision.get_state_payload())
         self._emit_archive_snapshots()
+        if self._on_emit_voice_state is not None:
+            self._on_emit_voice_state()
         self._output_fn(f"[WS] HUD bridge listening on ws://{self.bridge.host}:{self.bridge.port}")
 
     def stop(self) -> None:
@@ -168,10 +186,40 @@ class _HudBridgeController:
                 )
             return
 
+        if name == "listen_once":
+            if self._on_listen_once is None:
+                self.bus.emit(
+                    self._event_type.ERROR,
+                    {"source": "ws_bridge", "message": "Click-to-talk is not active in this mode."},
+                )
+                return
+            self._on_listen_once()
+            return
+
+        if name == "cancel_listen":
+            if self._on_cancel_listen is not None:
+                self._on_cancel_listen()
+            elif self._on_stop_tts is not None:
+                self._on_stop_tts()
+            return
+
+        if name == "set_voice_output":
+            enabled = bool(cmd.get("enabled", True))
+            if self._on_set_voice_output is not None:
+                self._on_set_voice_output(enabled)
+            else:
+                self.bus.emit(
+                    self._event_type.VOICE_STATE,
+                    {"voice_output": enabled, "listening": False},
+                )
+            return
+
         if name == "ask":
             text = str(cmd.get("text", "")).strip()
             if not text or self._on_ask is None:
                 return
+            if self._on_stop_tts is not None:
+                self._on_stop_tts()
             try:
                 self._executor.submit(self._run_ask_safe, text)
             except RuntimeError:
@@ -746,6 +794,8 @@ def run_voice_cli(
     wake_enabled: bool = True,
     threshold: float = 0.50,
     voice_name: str = "",
+    tts_engine: str | None = None,
+    tts_voice: str = "",
     output_fn: Callable[[str], None] = print,
     assistant: Any | None = None,
     stop_key_checker: Callable[[], bool] | None = None,
@@ -759,7 +809,13 @@ def run_voice_cli(
 ) -> int:
     """Run the live voice assistant loop until Ctrl+C with clean shutdown."""
     from core.assistant import TurnMetrics, VictorAssistant
-    from core.audio import TTSConfig, VoicePipeline, VoicePipelineConfig, WakeWordConfig
+    from core.audio import (
+        TTSConfig,
+        VoicePipeline,
+        VoicePipelineConfig,
+        WakeWordConfig,
+        create_tts_engine,
+    )
     from core.events import EventBus, EventType
     from core.memory import MemoryStore
     from core.reflex import ReflexResult
@@ -815,12 +871,18 @@ def run_voice_cli(
             on_wake=lambda ev: output_fn(f"[WAKE] 'Hey Victor' detected (score={ev.score:.3f})"),
             on_error=lambda err: output_fn(f"[ERROR] {err}"),
         )
+        tts_backend = create_tts_engine(
+            engine=tts_engine,
+            config=pipeline_cfg.tts,
+            voice=(tts_voice or None),
+        )
         active_assistant = VictorAssistant(
             pipeline=pipeline,
             dispatcher=live_dispatcher,
             llm=brain,
             pipeline_config=pipeline_cfg,
             tts_config=pipeline_cfg.tts,
+            tts=tts_backend,
             on_turn=_on_turn,
             event_bus=bus,
             memory_store=active_memory_store,
@@ -926,8 +988,15 @@ def run_hud_cli(
     vision_enabled: bool = False,
     vision_engine: Any | None = None,
     memory_store: Any | None = None,
+    tts_engine: str | None = None,
+    tts_voice: str = "",
+    voice_name: str = "",
+    voice_session: Any | None = None,
+    voice_output: bool = True,
+    prewarm: bool | None = None,
 ) -> int:
-    """Run headless HUD backend (EventBus + WebSocketEventBridge + Telemetry) without stdin/mic."""
+    """Run headless HUD backend (EventBus + WebSocketEventBridge + Telemetry + Opt-In Voice)."""
+    from core.audio import HudVoiceSession
     from core.events import AssistantState, EventBus, EventType
     from core.llm import HybridLLMBrain
     from core.memory import MemoryStore
@@ -973,20 +1042,48 @@ def run_hud_cli(
 
     active_dispatcher.on_tool_call = _on_tool
 
-    def _hud_ask(query_text: str) -> None:
+    def _dispatch_hud_turn(query_text: str, source: str, *, idle_on_complete: bool) -> str:
         route_res, reflex_res = _dispatch_text_turn_to_bus(
             query_text,
             router=router,
             dispatcher=active_dispatcher,
             dispatch_lock=dispatch_lock,
             bus=bus,
-            source="hud",
+            source=source,
             memory_store=active_memory_store,
+            idle_on_complete=idle_on_complete,
         )
         output_fn(
             f"[HUD | {route_res.route.value} | {reflex_res.intent} | "
             f"{reflex_res.latency_ms:.2f} ms] {reflex_res.response_text}"
         )
+        return reflex_res.response_text
+
+    active_voice_session = voice_session or HudVoiceSession(
+        bus=bus,
+        on_turn_text=lambda text: _dispatch_hud_turn(
+            text,
+            "hud_voice",
+            idle_on_complete=not active_voice_session.voice_output_enabled,
+        ),
+        tts_engine=tts_engine,
+        tts_voice=tts_voice,
+        voice_name=voice_name,
+        voice_output_enabled=voice_output,
+        output_fn=output_fn,
+    )
+
+    def _hud_ask(query_text: str) -> None:
+        speak_enabled = active_voice_session.voice_output_enabled
+        reply_text = _dispatch_hud_turn(
+            query_text,
+            "hud",
+            idle_on_complete=not speak_enabled,
+        )
+        if speak_enabled and (reply_text or "").strip():
+            active_voice_session.speak_reply(reply_text)
+        if bus.current_state != AssistantState.IDLE:
+            bus.set_state(AssistantState.IDLE, reason="turn_complete")
 
     def _hud_set_vol(level: int) -> tuple[bool, str]:
         with dispatch_lock:
@@ -1005,32 +1102,316 @@ def run_hud_cli(
         on_ask=_hud_ask,
         on_set_volume=_hud_set_vol,
         on_system_intent=_hud_sys_intent,
-        on_stop_tts=lambda: bus.emit(
-            EventType.SYSTEM_NOTICE,
-            {"source": "ws_bridge", "message": "stop_tts acknowledged in HUD headless mode."},
-        ),
+        on_stop_tts=active_voice_session.stop_tts,
+        on_listen_once=active_voice_session.start_listen_once,
+        on_cancel_listen=active_voice_session.cancel_listen,
+        on_set_voice_output=active_voice_session.set_voice_output,
+        on_emit_voice_state=active_voice_session.emit_voice_state,
         output_fn=output_fn,
         telemetry_sampler=telemetry_sampler,
         vision_engine=vision_engine,
         vision_enabled=vision_enabled,
         memory_store=active_memory_store,
     )
+    should_prewarm = (dispatcher is None) if prewarm is None else bool(prewarm)
+    prewarm_stop = threading.Event()
+
+    def _run_background_prewarm() -> None:
+        if prewarm_stop.is_set():
+            return
+        if hasattr(active_voice_session, "prewarm"):
+            try:
+                active_voice_session.prewarm()
+            except Exception:
+                pass
+        if prewarm_stop.is_set():
+            return
+        active_llm = getattr(active_dispatcher, "llm", None)
+        if active_llm is not None and hasattr(active_llm, "prewarm"):
+            try:
+                active_llm.prewarm()
+            except Exception:
+                pass
+
     output_fn(f"{__app_name__} v{__version__} Headless HUD Mode — Press Ctrl+C to exit.")
     try:
         hud_ctrl.start()
         bus.set_state(AssistantState.IDLE, reason="hud_ready")
         bus.emit(EventType.SYSTEM_NOTICE, {"source": "hud_cli", "message": "Headless HUD backend ready."})
+        if should_prewarm:
+            threading.Thread(
+                target=_run_background_prewarm,
+                name="VictorHUDPrewarm",
+                daemon=True,
+            ).start()
         while True:
             (sleep_fn or time.sleep)(0.1)
     except KeyboardInterrupt:
         output_fn("\nStopping VICTOR headless HUD backend...")
     finally:
+        prewarm_stop.set()
         bus.set_state(AssistantState.IDLE, reason="stopped")
+        active_voice_session.close()
         hud_ctrl.stop()
         if owns_memory_store and active_memory_store is not None:
             active_memory_store.close()
 
     return 0
+
+
+def _read_env_keys_readonly(env_path: Path) -> dict[str, bool]:
+    """Inspect .env + process env presence cleanly as booleans (never reads values out)."""
+    found: dict[str, bool] = {}
+    if env_path.is_file():
+        try:
+            with open(env_path, "r", encoding="utf-8-sig") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, val = line.split("=", 1)
+                    k = key.strip()
+                    v = val.strip().strip('"').strip("'")
+                    if k:
+                        found[k] = bool(v)
+        except OSError:
+            pass
+    for key in (
+        "VICTOR_CLOUD_API_KEY",
+        "VICTOR_NIM_API_KEY",
+        "VICTOR_GEMINI_API_KEY",
+        "VICTOR_OLLAMA_BASE_URL",
+        "VICTOR_OLLAMA_MODEL",
+        "VICTOR_TTS_ENGINE",
+        "VICTOR_TTS_VOICE",
+    ):
+        env_val = os.environ.get(key, "").strip()
+        if env_val:
+            found[key] = True
+        elif key not in found:
+            found[key] = False
+    return found
+
+
+def run_doctor_check(
+    *,
+    env_file: str | Path = ".env",
+    memory_db_path: str | Path = Path("data") / "victor_memory.db",
+    models_dir: str | Path = Path("models") / "kokoro",
+    hud_dir: str | Path = Path("ui") / "hud",
+    urlopen_fn: Callable[..., Any] | None = None,
+    connect_probe_fn: Callable[..., Any] | None = None,
+    sd_module: Any | None = None,
+) -> dict[str, Any]:
+    """Run read-only Stage 6C diagnostics without mutating files or leaking secrets."""
+    env_path = Path(env_file)
+    env_keys = _read_env_keys_readonly(env_path)
+    env_status = {
+        "env_file_exists": env_path.is_file(),
+        "keys": {k: ("SET" if env_keys.get(k) else "MISSING") for k in (
+            "VICTOR_CLOUD_API_KEY",
+            "VICTOR_NIM_API_KEY",
+            "VICTOR_GEMINI_API_KEY",
+            "VICTOR_OLLAMA_BASE_URL",
+            "VICTOR_OLLAMA_MODEL",
+            "VICTOR_TTS_ENGINE",
+            "VICTOR_TTS_VOICE",
+        )},
+    }
+
+    ollama_url = os.environ.get("VICTOR_OLLAMA_BASE_URL", "http://localhost:11434").strip() or "http://localhost:11434"
+    ollama_model = os.environ.get("VICTOR_OLLAMA_MODEL", "llama3.2:3b").strip() or "llama3.2:3b"
+    parsed_ollama = urllib.parse.urlsplit(ollama_url)
+    o_host = parsed_ollama.hostname or "127.0.0.1"
+    o_port = parsed_ollama.port or (443 if parsed_ollama.scheme == "https" else 80)
+    probe_fn = connect_probe_fn or socket.create_connection
+    open_fn = urlopen_fn or urllib.request.urlopen
+
+    ollama_reachable = False
+    model_present = False
+    ollama_models: list[str] = []
+    ollama_error: str | None = None
+    try:
+        sock = probe_fn((o_host, o_port), timeout=0.8)
+        if sock is not None:
+            sock.close()
+        ollama_reachable = True
+        tags_url = f"{ollama_url.rstrip('/')}/api/tags"
+        req = urllib.request.Request(tags_url, method="GET")
+        with open_fn(req, timeout=1.5) as resp:
+            raw_tags = resp.read().decode("utf-8", errors="replace")
+        tags_data = json.loads(raw_tags)
+        for item in tags_data.get("models", []) if isinstance(tags_data, dict) else []:
+            if isinstance(item, dict) and item.get("name"):
+                ollama_models.append(str(item["name"]))
+        model_present = any(
+            m == ollama_model or m.split(":", 1)[0] == ollama_model.split(":", 1)[0]
+            for m in ollama_models
+        )
+    except Exception as exc:
+        ollama_error = str(exc)
+
+    k_dir = Path(models_dir)
+    int8_path = k_dir / "kokoro-v1.0.int8.onnx"
+    fp32_path = k_dir / "kokoro-v1.0.onnx"
+    voices_path = k_dir / "voices-v1.0.bin"
+    active_model_path = int8_path if int8_path.is_file() else (fp32_path if fp32_path.is_file() else None)
+    try:
+        import kokoro_onnx  # noqa: F401
+        kokoro_pkg = True
+    except Exception:
+        kokoro_pkg = False
+    kokoro_status = {
+        "package_installed": kokoro_pkg,
+        "model_ready": bool(active_model_path and voices_path.is_file() and voices_path.stat().st_size > 0),
+        "model_file": str(active_model_path) if active_model_path else None,
+        "model_bytes": active_model_path.stat().st_size if active_model_path else 0,
+        "voices_exists": voices_path.is_file(),
+        "voices_bytes": voices_path.stat().st_size if voices_path.is_file() else 0,
+    }
+
+    audio_status: dict[str, Any] = {
+        "available": False,
+        "input_devices": 0,
+        "output_devices": 0,
+        "default_input": None,
+        "default_output": None,
+        "error": None,
+    }
+    try:
+        sd = sd_module
+        if sd is None:
+            import sounddevice as sd  # type: ignore[no-redef]
+        devices = list(sd.query_devices())
+        in_devs = [d for d in devices if int(d.get("max_input_channels", 0)) > 0]
+        out_devs = [d for d in devices if int(d.get("max_output_channels", 0)) > 0]
+        default_pair = getattr(getattr(sd, "default", None), "device", (None, None))
+        in_idx = default_pair[0] if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 2 else None
+        out_idx = default_pair[1] if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 2 else None
+        audio_status.update(
+            {
+                "available": True,
+                "input_devices": len(in_devs),
+                "output_devices": len(out_devs),
+                "default_input": (
+                    str(devices[in_idx].get("name"))
+                    if isinstance(in_idx, int) and 0 <= in_idx < len(devices)
+                    else None
+                ),
+                "default_output": (
+                    str(devices[out_idx].get("name"))
+                    if isinstance(out_idx, int) and 0 <= out_idx < len(devices)
+                    else None
+                ),
+            }
+        )
+    except Exception as exc:
+        audio_status["error"] = str(exc)
+
+    db_path = Path(memory_db_path)
+    db_status: dict[str, Any] = {
+        "path": str(db_path),
+        "exists": db_path.is_file(),
+        "size_bytes": db_path.stat().st_size if db_path.is_file() else 0,
+        "facts": None,
+        "turns": None,
+        "tasks": None,
+        "error": None,
+    }
+    if db_path.is_file():
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+            for tbl in ("facts", "turns", "tasks"):
+                row = conn.execute(f"SELECT COUNT(*) FROM {tbl};").fetchone()
+                db_status[tbl] = int(row[0]) if row else 0
+        except Exception as exc:
+            db_status["error"] = str(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    h_dir = Path(hud_dir)
+    hud_status = {
+        "package_json": (h_dir / "package.json").is_file(),
+        "node_modules": (h_dir / "node_modules").is_dir(),
+        "dist_built": (h_dir / "dist" / "index.html").is_file(),
+        "logo_svg": (h_dir / "public" / "victor-logo.svg").is_file(),
+        "obsidian_bg": (h_dir / "public" / "backgrounds" / "victor-web-obsidian.png").is_file(),
+        "porcelain_bg": (h_dir / "public" / "backgrounds" / "victor-web-porcelain.png").is_file(),
+    }
+
+    return {
+        "app_name": __app_name__,
+        "version": __version__,
+        "env": env_status,
+        "ollama": {
+            "base_url": ollama_url,
+            "configured_model": ollama_model,
+            "reachable": ollama_reachable,
+            "model_present": model_present,
+            "installed_models": ollama_models,
+            "error": ollama_error,
+        },
+        "kokoro": kokoro_status,
+        "audio": audio_status,
+        "memory_db": db_status,
+        "hud": hud_status,
+    }
+
+
+def format_doctor_report(report: dict[str, Any]) -> str:
+    """Format run_doctor_check() output into a crisp terminal summary without secret values."""
+    env_sec = report["env"]
+    oll = report["ollama"]
+    kok = report["kokoro"]
+    aud = report["audio"]
+    db = report["memory_db"]
+    hud = report["hud"]
+
+    lines = [
+        "=" * 56,
+        f" {report['app_name']} v{report['version']} Doctor Report (Read-Only)",
+        "=" * 56,
+        f"[.env] File: {'PRESENT' if env_sec['env_file_exists'] else 'MISSING'}",
+    ]
+    for key_name, state in env_sec["keys"].items():
+        lines.append(f"  - {key_name}: {state}")
+
+    oll_state = (
+        f"REACHABLE ({oll['configured_model']}: {'READY' if oll['model_present'] else 'MISSING'})"
+        if oll["reachable"]
+        else f"OFFLINE ({oll['error'] or 'unreachable'})"
+    )
+    lines.append(f"[Ollama] {oll['base_url']} -> {oll_state}")
+    lines.append(
+        f"[Kokoro] pkg={'OK' if kok['package_installed'] else 'MISSING'} | "
+        f"models={'READY' if kok['model_ready'] else 'MISSING'}"
+    )
+    if aud["available"]:
+        lines.append(
+            f"[Audio] mics={aud['input_devices']} ({aud['default_input'] or 'none'}) | "
+            f"speakers={aud['output_devices']} ({aud['default_output'] or 'none'})"
+        )
+    else:
+        lines.append(f"[Audio] UNAVAILABLE ({aud['error'] or 'sounddevice missing'})")
+
+    if db["exists"]:
+        lines.append(
+            f"[Memory DB] {db['path']} ({db['size_bytes']} B) | "
+            f"facts={db['facts']}, turns={db['turns']}, tasks={db['tasks']}"
+        )
+    else:
+        lines.append(f"[Memory DB] {db['path']} -> NOT CREATED YET")
+
+    lines.append(
+        f"[HUD] pkg={'OK' if hud['package_json'] else 'MISSING'} | "
+        f"node_modules={'OK' if hud['node_modules'] else 'MISSING'} | "
+        f"dist={'OK' if hud['dist_built'] else 'MISSING'} | "
+        f"bgs={'OK' if (hud['obsidian_bg'] and hud['porcelain_bg']) else 'PARTIAL/MISSING'}"
+    )
+    lines.append("=" * 56)
+    return "\n".join(lines)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1051,6 +1432,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--hud",
         action="store_true",
         help="Start headless HUD WebSocket bridge and telemetry sampler without stdin/mic.",
+    )
+    mode_group.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run a read-only diagnostic check (.env, Ollama, Kokoro, sounddevice, memory DB, HUD).",
     )
     wake_group = parser.add_mutually_exclusive_group()
     wake_group.add_argument(
@@ -1077,6 +1463,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="",
         help="Optional Windows SAPI voice name for TTS output.",
+    )
+    parser.add_argument(
+        "--tts-engine",
+        type=str,
+        choices=["auto", "kokoro", "sapi"],
+        default=None,
+        help="TTS backend engine: auto (Kokoro CPU with SAPI fallback), kokoro, or sapi.",
+    )
+    parser.add_argument(
+        "--tts-voice",
+        type=str,
+        default="",
+        help="Optional Kokoro neural TTS voice (e.g. bm_george, bm_lewis, am_michael, af_sarah).",
     )
     parser.add_argument(
         "--bridge",
@@ -1115,13 +1514,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             wake_enabled=args.wake_enabled,
             threshold=args.threshold,
             voice_name=args.voice_name,
+            tts_engine=args.tts_engine,
+            tts_voice=args.tts_voice,
             bridge_enabled=args.bridge,
             ws_port=args.ws_port,
             vision_enabled=args.vision,
         )
 
     if args.hud:
-        return run_hud_cli(ws_port=args.ws_port, vision_enabled=args.vision)
+        return run_hud_cli(
+            ws_port=args.ws_port,
+            vision_enabled=args.vision,
+            tts_engine=args.tts_engine,
+            tts_voice=args.tts_voice,
+            voice_name=args.voice_name,
+        )
+
+    if args.doctor:
+        print(format_doctor_report(run_doctor_check()))
+        return 0
 
     status_report = get_system_status()
     print("=" * 50)

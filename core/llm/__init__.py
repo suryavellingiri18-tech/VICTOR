@@ -6,7 +6,16 @@ bounded conversational memory.
 
 from __future__ import annotations
 
-from core.llm.brain import HybridLLMBrain, load_dotenv_file
+from core.llm.brain import HybridLLMBrain, is_coding_query, is_complex_query, load_dotenv_file
+from core.llm.live_lookup import (
+    clear_live_lookup_cache,
+    expand_locale_abbreviations,
+    extract_turn_topic,
+    extract_wikipedia_infobox_facts,
+    fetch_live_web_context,
+    needs_live_lookup,
+    resolve_followup_query,
+)
 from core.llm.contracts import (
     DEFAULT_TEXT_SYSTEM_PROMPT,
     DEFAULT_VOICE_SYSTEM_PROMPT,
@@ -34,7 +43,16 @@ __all__ = [
     "CloudOpenAILLM",
     "MockLLM",
     "HybridLLMBrain",
+    "is_coding_query",
+    "is_complex_query",
     "load_dotenv_file",
+    "needs_live_lookup",
+    "clear_live_lookup_cache",
+    "resolve_followup_query",
+    "extract_turn_topic",
+    "expand_locale_abbreviations",
+    "extract_wikipedia_infobox_facts",
+    "fetch_live_web_context",
     "ALLOWLISTED_TOOL_NAMES",
     "ALLOWLISTED_TOOL_SCHEMAS",
     "AllowlistedToolExecutor",

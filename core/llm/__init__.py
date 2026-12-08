@@ -8,11 +8,13 @@ from __future__ import annotations
 
 from core.llm.brain import HybridLLMBrain, is_coding_query, is_complex_query, load_dotenv_file
 from core.llm.live_lookup import (
+    ALLOWED_LIVE_LOOKUP_SOURCES,
     clear_live_lookup_cache,
     expand_locale_abbreviations,
     extract_turn_topic,
     extract_wikipedia_infobox_facts,
     fetch_live_web_context,
+    is_source_allowed_for_live_lookup,
     needs_live_lookup,
     resolve_followup_query,
 )
@@ -24,7 +26,14 @@ from core.llm.contracts import (
     LLMResponse,
     LLMToolCall,
 )
-from core.llm.providers import BaseLLM, CloudOpenAILLM, MockLLM, OllamaLLM
+from core.llm.providers import (
+    BaseLLM,
+    CloudOpenAILLM,
+    MockLLM,
+    OllamaLLM,
+    ProviderHTTPError,
+    TokenBudgetExceededError,
+)
 from core.llm.tools import (
     ALLOWLISTED_TOOL_NAMES,
     ALLOWLISTED_TOOL_SCHEMAS,
@@ -42,10 +51,14 @@ __all__ = [
     "OllamaLLM",
     "CloudOpenAILLM",
     "MockLLM",
+    "ProviderHTTPError",
+    "TokenBudgetExceededError",
     "HybridLLMBrain",
     "is_coding_query",
     "is_complex_query",
     "load_dotenv_file",
+    "ALLOWED_LIVE_LOOKUP_SOURCES",
+    "is_source_allowed_for_live_lookup",
     "needs_live_lookup",
     "clear_live_lookup_cache",
     "resolve_followup_query",

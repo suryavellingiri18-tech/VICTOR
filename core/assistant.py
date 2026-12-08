@@ -407,10 +407,12 @@ class VictorAssistant:
                 data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
                 raw_tools = data_dict.get("tool_results")
                 tools_seq = raw_tools if isinstance(raw_tools, (list, tuple)) else None
+                turn_source = "web" if data_dict.get("web_tainted") else ("tool" if tools_seq else "user")
                 self.memory_store.log_turn(
                     text,
                     response,
                     route=route_res.route.value,
+                    source=turn_source,
                     latency_ms=round(reflex_res.latency_ms, 2),
                     tools=tools_seq,
                 )

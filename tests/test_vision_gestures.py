@@ -146,12 +146,19 @@ def _encode_client_frame(payload: bytes) -> bytes:
     return bytes(header) + masked
 
 
-def _ws_connect(host: str, port: int) -> tuple[socket.socket, bytearray]:
+def _ws_connect(
+    host: str,
+    port: int,
+    *,
+    token: str | None = None,
+    origin: str = "http://127.0.0.1:5173",
+) -> tuple[socket.socket, bytearray]:
     sock = socket.create_connection((host, port), timeout=3.0)
     raw_key = base64.b64encode(os.urandom(16)).decode("ascii")
     req = (
         f"GET / HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
+        f"Origin: {origin}\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {raw_key}\r\n"
@@ -167,6 +174,10 @@ def _ws_connect(host: str, port: int) -> tuple[socket.socket, bytearray]:
     sep = buf.find(b"\r\n\r\n")
     leftover = bytearray(buf[sep + 4 :]) if sep != -1 else bytearray()
     sock.settimeout(0.25)
+    if token is not None:
+        sock.sendall(
+            _encode_client_frame(json.dumps({"cmd": "auth", "token": token}).encode("utf-8"))
+        )
     return sock, leftover
 
 
@@ -356,7 +367,7 @@ class TestVisionPrivacyAndBridge(unittest.TestCase):
         sock: socket.socket | None = None
         try:
             self.assertEqual(len(caps), 0)  # camera still OFF after start without --vision
-            sock, rx = _ws_connect(ctrl.bridge.host, ctrl.bridge.port)
+            sock, rx = _ws_connect(ctrl.bridge.host, ctrl.bridge.port, token=ctrl.bridge.ws_token)
 
             # Drain initial SNAPSHOT
             stop_ev = threading.Event()

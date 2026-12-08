@@ -720,6 +720,57 @@ class TestStage3CHardening(unittest.TestCase):
         self.assertTrue(res_idle.handled)
         self.assertEqual(res_idle.response_text, "Nothing is currently playing.")
 
+    def test_stage7_tightened_confirm_and_show_window_patterns(self) -> None:
+        router = IntentRouter()
+        backend = MockWindowBackend()
+        disp = ReflexDispatcher(
+            window_handler=WindowControlHandler(backend=backend),
+            confirmation_ttl_s=30.0,
+        )
+
+        # Loose conversational fillers ("ok", "okay", "sure") must NOT confirm destructive actions
+        for filler in ("ok", "okay", "sure"):
+            route = router.classify(filler)
+            self.assertNotEqual(route.intent, "confirm.yes", msg=f"{filler!r} must not confirm.yes")
+            self.assertNotEqual(route.route, RouteType.REFLEX, msg=f"{filler!r} must not trigger REFLEX confirmation")
+
+        for explicit in ("yes", "y", "confirm", "do it", "go ahead", "proceed"):
+            route = router.classify(explicit)
+            self.assertEqual(route.route, RouteType.REFLEX)
+            self.assertEqual(route.intent, "confirm.yes")
+
+        # Pending close confirmation never executes on "ok" / "sure" (Notepad hwnd=103 stays open)
+        close_res = disp.dispatch(router.classify("close notepad"))
+        self.assertTrue(close_res.requires_confirmation)
+        self.assertTrue(disp.has_pending_confirmation)
+        filler_res = disp.dispatch(router.classify("ok"))
+        self.assertFalse(filler_res.handled)
+        self.assertIn(103, backend.windows)
+
+        # Re-arm and confirm explicitly with "yes"
+        disp.dispatch(router.classify("close notepad"))
+        self.assertTrue(disp.has_pending_confirmation)
+        yes_res = disp.dispatch(router.classify("yes"))
+        self.assertTrue(yes_res.handled)
+        self.assertNotIn(103, backend.windows)
+
+        # Conversational "show ..." phrases must not hijack into window.focus
+        for conv_q in ("show me the weather", "show latest news", "show chrome"):
+            res = router.classify(conv_q)
+            self.assertNotEqual(res.intent, "window.focus", msg=f"{conv_q!r} hijacked into window.focus")
+            self.assertEqual(res.route, RouteType.CONVERSATION)
+
+        # Explicit "show <target> window" and focus verbs still match window.focus
+        win_show = router.classify("show notepad window")
+        self.assertEqual(win_show.route, RouteType.REFLEX)
+        self.assertEqual(win_show.intent, "window.focus")
+        self.assertEqual(win_show.args.get("target"), "notepad")
+
+        win_focus = router.classify("focus chrome")
+        self.assertEqual(win_focus.route, RouteType.REFLEX)
+        self.assertEqual(win_focus.intent, "window.focus")
+        self.assertEqual(win_focus.args.get("target"), "chrome")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,26 +8,41 @@ and dispatching bounded inbound JSON control commands (e.g. stop_tts).
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
+import hmac
 import json
 import logging
 import os
+import secrets
 import socket
 import struct
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Sequence
 
 from core.events.bus import EventBus
-from core.events.contracts import EventType, VictorEvent, utc_now_iso
+from core.events.contracts import (
+    EventType,
+    VictorEvent,
+    utc_now_iso,
+    validate_inbound_ws_command,
+)
 
 logger = logging.getLogger("victor.events.ws_bridge")
 
 DEFAULT_HUD_HOST = "127.0.0.1"
 DEFAULT_HUD_PORT = 8765
+DEFAULT_HUD_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
+DEFAULT_AUTH_TIMEOUT_S = 5.0
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_CLIENT_FRAME_BYTES = 64 * 1024
 _MAX_HTTP_HEADER_BYTES = 8 * 1024
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_RATE_CMD_WINDOW_S = 5.0
+_RATE_CMD_MAX = 30
+_RATE_ASK_WINDOW_S = 10.0
+_RATE_ASK_MAX = 6
 
 _OP_CONTINUATION = 0x0
 _OP_TEXT = 0x1
@@ -35,6 +50,10 @@ _OP_BINARY = 0x2
 _OP_CLOSE = 0x8
 _OP_PING = 0x9
 _OP_PONG = 0xA
+
+
+class UnmaskedClientFrameError(ValueError):
+    """Raised when a client-to-server WebSocket frame omits the RFC 6455 MASK bit."""
 
 
 def _resolve_host(host: str | None) -> str:
@@ -85,6 +104,9 @@ def _recv_exact(
     count: int,
     stop_event: threading.Event,
     rx_buf: bytearray | None = None,
+    *,
+    deadline_mono: float | None = None,
+    clock_fn: Callable[[], float] | None = None,
 ) -> bytes | None:
     if count <= 0:
         return b""
@@ -93,12 +115,17 @@ def _recv_exact(
         take = min(count, len(rx_buf))
         buf.extend(rx_buf[:take])
         del rx_buf[:take]
+    now_fn = clock_fn or time.monotonic
     while len(buf) < count:
         if stop_event.is_set():
             return None
+        if deadline_mono is not None and now_fn() >= deadline_mono:
+            raise TimeoutError("WebSocket frame deadline exceeded.")
         try:
             chunk = sock.recv(count - len(buf))
         except socket.timeout:
+            if deadline_mono is not None and now_fn() >= deadline_mono:
+                raise TimeoutError("WebSocket frame deadline exceeded.")
             continue
         except OSError:
             return None
@@ -115,15 +142,44 @@ def _unmask_bytes(data: bytes, mask_key: bytes) -> bytes:
     return bytes(out)
 
 
+def _resolve_allowed_origins(allowed_origins: Sequence[str] | None) -> frozenset[str]:
+    items = list(DEFAULT_HUD_ORIGINS)
+    env_raw = os.environ.get("VICTOR_HUD_ORIGINS", "").strip()
+    if env_raw:
+        items.extend(part.strip() for part in env_raw.split(",") if part.strip())
+    if allowed_origins is not None:
+        items.extend(part.strip() for part in allowed_origins if part and part.strip())
+    return frozenset(item.rstrip("/").lower() for item in items if item.strip())
+
+
+def _resolve_ws_token(auth_token: str | None) -> tuple[str, bool]:
+    if auth_token is not None and auth_token.strip():
+        return auth_token.strip(), False
+    env_token = os.environ.get("VICTOR_WS_TOKEN", "").strip()
+    if env_token:
+        return env_token, False
+    return secrets.token_hex(32), True
+
+
 def read_ws_frame(
     sock: socket.socket,
     stop_event: threading.Event,
     *,
     max_payload_bytes: int = MAX_CLIENT_FRAME_BYTES,
     rx_buf: bytearray | None = None,
+    require_masked: bool = False,
+    deadline_mono: float | None = None,
+    clock_fn: Callable[[], float] | None = None,
 ) -> tuple[bool, int, bytes] | None:
-    """Read and decode a single RFC 6455 frame; raises ValueError if payload exceeds limit."""
-    hdr = _recv_exact(sock, 2, stop_event, rx_buf=rx_buf)
+    """Read and decode a single RFC 6455 frame; raises ValueError on oversize or unmasked client frames."""
+    hdr = _recv_exact(
+        sock,
+        2,
+        stop_event,
+        rx_buf=rx_buf,
+        deadline_mono=deadline_mono,
+        clock_fn=clock_fn,
+    )
     if hdr is None:
         return None
 
@@ -133,13 +189,30 @@ def read_ws_frame(
     masked = bool(b2 & 0x80)
     length = b2 & 0x7F
 
+    if require_masked and not masked:
+        raise UnmaskedClientFrameError("Client-to-server WebSocket frames must be masked (RFC 6455).")
+
     if length == 126:
-        ext = _recv_exact(sock, 2, stop_event, rx_buf=rx_buf)
+        ext = _recv_exact(
+            sock,
+            2,
+            stop_event,
+            rx_buf=rx_buf,
+            deadline_mono=deadline_mono,
+            clock_fn=clock_fn,
+        )
         if ext is None:
             return None
         length = struct.unpack("!H", ext)[0]
     elif length == 127:
-        ext = _recv_exact(sock, 8, stop_event, rx_buf=rx_buf)
+        ext = _recv_exact(
+            sock,
+            8,
+            stop_event,
+            rx_buf=rx_buf,
+            deadline_mono=deadline_mono,
+            clock_fn=clock_fn,
+        )
         if ext is None:
             return None
         length = struct.unpack("!Q", ext)[0]
@@ -149,12 +222,30 @@ def read_ws_frame(
 
     mask_key = b""
     if masked:
-        read_mask = _recv_exact(sock, 4, stop_event, rx_buf=rx_buf)
+        read_mask = _recv_exact(
+            sock,
+            4,
+            stop_event,
+            rx_buf=rx_buf,
+            deadline_mono=deadline_mono,
+            clock_fn=clock_fn,
+        )
         if read_mask is None:
             return None
         mask_key = read_mask
 
-    payload = _recv_exact(sock, length, stop_event, rx_buf=rx_buf) if length > 0 else b""
+    payload = (
+        _recv_exact(
+            sock,
+            length,
+            stop_event,
+            rx_buf=rx_buf,
+            deadline_mono=deadline_mono,
+            clock_fn=clock_fn,
+        )
+        if length > 0
+        else b""
+    )
     if payload is None:
         return None
     if masked and payload:
@@ -211,6 +302,10 @@ class WebSocketEventBridge:
         on_command: Callable[[dict[str, Any]], None] | None = None,
         snapshot_limit: int = 20,
         max_frame_bytes: int = MAX_CLIENT_FRAME_BYTES,
+        auth_token: str | None = None,
+        allowed_origins: Sequence[str] | None = None,
+        auth_timeout_s: float = DEFAULT_AUTH_TIMEOUT_S,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.bus = bus
         self.host = _resolve_host(host)
@@ -219,6 +314,10 @@ class WebSocketEventBridge:
         self.on_command = on_command
         self.snapshot_limit = max(0, int(snapshot_limit))
         self.max_frame_bytes = max(1024, int(max_frame_bytes))
+        self._ws_token, self.auto_generated_token = _resolve_ws_token(auth_token)
+        self._allowed_origins = _resolve_allowed_origins(allowed_origins)
+        self.auth_timeout_s = max(0.2, float(auth_timeout_s))
+        self._clock_fn = clock_fn or time.monotonic
 
         self._lifecycle_lock = threading.Lock()
         self._clients_lock = threading.Lock()
@@ -228,6 +327,11 @@ class WebSocketEventBridge:
         self._server_sock: socket.socket | None = None
         self._stop_event = threading.Event()
         self._running = False
+
+    @property
+    def ws_token(self) -> str:
+        """Return active per-launch WebSocket authentication token."""
+        return self._ws_token
 
     @property
     def port(self) -> int:
@@ -383,6 +487,31 @@ class WebSocketEventBridge:
                 headers[k.strip().lower()] = v.strip()
         return headers, leftover
 
+    def _is_valid_host_header(self, host_header: str) -> bool:
+        cleaned = (host_header or "").strip().lower()
+        if not cleaned:
+            return False
+        port = self._bound_port
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        if port == 80:
+            allowed.update({"127.0.0.1", "localhost", "[::1]"})
+        return cleaned in allowed
+
+    def _is_valid_origin_header(self, origin_header: str) -> bool:
+        cleaned = (origin_header or "").strip().rstrip("/").lower()
+        if not cleaned:
+            return False
+        return cleaned in self._allowed_origins
+
+    def _send_direct_error(self, client: _ClientConnection, message: str, *, source: str = "ws_bridge") -> None:
+        ev = VictorEvent(
+            type=EventType.ERROR,
+            timestamp=utc_now_iso(),
+            seq=0,
+            payload={"source": source, "message": message},
+        )
+        client.send_frame(encode_ws_frame(_OP_TEXT, ev.to_json().encode("utf-8")))
+
     def _handle_client(self, raw_sock: socket.socket, _addr: Any) -> None:
         client: _ClientConnection | None = None
         try:
@@ -392,6 +521,18 @@ class WebSocketEventBridge:
                 raw_sock.close()
                 return
             headers, rx_buf = parsed_hdr
+
+            host_hdr = headers.get("host", "")
+            origin_hdr = headers.get("origin", "")
+            if not self._is_valid_host_header(host_hdr) or not self._is_valid_origin_header(origin_hdr):
+                logger.warning(
+                    "[WebSocketEventBridge] Rejected WS handshake (host=%r, origin=%r)",
+                    host_hdr,
+                    origin_hdr,
+                )
+                raw_sock.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                raw_sock.close()
+                return
 
             ws_key = headers.get("sec-websocket-key", "")
             upgrade = headers.get("upgrade", "").lower()
@@ -411,13 +552,82 @@ class WebSocketEventBridge:
             raw_sock.settimeout(0.25)
 
             client = _ClientConnection(raw_sock)
+
+            # Authenticate first frame within auth_timeout_s before joining clients or sending SNAPSHOT
+            auth_deadline = self._clock_fn() + self.auth_timeout_s
+            authenticated = False
+            while not self._stop_event.is_set() and not authenticated:
+                if self._clock_fn() >= auth_deadline:
+                    logger.warning("[WebSocketEventBridge] Auth timed out; closing client (4001).")
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
+                    return
+                try:
+                    frame = read_ws_frame(
+                        raw_sock,
+                        self._stop_event,
+                        max_payload_bytes=self.max_frame_bytes,
+                        rx_buf=rx_buf,
+                        require_masked=True,
+                        deadline_mono=auth_deadline,
+                        clock_fn=self._clock_fn,
+                    )
+                except TimeoutError:
+                    logger.warning("[WebSocketEventBridge] Auth timed out; closing client (4001).")
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
+                    return
+                except UnmaskedClientFrameError as mask_err:
+                    logger.warning("[WebSocketEventBridge] Closing unmasked client before auth: %s", mask_err)
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1002)))
+                    return
+                except ValueError as size_err:
+                    logger.warning("[WebSocketEventBridge] Closing oversize auth frame: %s", size_err)
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1009)))
+                    return
+
+                if frame is None:
+                    return
+
+                fin, opcode, payload = frame
+                if opcode == _OP_CLOSE:
+                    client.close(send_close_frame=True)
+                    return
+                if opcode == _OP_PING:
+                    client.send_frame(encode_ws_frame(_OP_PONG, payload[:125]))
+                    continue
+                if opcode == _OP_PONG:
+                    continue
+                if opcode != _OP_TEXT or not fin:
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
+                    return
+
+                try:
+                    raw_obj = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
+                    return
+
+                ok_schema, validated_auth, _err = validate_inbound_ws_command(raw_obj)
+                if (
+                    not ok_schema
+                    or validated_auth is None
+                    or validated_auth.get("cmd") != "auth"
+                    or not hmac.compare_digest(str(validated_auth.get("token") or ""), self._ws_token)
+                ):
+                    logger.warning("[WebSocketEventBridge] Unauthorized client frame or bad token; closing (4001).")
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
+                    return
+                authenticated = True
+
+            if not authenticated:
+                return
+
             with self._clients_lock:
                 if self._stop_event.is_set():
                     client.close(send_close_frame=False)
                     return
                 self._clients.append(client)
 
-            # Send initial state/replay snapshot immediately on connect
+            # Send initial state/replay snapshot only after authentication succeeds
             snap = self.bus.get_snapshot(limit=self.snapshot_limit)
             snap_event = VictorEvent(
                 type=EventType.SNAPSHOT,
@@ -429,6 +639,8 @@ class WebSocketEventBridge:
 
             frag_opcode: int | None = None
             frag_buf = bytearray()
+            cmd_times: collections.deque[float] = collections.deque()
+            ask_times: collections.deque[float] = collections.deque()
 
             while not self._stop_event.is_set():
                 try:
@@ -437,7 +649,18 @@ class WebSocketEventBridge:
                         self._stop_event,
                         max_payload_bytes=self.max_frame_bytes,
                         rx_buf=rx_buf,
+                        require_masked=True,
+                        deadline_mono=auth_deadline,
+                        clock_fn=self._clock_fn,
                     )
+                except TimeoutError:
+                    logger.warning("[WebSocketEventBridge] Auth timed out; closing client (4001).")
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
+                    return
+                except UnmaskedClientFrameError as mask_err:
+                    logger.warning("[WebSocketEventBridge] Closing client sending unmasked frame: %s", mask_err)
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1002)))
+                    break
                 except ValueError as size_err:
                     logger.warning("[WebSocketEventBridge] Closing client exceeding frame limit: %s", size_err)
                     client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1009)))
@@ -460,7 +683,7 @@ class WebSocketEventBridge:
                 if opcode in (_OP_TEXT, _OP_BINARY):
                     if fin:
                         if opcode == _OP_TEXT:
-                            self._dispatch_client_text(payload)
+                            self._dispatch_client_text(payload, client=client, cmd_times=cmd_times, ask_times=ask_times)
                     else:
                         frag_opcode = opcode
                         frag_buf = bytearray(payload)
@@ -471,7 +694,9 @@ class WebSocketEventBridge:
                     frag_buf.extend(payload)
                     if fin:
                         if frag_opcode == _OP_TEXT:
-                            self._dispatch_client_text(bytes(frag_buf))
+                            self._dispatch_client_text(
+                                bytes(frag_buf), client=client, cmd_times=cmd_times, ask_times=ask_times
+                            )
                         frag_opcode = None
                         frag_buf.clear()
         except OSError:
@@ -487,16 +712,60 @@ class WebSocketEventBridge:
                 except OSError:
                     pass
 
-    def _dispatch_client_text(self, payload: bytes) -> None:
-        if self.on_command is None:
-            return
+    def _dispatch_client_text(
+        self,
+        payload: bytes,
+        *,
+        client: _ClientConnection | None = None,
+        cmd_times: collections.deque[float] | None = None,
+        ask_times: collections.deque[float] | None = None,
+    ) -> None:
         try:
             decoded = json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            if client is not None:
+                self._send_direct_error(client, "Malformed JSON command frame.")
             return
-        if not isinstance(decoded, dict):
+
+        ok_schema, validated_cmd, err_msg = validate_inbound_ws_command(decoded)
+        if not ok_schema or validated_cmd is None:
+            if client is not None:
+                self._send_direct_error(client, err_msg)
+            return
+
+        if validated_cmd.get("cmd") == "auth":
+            return
+
+        now = self._clock_fn()
+        if cmd_times is not None:
+            while cmd_times and (now - cmd_times[0]) > _RATE_CMD_WINDOW_S:
+                cmd_times.popleft()
+            if len(cmd_times) >= _RATE_CMD_MAX:
+                if client is not None:
+                    self._send_direct_error(
+                        client,
+                        "Command rate limit exceeded; slow down briefly.",
+                        source="ws_rate_limit",
+                    )
+                return
+            cmd_times.append(now)
+
+        if validated_cmd.get("cmd") == "ask" and ask_times is not None:
+            while ask_times and (now - ask_times[0]) > _RATE_ASK_WINDOW_S:
+                ask_times.popleft()
+            if len(ask_times) >= _RATE_ASK_MAX:
+                if client is not None:
+                    self._send_direct_error(
+                        client,
+                        "Ask rate limit exceeded; wait a few seconds before sending another query.",
+                        source="ws_rate_limit",
+                    )
+                return
+            ask_times.append(now)
+
+        if self.on_command is None:
             return
         try:
-            self.on_command(decoded)
+            self.on_command(validated_cmd)
         except Exception as exc:
             logger.warning("[WebSocketEventBridge] Inbound command callback failed: %s", exc, exc_info=True)

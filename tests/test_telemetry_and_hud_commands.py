@@ -50,12 +50,19 @@ def _encode_masked_client_frame(opcode: int, payload: bytes = b"") -> bytes:
     return bytes(header) + masked
 
 
-def _ws_connect(host: str, port: int) -> tuple[socket.socket, bytearray]:
+def _ws_connect(
+    host: str,
+    port: int,
+    *,
+    token: str | None = None,
+    origin: str = "http://127.0.0.1:5173",
+) -> tuple[socket.socket, bytearray]:
     sock = socket.create_connection((host, port), timeout=3.0)
     raw_key = base64.b64encode(os.urandom(16)).decode("ascii")
     req = (
         f"GET / HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
+        f"Origin: {origin}\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {raw_key}\r\n"
@@ -72,6 +79,12 @@ def _ws_connect(host: str, port: int) -> tuple[socket.socket, bytearray]:
     sep = buf.find(b"\r\n\r\n")
     leftover = bytearray(buf[sep + 4 :]) if sep != -1 else bytearray()
     sock.settimeout(0.25)
+    if token is not None:
+        sock.sendall(
+            _encode_masked_client_frame(
+                0x1, json.dumps({"cmd": "auth", "token": token}).encode("utf-8")
+            )
+        )
     return sock, leftover
 
 
@@ -356,7 +369,7 @@ class TestHudBridgeBidirectionalCommands(unittest.TestCase):
         sock = None
         try:
             self.assertTrue(sampler.started)
-            sock, buf = _ws_connect("127.0.0.1", ctrl.bridge.port)
+            sock, buf = _ws_connect("127.0.0.1", ctrl.bridge.port, token=ctrl.bridge.ws_token)
             snap = _read_ws_with_timeout(sock, buf)
             self.assertEqual(snap["type"], "SNAPSHOT")  # type: ignore[index]
 
@@ -483,7 +496,7 @@ class TestHudBridgeBidirectionalCommands(unittest.TestCase):
         ctrl.start()
         sock = None
         try:
-            sock, buf = _ws_connect("127.0.0.1", ctrl.bridge.port)
+            sock, buf = _ws_connect("127.0.0.1", ctrl.bridge.port, token=ctrl.bridge.ws_token)
             snap = _read_ws_with_timeout(sock, buf)
             self.assertEqual(snap["type"], "SNAPSHOT")  # type: ignore[index]
 
@@ -529,20 +542,22 @@ class TestHudBridgeBidirectionalCommands(unittest.TestCase):
             self.assertTrue(sys_backend.is_muted)
             self.assertTrue(any(x["type"] == "telemetry_updated" for x in evs))
 
-            # 4. unconfirmed lock is rejected cleanly; confirmed lock executes
+            # 4. quick_action lock (even with confirmed=true) issues confirm_required without locking;
+            # confirm_action with server action_id executes lock.
             sock.sendall(
                 _encode_masked_client_frame(
-                    0x1, json.dumps({"cmd": "quick_action", "action": "lock"}).encode("utf-8")
+                    0x1, json.dumps({"cmd": "quick_action", "action": "lock", "confirmed": True}).encode("utf-8")
                 )
             )
-            err_ev = _read_ws_with_timeout(sock, buf)
-            self.assertIsNotNone(err_ev)
-            self.assertEqual(err_ev["type"], "ERROR")  # type: ignore[index]
+            evs = _drain_until(lambda xs: any(x["type"] == "confirm_required" for x in xs))
+            confirm_ev = next(x for x in evs if x["type"] == "confirm_required")
+            action_id = confirm_ev["payload"]["action_id"]
+            self.assertEqual(confirm_ev["payload"]["action"], "lock")
             self.assertEqual(sys_backend.lock_calls, 0)
 
             sock.sendall(
                 _encode_masked_client_frame(
-                    0x1, json.dumps({"cmd": "quick_action", "action": "lock", "confirmed": True}).encode("utf-8")
+                    0x1, json.dumps({"cmd": "confirm_action", "action_id": action_id}).encode("utf-8")
                 )
             )
             evs = _drain_until(lambda xs: any(x["type"] == "SYSTEM_NOTICE" for x in xs))

@@ -269,7 +269,14 @@ class HudMemoryBridgeTests(unittest.TestCase):
         dispatcher = ReflexDispatcher(memory_store=store)
         lock = threading.Lock()
         received: list[EventType] = []
-        bus.subscribe(lambda ev: received.append(ev.type))
+        confirm_payloads: list[dict[str, Any]] = []
+
+        def _on_ev(ev: Any) -> None:
+            received.append(ev.type)
+            if ev.type == EventType.CONFIRM_REQUIRED:
+                confirm_payloads.append(dict(ev.payload))
+
+        bus.subscribe(_on_ev)
 
         ctrl = _HudBridgeController(
             bus=bus,
@@ -317,6 +324,20 @@ class HudMemoryBridgeTests(unittest.TestCase):
             ctrl.handle_command({"cmd": "task_toggle", "id": tasks[0]["id"]})
             ctrl.handle_command({"cmd": "memory_delete", "id": fact_id})
             ctrl.handle_command({"cmd": "task_delete", "id": tasks[0]["id"]})
+
+            deadline = time.perf_counter() + 2.0
+            while time.perf_counter() < deadline:
+                if len(confirm_payloads) >= 2:
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(len(confirm_payloads), 2)
+            # Still intact before server-issued action_id confirmation!
+            self.assertEqual(len(store.list_facts()), 1)
+            self.assertEqual(len(store.list_tasks()), 1)
+
+            for cp in confirm_payloads:
+                ctrl.handle_command({"cmd": "confirm_action", "action_id": cp["action_id"]})
 
             deadline = time.perf_counter() + 2.0
             while time.perf_counter() < deadline:

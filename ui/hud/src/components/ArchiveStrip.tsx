@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useState } from "react";
 import {
   AssistantState,
   FeedEntry,
@@ -82,12 +82,7 @@ export function ArchiveDrawer({
   onTaskDelete,
 }: ArchiveDrawerProps) {
   const [memoryQuery, setMemoryQuery] = useState("");
-  const [confirmClearMemory, setConfirmClearMemory] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState("");
-
-  useEffect(() => {
-    setConfirmClearMemory(false);
-  }, [activeTab]);
 
   if (!activeTab) return null;
 
@@ -186,35 +181,13 @@ export function ArchiveDrawer({
               placeholder="Filter facts..."
             />
             {memoryFacts.length > 0 && (
-              confirmClearMemory ? (
-                <div className="archive-row-actions">
-                  <button
-                    type="button"
-                    className="micro-action-btn archive-danger-btn"
-                    onClick={() => {
-                      onMemoryClear();
-                      setConfirmClearMemory(false);
-                    }}
-                  >
-                    Confirm clear
-                  </button>
-                  <button
-                    type="button"
-                    className="micro-action-btn"
-                    onClick={() => setConfirmClearMemory(false)}
-                  >
-                    Cancel
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="micro-action-btn"
-                  onClick={() => setConfirmClearMemory(true)}
-                >
-                  Clear all
-                </button>
-              )
+              <button
+                type="button"
+                className="micro-action-btn"
+                onClick={onMemoryClear}
+              >
+                Clear all
+              </button>
             )}
           </div>
 

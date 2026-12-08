@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable
 
 from core.llm.tools import ALLOWLISTED_TOOL_SCHEMAS, AllowlistedToolExecutor
+from core.reflex.confirmation import PendingConfirmation, PendingConfirmationStore
 from core.reflex.contracts import ReflexResult
 from core.reflex.math_eval import SafeMathEvaluator
 from core.reflex.system_reflex import SystemReflexHandler
@@ -101,6 +102,8 @@ class ReflexDispatcher:
         on_tasks_change: Callable[[], None] | None = None,
         media_reader: Any | None = None,
         live_context_fn: Callable[[], str] | None = None,
+        confirmation_store: PendingConfirmationStore | None = None,
+        on_store_confirm: Callable[[PendingConfirmation], Any] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -114,6 +117,11 @@ class ReflexDispatcher:
         self.on_tasks_change = on_tasks_change
         self.media_reader = media_reader
         self.live_context_fn = live_context_fn
+        self.confirmation_store = confirmation_store or PendingConfirmationStore(
+            ttl_s=confirmation_ttl_s,
+            clock_fn=self._clock,
+        )
+        self.on_store_confirm = on_store_confirm
         self._default_media_reader: Any | None = None
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
@@ -138,12 +146,12 @@ class ReflexDispatcher:
     @property
     def has_pending_confirmation(self) -> bool:
         """Return True if an unexpired destructive action awaits user confirmation."""
-        if self._pending_close is None:
-            return False
-        if self._clock() > self._pending_close.expires_at_mono:
-            self._pending_close = None
-            return False
-        return True
+        if self._pending_close is not None:
+            if self._clock() > self._pending_close.expires_at_mono:
+                self._pending_close = None
+            else:
+                return True
+        return self.confirmation_store.has_pending()
 
     @property
     def has_pending_disambiguation(self) -> bool:
@@ -266,6 +274,7 @@ class ReflexDispatcher:
                 "model": llm_resp.model,
                 "used_fallback": llm_resp.used_fallback,
                 "llm_latency_ms": llm_resp.latency_ms,
+                "web_tainted": bool(getattr(llm_resp, "web_tainted", False)),
             }
             if tool_results:
                 data["tool_results"] = list(tool_results)
@@ -313,27 +322,40 @@ class ReflexDispatcher:
                 )
             return res
 
-        # Handle confirmation responses against active pending close
+        # Handle confirmation responses against active pending close or shared store
         if intent == "confirm.yes":
             self._pending_disambiguation = None
-            if not self.has_pending_confirmation or self._pending_close is None:
-                return ReflexResult(
-                    handled=False,
-                    intent=intent,
-                    response_text="There is no pending action to confirm.",
-                )
-            pending = self._pending_close
-            self._pending_close = None
-            return self.window_handler.execute_confirmed_close(pending.hwnd, pending.title)
+            if self._pending_close is not None:
+                if self._clock() <= self._pending_close.expires_at_mono:
+                    pending = self._pending_close
+                    self._pending_close = None
+                    return self.window_handler.execute_confirmed_close(pending.hwnd, pending.title)
+                self._pending_close = None
+            pending_action = self.confirmation_store.consume_latest()
+            if pending_action is not None:
+                return self._execute_pending_store_action(pending_action)
+            return ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text="There is no pending action to confirm.",
+            )
 
         if intent == "confirm.no":
-            if self.has_pending_confirmation and self._pending_close is not None:
+            if self._pending_close is not None and self._clock() <= self._pending_close.expires_at_mono:
                 title = self._pending_close.title
                 self.clear_pending_confirmation()
                 return ReflexResult(
                     handled=True,
                     intent=intent,
                     response_text=f"Cancelled closing '{title}'.",
+                )
+            pending_action = self.confirmation_store.consume_latest()
+            if pending_action is not None:
+                self.clear_pending_confirmation()
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=f"Cancelled {pending_action.summary.lower()}.",
                 )
             if self.has_pending_disambiguation:
                 self.clear_pending_confirmation()
@@ -526,12 +548,18 @@ class ReflexDispatcher:
                 )
             ]
             chosen = list(reversed(filtered[:2]))
+            has_web_source = any(
+                str(t.get("source") or "").lower() == "web"
+                for t in (chosen or turns)
+            )
+            if has_web_source and self.llm is not None and hasattr(self.llm, "mark_history_tainted"):
+                self.llm.mark_history_tainted(True)
             if not chosen:
                 return ReflexResult(
                     handled=True,
                     intent=intent,
                     response_text="We haven't saved any earlier turns in this session yet — what would you like to start on?",
-                    data={"turns": []},
+                    data={"turns": [], "web_tainted": has_web_source},
                 )
 
             def _clip(text: str, limit: int = 130) -> str:
@@ -553,7 +581,7 @@ class ReflexDispatcher:
                 handled=True,
                 intent=intent,
                 response_text=msg,
-                data={"turns": chosen},
+                data={"turns": chosen, "web_tainted": has_web_source},
             )
 
         return ReflexResult(
@@ -706,4 +734,78 @@ class ReflexDispatcher:
                 "source_app": str(session.get("source_app") or ""),
                 "source_app_name": clean_app,
             },
+        )
+
+    def _execute_pending_store_action(self, pending: PendingConfirmation) -> ReflexResult:
+        if self.on_store_confirm is not None:
+            res = self.on_store_confirm(pending)
+            if isinstance(res, ReflexResult):
+                return res
+            if isinstance(res, dict):
+                return ReflexResult(
+                    handled=bool(res.get("handled", True)),
+                    intent="confirm.yes",
+                    response_text=str(res.get("response_text") or f"Confirmed {pending.summary}."),
+                    data=res,
+                    error=res.get("error"),
+                )
+
+        action = pending.action
+        payload = pending.payload or {}
+        if action == "lock":
+            res = self.system_handler.lock()
+            return ReflexResult(
+                handled=res.handled,
+                intent="confirm.yes",
+                response_text=res.response_text,
+                data={**res.data, "action": "lock", "action_id": pending.action_id},
+                error=res.error,
+            )
+        if action == "memory_clear":
+            deleted = 0
+            if self.memory_store is not None:
+                deleted = int(self.memory_store.clear_facts())
+                if self.on_memory_change is not None:
+                    self.on_memory_change()
+            return ReflexResult(
+                handled=True,
+                intent="confirm.yes",
+                response_text=f"Cleared {deleted} saved memory fact(s).",
+                data={"action": "memory_clear", "deleted": deleted, "action_id": pending.action_id},
+            )
+        if action == "memory_delete":
+            deleted = 0
+            raw_id = payload.get("id")
+            raw_query = str(payload.get("query") or "").strip()
+            if self.memory_store is not None:
+                if raw_id is not None and not isinstance(raw_id, bool):
+                    deleted = 1 if self.memory_store.delete_fact(int(raw_id)) else 0
+                elif raw_query:
+                    deleted = int(self.memory_store.forget_facts(raw_query))
+                if self.on_memory_change is not None:
+                    self.on_memory_change()
+            return ReflexResult(
+                handled=deleted > 0,
+                intent="confirm.yes",
+                response_text=f"Deleted {deleted} saved memory fact(s).",
+                data={"action": "memory_delete", "deleted": deleted, "action_id": pending.action_id},
+            )
+        if action == "task_delete":
+            task_id = int(payload.get("id", payload.get("task_id", 0)))
+            deleted = False
+            if self.memory_store is not None and task_id > 0:
+                deleted = bool(self.memory_store.delete_task(task_id))
+                if self.on_tasks_change is not None:
+                    self.on_tasks_change()
+            return ReflexResult(
+                handled=deleted,
+                intent="confirm.yes",
+                response_text="Deleted scheduled task." if deleted else "Task not found.",
+                data={"action": "task_delete", "task_id": task_id, "deleted": deleted, "action_id": pending.action_id},
+            )
+        return ReflexResult(
+            handled=False,
+            intent="confirm.yes",
+            response_text=f"Unsupported pending action: {action}.",
+            error=f"Unsupported pending action: {action}",
         )

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import re
 from typing import Any
 
 DEFAULT_VOICE_SYSTEM_PROMPT = (
@@ -175,3 +176,23 @@ class LLMResponse:
     error: str | None = None
     tool_calls: tuple[LLMToolCall, ...] = ()
     tool_results: tuple[dict[str, Any], ...] = ()
+    web_tainted: bool = False
+
+
+_CODING_REQUEST_RE = re.compile(
+    r"(?:\b(?:write|create|build|implement|generate|code|refactor|debug(?:ging)?|fix|program|solve)\b"
+    r".*\b(?:code|script|class|function|method|algorithm|limiter|rate\s*limiter|api|module|program|"
+    r"python|javascript|typescript|java|c\+\+|c#|rust|golang|sql|regex|bug|error|traceback|crash)\b"
+    r"|\b(?:python|javascript|typescript|java|c\+\+|rust|golang)\b.*\b(?:code|script|class|function|method|program|bug|error)\b"
+    r"|\b(?:stack\s+trace|traceback|syntax\s+error|code\s+review|refactor|debug(?:ging)?|unit\s*tests?)\b"
+    r"|\bclass\s+\w+|\bdef\s+\w+|```)",
+    re.IGNORECASE,
+)
+
+
+def is_coding_query(prompt_text: str) -> bool:
+    """Return True when the prompt asks to write, implement, refactor, or debug code/classes/functions."""
+    q = " ".join((prompt_text or "").split())
+    if not q:
+        return False
+    return bool(_CODING_REQUEST_RE.search(q))

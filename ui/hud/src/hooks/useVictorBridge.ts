@@ -5,6 +5,7 @@ import {
   HandLandmarksState,
   MediaSessionSnapshot,
   MemoryFact,
+  PendingConfirmationState,
   PersistedTurn,
   TaskFlowState,
   TaskItem,
@@ -90,6 +91,7 @@ export interface VictorBridgeHook {
   tasks: TaskItem[];
   persistedTurns: PersistedTurn[];
   taskFlow: TaskFlowState | null;
+  pendingConfirmation: PendingConfirmationState | null;
   seq: number;
   wsUrl: string;
   dismissNotice: (id: string) => void;
@@ -105,6 +107,8 @@ export interface VictorBridgeHook {
   sendOpenApp: (app: string) => boolean;
   sendMediaControl: (action: "play_pause" | "next" | "prev") => boolean;
   sendQuickLock: () => boolean;
+  sendConfirmAction: (actionId: string) => boolean;
+  sendCancelAction: (actionId?: string) => boolean;
   sendSetVision: (enabled: boolean, showFeed?: boolean) => boolean;
   sendSetVisionFeed: (enabled: boolean) => boolean;
   sendSyncArchive: () => boolean;
@@ -115,10 +119,44 @@ export interface VictorBridgeHook {
   sendTaskDelete: (id: number) => boolean;
 }
 
+let cachedBridgeToken = "";
+
+function extractAndStripHashToken(): string {
+  if (typeof window === "undefined") return cachedBridgeToken;
+  const rawHash = window.location.hash || "";
+  if (rawHash) {
+    const cleaned = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+    const hashParams = new URLSearchParams(cleaned);
+    const tok = hashParams.get("token");
+    if (tok && tok.trim()) {
+      cachedBridgeToken = tok.trim();
+      hashParams.delete("token");
+      const remaining = hashParams.toString();
+      const nextUrl =
+        window.location.pathname +
+        window.location.search +
+        (remaining ? `#${remaining}` : "");
+      try {
+        window.history.replaceState(null, "", nextUrl);
+      } catch {
+        // Ignore history API errors in restricted contexts
+      }
+      return cachedBridgeToken;
+    }
+  }
+  const queryParams = new URLSearchParams(window.location.search);
+  const queryTok = queryParams.get("token");
+  if (queryTok && queryTok.trim()) {
+    cachedBridgeToken = queryTok.trim();
+  }
+  return cachedBridgeToken;
+}
+
 export function useVictorBridge(): VictorBridgeHook {
   const params = new URLSearchParams(window.location.search);
   const port = params.get("port") || "8765";
   const wsUrl = `ws://127.0.0.1:${port}`;
+  const tokenRef = useRef<string>(extractAndStripHashToken());
 
   const [connected, setConnected] = useState(false);
   const [assistantState, setAssistantState] = useState<AssistantState>("IDLE");
@@ -141,11 +179,13 @@ export function useVictorBridge(): VictorBridgeHook {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [persistedTurns, setPersistedTurns] = useState<PersistedTurn[]>([]);
   const [taskFlow, setTaskFlow] = useState<TaskFlowState | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmationState | null>(null);
   const [seq, setSeq] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const taskClearTimerRef = useRef<number | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef(false);
 
   const clearTaskTimer = useCallback(() => {
@@ -586,7 +626,33 @@ export function useVictorBridge(): VictorBridgeHook {
       return;
     }
 
+    if (ev.type === "confirm_required" && !fromSnapshot) {
+      const actionId = typeof p.action_id === "string" ? p.action_id.trim() : "";
+      const action = typeof p.action === "string" ? p.action.trim() : "";
+      const summary = typeof p.summary === "string" ? p.summary.trim() : `Confirm ${action}`;
+      const expiresInS = asNullableNumber(p.expires_in_s) ?? 30;
+      if (actionId) {
+        if (confirmTimerRef.current !== null) {
+          window.clearTimeout(confirmTimerRef.current);
+        }
+        setPendingConfirmation({
+          action_id: actionId,
+          action,
+          summary,
+          expires_in_s: expiresInS,
+        });
+        confirmTimerRef.current = window.setTimeout(() => {
+          setPendingConfirmation((prev) => (prev?.action_id === actionId ? null : prev));
+          confirmTimerRef.current = null;
+        }, Math.max(1000, expiresInS * 1000));
+      }
+      return;
+    }
+
     if (ev.type === "SYSTEM_NOTICE" && !fromSnapshot) {
+      if (p.cancelled === true) {
+        setPendingConfirmation(null);
+      }
       const msg = typeof p.message === "string" ? p.message : "";
       if (!msg) return;
       const entry: FeedEntry = {
@@ -655,6 +721,14 @@ export function useVictorBridge(): VictorBridgeHook {
 
       ws.addEventListener("open", () => {
         if (unmountedRef.current) return;
+        const authToken = tokenRef.current || extractAndStripHashToken();
+        if (authToken) {
+          try {
+            ws.send(JSON.stringify({ cmd: "auth", token: authToken }));
+          } catch {
+            // Ignore auth send failure if socket closed immediately
+          }
+        }
         setConnected(true);
         setStateReason("Bridge online");
         try {
@@ -681,6 +755,7 @@ export function useVictorBridge(): VictorBridgeHook {
         setVisionState(INITIAL_VISION_STATE);
         setHandLandmarks(INITIAL_HAND_LANDMARKS);
         setMicLevel(0);
+        setPendingConfirmation(null);
         reconnectTimerRef.current = window.setTimeout(connect, 1500);
       });
 
@@ -698,6 +773,9 @@ export function useVictorBridge(): VictorBridgeHook {
       unmountedRef.current = true;
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
+      }
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
       }
       if (wsRef.current) {
         try {
@@ -803,8 +881,29 @@ export function useVictorBridge(): VictorBridgeHook {
   );
 
   const sendQuickLock = useCallback((): boolean => {
-    return sendPayload({ cmd: "quick_action", action: "lock", confirmed: true });
+    return sendPayload({ cmd: "quick_action", action: "lock" });
   }, [sendPayload]);
+
+  const sendConfirmAction = useCallback(
+    (actionId: string): boolean => {
+      const cleanId = actionId.trim();
+      if (!cleanId) return false;
+      setPendingConfirmation((prev) => (prev?.action_id === cleanId ? null : prev));
+      return sendPayload({ cmd: "confirm_action", action_id: cleanId });
+    },
+    [sendPayload],
+  );
+
+  const sendCancelAction = useCallback(
+    (actionId?: string): boolean => {
+      const targetId = (actionId ?? pendingConfirmation?.action_id ?? "").trim();
+      setPendingConfirmation(null);
+      return sendPayload(
+        targetId ? { cmd: "cancel_action", action_id: targetId } : { cmd: "cancel_action" },
+      );
+    },
+    [sendPayload, pendingConfirmation],
+  );
 
   const sendSetVision = useCallback(
     (enabled: boolean, showFeed?: boolean): boolean => {
@@ -892,6 +991,7 @@ export function useVictorBridge(): VictorBridgeHook {
     tasks,
     persistedTurns,
     taskFlow,
+    pendingConfirmation,
     seq,
     wsUrl,
     dismissNotice,
@@ -907,6 +1007,8 @@ export function useVictorBridge(): VictorBridgeHook {
     sendOpenApp,
     sendMediaControl,
     sendQuickLock,
+    sendConfirmAction,
+    sendCancelAction,
     sendSetVision,
     sendSetVisionFeed,
     sendSyncArchive,

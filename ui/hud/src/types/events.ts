@@ -41,9 +41,17 @@ export type EventType =
   | "TASKS_UPDATED"
   | "HISTORY_UPDATED"
   | "VOICE_STATE"
+  | "confirm_required"
   | "audio_level"
   | "ERROR"
   | "telemetry_updated";
+
+export interface PendingConfirmationState {
+  action_id: string;
+  action: string;
+  summary: string;
+  expires_in_s: number;
+}
 
 export interface VictorEvent {
   type: EventType;

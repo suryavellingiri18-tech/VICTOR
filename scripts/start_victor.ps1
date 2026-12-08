@@ -30,6 +30,11 @@ if ($Vision) {
 
 $backendProc = $null
 $frontendProc = $null
+$prevWsToken = $env:VICTOR_WS_TOKEN
+$tokenBytes = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($tokenBytes)
+$WsToken = -join ($tokenBytes | ForEach-Object { $_.ToString("x2") })
+$env:VICTOR_WS_TOKEN = $WsToken
 
 try {
     Write-Host "[VICTOR] Starting HUD backend on ws://127.0.0.1:$WsPort ..." -ForegroundColor Cyan
@@ -38,7 +43,7 @@ try {
     Write-Host "[VICTOR] Starting HUD Vite dev server on http://127.0.0.1:$HudPort ..." -ForegroundColor Cyan
     $frontendProc = Start-Process -FilePath "npm.cmd" -ArgumentList @("run", "dev", "--", "--host", "127.0.0.1", "--port", "$HudPort", "--strictPort") -WorkingDirectory $HudDir -PassThru -NoNewWindow
 
-    $hudUrl = "http://127.0.0.1:$HudPort/?port=$WsPort"
+    $hudUrl = "http://127.0.0.1:$HudPort/?port=$WsPort#token=$WsToken"
     $ready = $false
     for ($i = 0; $i -lt 40; $i++) {
         if ($frontendProc.HasExited) {
@@ -71,6 +76,7 @@ try {
         Start-Sleep -Milliseconds 500
     }
 } finally {
+    $env:VICTOR_WS_TOKEN = $prevWsToken
     Write-Host "`n[VICTOR] Shutting down HUD processes cleanly..." -ForegroundColor Yellow
     if ($frontendProc -and -not $frontendProc.HasExited) {
         taskkill /PID $frontendProc.Id /T /F 2>$null | Out-Null

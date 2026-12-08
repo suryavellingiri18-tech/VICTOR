@@ -59,13 +59,21 @@ def _encode_masked_client_frame(opcode: int, payload: bytes = b"") -> bytes:
     return bytes(header) + masked
 
 
-def _ws_connect(host: str, port: int) -> tuple[socket.socket, str, bytearray]:
+def _ws_connect(
+    host: str,
+    port: int,
+    *,
+    origin: str | None = "http://127.0.0.1:5173",
+    token: str | None = None,
+) -> tuple[socket.socket, str, bytearray]:
     """Open a raw TCP socket, perform RFC 6455 upgrade handshake, and keep leftover bytes."""
     sock = socket.create_connection((host, port), timeout=3.0)
     raw_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    origin_hdr = f"Origin: {origin}\r\n" if origin is not None else ""
     req = (
         f"GET / HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
+        f"{origin_hdr}"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {raw_key}\r\n"
@@ -87,6 +95,8 @@ def _ws_connect(host: str, port: int) -> tuple[socket.socket, str, bytearray]:
         head = buf[:sep_idx].decode("ascii", errors="replace")
         leftover = bytearray(buf[sep_idx + 4 :])
     sock.settimeout(0.25)
+    if token is not None and "101 Switching Protocols" in head:
+        sock.sendall(_encode_masked_client_frame(0x1, json.dumps({"cmd": "auth", "token": token}).encode("utf-8")))
     return sock, head, leftover
 
 
@@ -222,8 +232,8 @@ class TestWebSocketEventBridgeLoopback(unittest.TestCase):
             self.assertTrue(bridge.is_running)
             self.assertGreater(bridge.port, 0)
 
-            sock1, head1, buf1 = _ws_connect("127.0.0.1", bridge.port)
-            sock2, head2, buf2 = _ws_connect("127.0.0.1", bridge.port)
+            sock1, head1, buf1 = _ws_connect("127.0.0.1", bridge.port, token=bridge.ws_token)
+            sock2, head2, buf2 = _ws_connect("127.0.0.1", bridge.port, token=bridge.ws_token)
             self.assertIn("101 Switching Protocols", head1)
             self.assertIn("101 Switching Protocols", head2)
 
@@ -285,7 +295,7 @@ class TestWebSocketEventBridgeLoopback(unittest.TestCase):
         bridge.start()
         sock = None
         try:
-            sock, _head, buf = _ws_connect("127.0.0.1", bridge.port)
+            sock, _head, buf = _ws_connect("127.0.0.1", bridge.port, token=bridge.ws_token)
             _ = _read_ws_with_timeout(sock, buf)  # Drain snapshot
 
             # Send masked frame header declaring 65 KB (> 64 KB cap)

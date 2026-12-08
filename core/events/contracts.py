@@ -39,6 +39,7 @@ class EventType(str, Enum):
     TASKS_UPDATED = "TASKS_UPDATED"
     HISTORY_UPDATED = "HISTORY_UPDATED"
     VOICE_STATE = "VOICE_STATE"
+    CONFIRM_REQUIRED = "confirm_required"
     AUDIO_LEVEL = "audio_level"
     ERROR = "ERROR"
     TELEMETRY_UPDATED = "telemetry_updated"
@@ -72,3 +73,158 @@ class VictorEvent:
     def to_json(self) -> str:
         """Serialize event envelope to compact UTF-8 JSON."""
         return json.dumps(self.to_dict(), ensure_ascii=False)
+
+
+ALLOWED_WS_COMMANDS = frozenset(
+    {
+        "auth",
+        "ask",
+        "stop_tts",
+        "listen_once",
+        "cancel_listen",
+        "set_voice_output",
+        "set_volume",
+        "set_mute",
+        "set_vision",
+        "set_vision_feed",
+        "open_app",
+        "media_control",
+        "quick_action",
+        "confirm_action",
+        "cancel_action",
+        "sync_archive",
+        "memory_delete",
+        "memory_clear",
+        "task_add",
+        "task_toggle",
+        "task_delete",
+    }
+)
+
+
+def validate_inbound_ws_command(payload: Any) -> tuple[bool, dict[str, Any] | None, str]:
+    """Validate and normalize an inbound JSON WebSocket command payload."""
+    if not isinstance(payload, dict):
+        return False, None, "Command payload must be a JSON object."
+
+    raw_cmd = payload.get("cmd")
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        return False, None, "Missing non-empty string 'cmd'."
+
+    cmd = raw_cmd.strip().lower()
+    if cmd not in ALLOWED_WS_COMMANDS:
+        return False, None, f"Unsupported command '{cmd}'."
+
+    if cmd == "auth":
+        token = payload.get("token")
+        if not isinstance(token, str) or not token.strip() or len(token) > 256:
+            return False, None, "auth requires non-empty string 'token'."
+        return True, {"cmd": "auth", "token": token.strip()}, ""
+
+    if cmd == "ask":
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False, None, "ask requires non-empty string 'text'."
+        clean = text.strip()
+        if len(clean) > 2000:
+            return False, None, "ask 'text' exceeds 2000 character limit."
+        return True, {"cmd": "ask", "text": clean}, ""
+
+    if cmd in {"stop_tts", "listen_once", "cancel_listen", "sync_archive", "memory_clear"}:
+        return True, {"cmd": cmd}, ""
+
+    if cmd == "set_voice_output":
+        enabled = payload.get("enabled", True)
+        if not isinstance(enabled, bool):
+            return False, None, "set_voice_output 'enabled' must be a boolean."
+        return True, {"cmd": cmd, "enabled": enabled}, ""
+
+    if cmd == "set_volume":
+        raw_level = payload.get("level")
+        if isinstance(raw_level, bool) or not isinstance(raw_level, int):
+            return False, None, "set_volume requires integer 'level' 0-100."
+        level = max(0, min(100, raw_level))
+        return True, {"cmd": cmd, "level": level}, ""
+
+    if cmd == "set_mute":
+        mute = payload.get("mute", True)
+        if not isinstance(mute, bool):
+            return False, None, "set_mute 'mute' must be a boolean."
+        return True, {"cmd": cmd, "mute": mute}, ""
+
+    if cmd == "set_vision":
+        enabled = payload.get("enabled", False)
+        if not isinstance(enabled, bool):
+            return False, None, "set_vision 'enabled' must be a boolean."
+        out: dict[str, Any] = {"cmd": cmd, "enabled": enabled}
+        if "show_feed" in payload and payload["show_feed"] is not None:
+            if not isinstance(payload["show_feed"], bool):
+                return False, None, "set_vision 'show_feed' must be a boolean."
+            out["show_feed"] = payload["show_feed"]
+        return True, out, ""
+
+    if cmd == "set_vision_feed":
+        enabled = payload.get("enabled", True)
+        if not isinstance(enabled, bool):
+            return False, None, "set_vision_feed 'enabled' must be a boolean."
+        return True, {"cmd": cmd, "enabled": enabled}, ""
+
+    if cmd == "open_app":
+        app = payload.get("app")
+        if not isinstance(app, str) or not app.strip() or len(app.strip()) > 80:
+            return False, None, "open_app requires non-empty string 'app'."
+        return True, {"cmd": cmd, "app": app.strip()}, ""
+
+    if cmd == "media_control":
+        action = payload.get("action")
+        if not isinstance(action, str) or action.strip().lower() not in {"play_pause", "next", "prev"}:
+            return False, None, "media_control requires 'play_pause', 'next', or 'prev'."
+        return True, {"cmd": cmd, "action": action.strip().lower()}, ""
+
+    if cmd == "quick_action":
+        action = payload.get("action")
+        if not isinstance(action, str) or action.strip().lower() != "lock":
+            return False, None, "quick_action only supports action='lock'."
+        # Intentionally discard any client-supplied 'confirmed' flag; server enforces confirmation.
+        return True, {"cmd": cmd, "action": "lock"}, ""
+
+    if cmd == "confirm_action":
+        action_id = payload.get("action_id")
+        if not isinstance(action_id, str) or not action_id.strip() or len(action_id.strip()) > 128:
+            return False, None, "confirm_action requires non-empty string 'action_id'."
+        return True, {"cmd": cmd, "action_id": action_id.strip()}, ""
+
+    if cmd == "cancel_action":
+        raw_id = payload.get("action_id")
+        if raw_id is not None and (not isinstance(raw_id, str) or len(raw_id.strip()) > 128):
+            return False, None, "cancel_action 'action_id' must be a string."
+        clean_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        return True, {"cmd": cmd, **({"action_id": clean_id} if clean_id else {})}, ""
+
+    if cmd == "memory_delete":
+        raw_id = payload.get("id")
+        raw_query = payload.get("query")
+        if raw_id is not None:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                return False, None, "memory_delete 'id' must be an integer."
+            return True, {"cmd": cmd, "id": raw_id}, ""
+        if isinstance(raw_query, str) and raw_query.strip() and len(raw_query.strip()) <= 120:
+            return True, {"cmd": cmd, "query": raw_query.strip()}, ""
+        return False, None, "memory_delete requires integer 'id' or non-empty string 'query'."
+
+    if cmd == "task_add":
+        title = payload.get("title")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
+            return False, None, "task_add requires non-empty string 'title'."
+        due_hint = payload.get("due_hint", "")
+        if not isinstance(due_hint, str) or len(due_hint.strip()) > 80:
+            return False, None, "task_add 'due_hint' must be a string."
+        return True, {"cmd": cmd, "title": title.strip(), "due_hint": due_hint.strip()}, ""
+
+    if cmd in {"task_toggle", "task_delete"}:
+        raw_id = payload.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+            return False, None, f"{cmd} requires integer 'id'."
+        return True, {"cmd": cmd, "id": raw_id}, ""
+
+    return False, None, f"Unsupported command '{cmd}'."

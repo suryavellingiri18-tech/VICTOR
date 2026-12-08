@@ -16,7 +16,6 @@ from typing import Any, Callable
 
 import numpy as np
 
-from core.assistant import sanitize_for_tts
 from core.audio.capture import MicrophoneCapture
 from core.audio.contracts import TTSConfig, VADConfig, VADState
 from core.audio.segmenter import AudioSegmenter
@@ -226,6 +225,8 @@ class HudVoiceSession:
         """Speak assistant reply via Kokoro/SAPI when voice output is enabled."""
         if self._closed or not self.voice_output_enabled:
             return
+        from core.assistant import sanitize_for_tts
+
         spoken = sanitize_for_tts(text)
         if not spoken:
             return

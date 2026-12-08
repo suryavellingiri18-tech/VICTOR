@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { ThemeMode } from "../types/events";
 import { CometDialLauncher } from "./CometDialLauncher";
 import { GlassIconItem, GlassIcons } from "./GlassIcons";
@@ -34,23 +34,21 @@ export function QuickActionsDock({
   onQuickLock,
   onSfx,
 }: QuickActionsDockProps) {
-  const [confirmLock, setConfirmLock] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!radialOpen && !confirmLock) return;
+    if (!radialOpen) return;
 
     const onPointerDown = (e: MouseEvent) => {
       if (!wrapRef.current) return;
       if (!wrapRef.current.contains(e.target as Node)) {
         onCloseRadial();
-        setConfirmLock(false);
       }
     };
 
     document.addEventListener("mousedown", onPointerDown);
     return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [radialOpen, confirmLock, onCloseRadial]);
+  }, [radialOpen, onCloseRadial]);
 
   const handleCloseDial = (restoreFocus = false) => {
     onCloseRadial();
@@ -72,10 +70,9 @@ export function QuickActionsDock({
       label: "Lock",
       title: "Lock workstation (requires confirmation)",
       disabled: !connected,
-      crimson: confirmLock,
       onClick: () => {
         onSfx?.("tap");
-        setConfirmLock(true);
+        onQuickLock();
       },
       icon: (
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
@@ -151,32 +148,6 @@ export function QuickActionsDock({
           <span className="tile-kicker">Quick actions</span>
         </div>
 
-      {confirmLock ? (
-        <div className="lock-confirm-bar">
-          <span className="lock-confirm-text">Lock Windows workstation?</span>
-          <div className="lock-confirm-actions">
-            <button
-              type="button"
-              className="quick-pill danger specular-rim accent-spark"
-              disabled={!connected}
-              onClick={() => {
-                onSfx?.("submit");
-                onQuickLock();
-                setConfirmLock(false);
-              }}
-            >
-              Confirm lock
-            </button>
-            <button
-              type="button"
-              className="quick-pill specular-rim"
-              onClick={() => setConfirmLock(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      ) : (
         <div className="quick-actions-row">
           {/* 1 shared WebGL2 context across the 4 GlassIcons plates */}
           <GlassIcons items={glassItems} theme={theme} />
@@ -220,7 +191,6 @@ export function QuickActionsDock({
             )}
           </div>
         </div>
-      )}
       </div>
     </VictorGlass>
   );

@@ -91,10 +91,12 @@ def _dispatch_text_turn_to_bus(
         try:
             raw_tools = data_dict.get("tool_results")
             tools_seq = raw_tools if isinstance(raw_tools, (list, tuple)) else None
+            turn_source = "web" if data_dict.get("web_tainted") else ("tool" if tools_seq else "user")
             memory_store.log_turn(
                 clean,
                 reflex_res.response_text,
                 route=route_res.route.value,
+                source=turn_source,
                 latency_ms=round(reflex_res.latency_ms, 2),
                 tools=tools_seq,
             )
@@ -130,8 +132,10 @@ class _HudBridgeController:
         vision_engine: Any | None = None,
         vision_enabled: bool = False,
         memory_store: Any | None = None,
+        confirmation_store: Any | None = None,
     ) -> None:
         from core.events import EventType, SystemTelemetrySampler, WebSocketEventBridge
+        from core.reflex.confirmation import PendingConfirmationStore
         from core.vision import VisionGestureEngine
 
         self.bus = bus
@@ -148,6 +152,7 @@ class _HudBridgeController:
         self._closing = False
         self._initial_vision_enabled = bool(vision_enabled)
         self.memory_store = memory_store
+        self.confirmation_store = confirmation_store or PendingConfirmationStore()
         self.sampler = telemetry_sampler or SystemTelemetrySampler(bus)
         self.vision = vision_engine or VisionGestureEngine(bus, on_action=self._handle_gesture_action)
         self.bridge = WebSocketEventBridge(bus, port=ws_port, on_command=self.handle_command)
@@ -164,6 +169,10 @@ class _HudBridgeController:
         if self._on_emit_voice_state is not None:
             self._on_emit_voice_state()
         self._output_fn(f"[WS] HUD bridge listening on ws://{self.bridge.host}:{self.bridge.port}")
+        if self.bridge.auto_generated_token and self.bridge.ws_token:
+            self._output_fn(
+                f"[WS] Open HUD: http://127.0.0.1:5173/?port={self.bridge.port}#token={self.bridge.ws_token}"
+            )
 
     def stop(self) -> None:
         self._closing = True
@@ -330,22 +339,52 @@ class _HudBridgeController:
                     {"source": "ws_bridge", "message": f"Unsupported quick_action: {action}"},
                 )
                 return
-            if not bool(cmd.get("confirmed", False)):
+            self._issue_confirmation(
+                action="lock",
+                summary="Lock Windows workstation",
+                payload={},
+            )
+            return
+
+        if name == "confirm_action":
+            action_id = str(cmd.get("action_id", "")).strip()
+            pending = self.confirmation_store.consume_by_action_id(action_id)
+            if pending is None:
                 self.bus.emit(
                     self._event_type.ERROR,
-                    {"source": "ws_bridge", "message": "Workstation lock requires confirmed=true."},
+                    {
+                        "source": "confirmation",
+                        "message": "Confirmation expired or invalid action_id.",
+                        "action_id": action_id,
+                    },
                 )
                 return
             try:
-                self._executor.submit(
-                    self._run_system_intent_safe,
-                    "system.lock",
-                    {"confirmed": True},
-                    tool_name="lock_workstation",
-                    refresh_telemetry=False,
-                )
+                self._executor.submit(self.execute_confirmed_pending, pending)
             except RuntimeError:
                 pass
+            return
+
+        if name == "cancel_action":
+            action_id = str(cmd.get("action_id", "")).strip()
+            pending = (
+                self.confirmation_store.consume_by_action_id(action_id)
+                if action_id
+                else self.confirmation_store.consume_latest()
+            )
+            self.bus.emit(
+                self._event_type.SYSTEM_NOTICE,
+                {
+                    "source": "confirmation",
+                    "action_id": action_id,
+                    "cancelled": True,
+                    "message": (
+                        f"Cancelled {pending.summary.lower()}."
+                        if pending is not None
+                        else "No active confirmation to cancel."
+                    ),
+                },
+            )
             return
 
         if name in {"sync_archive", "memory_delete", "memory_clear", "task_add", "task_toggle", "task_delete"}:
@@ -516,24 +555,48 @@ class _HudBridgeController:
                 raw_id = cmd.get("id")
                 raw_query = str(cmd.get("query", "")).strip()
                 if raw_id is not None and not isinstance(raw_id, bool):
-                    self.memory_store.delete_fact(int(raw_id))
-                elif raw_query:
-                    self.memory_store.forget_facts(raw_query)
-                else:
-                    self.bus.emit(
-                        self._event_type.ERROR,
-                        {"source": "memory", "message": "memory_delete requires 'id' or 'query'."},
+                    fact_id = int(raw_id)
+                    facts = self.memory_store.list_facts(limit=500)
+                    match = next((f for f in facts if int(f.get("id", -1)) == fact_id), None)
+                    preview = (
+                        f"{match.get('key')}: {match.get('value')}"
+                        if match is not None
+                        else f"#{fact_id}"
+                    )
+                    self._issue_confirmation(
+                        action="memory_delete",
+                        summary=f"Delete saved memory fact ({preview})",
+                        payload={"id": fact_id},
                     )
                     return
-                self._emit_memory_snapshot()
+                if raw_query:
+                    facts = self.memory_store.list_facts(limit=500)
+                    q_lower = raw_query.lower()
+                    matches = [
+                        f
+                        for f in facts
+                        if q_lower in str(f.get("key", "")).lower()
+                        or q_lower in str(f.get("value", "")).lower()
+                    ]
+                    count = len(matches)
+                    self._issue_confirmation(
+                        action="memory_delete",
+                        summary=f"Delete {count} saved memory fact(s) matching '{raw_query}'",
+                        payload={"query": raw_query, "count": count},
+                    )
+                    return
+                self.bus.emit(
+                    self._event_type.ERROR,
+                    {"source": "memory", "message": "memory_delete requires 'id' or 'query'."},
+                )
                 return
 
             if name == "memory_clear":
-                self.memory_store.clear_facts()
-                self._emit_memory_snapshot()
-                self.bus.emit(
-                    self._event_type.SYSTEM_NOTICE,
-                    {"source": "memory", "message": "Cleared saved memory facts."},
+                count = len(self.memory_store.list_facts(limit=1000))
+                self._issue_confirmation(
+                    action="memory_clear",
+                    summary=f"Clear all {count} saved memory fact(s)",
+                    payload={"count": count},
                 )
                 return
 
@@ -570,11 +633,140 @@ class _HudBridgeController:
                         {"source": "tasks", "message": "task_delete requires integer 'id'."},
                     )
                     return
-                self.memory_store.delete_task(int(raw_id))
-                self._emit_tasks_snapshot()
+                task_id = int(raw_id)
+                tasks = self.memory_store.list_tasks(limit=200)
+                match = next((t for t in tasks if int(t.get("id", -1)) == task_id), None)
+                title = str(match.get("title", "")).strip() if match is not None else ""
+                summary = f"Delete task '{title}'" if title else f"Delete task #{task_id}"
+                self._issue_confirmation(
+                    action="task_delete",
+                    summary=summary,
+                    payload={"id": task_id},
+                )
                 return
         except Exception as exc:
             self.bus.emit(self._event_type.ERROR, {"source": "memory", "message": str(exc)})
+
+    def _issue_confirmation(
+        self,
+        *,
+        action: str,
+        summary: str,
+        payload: dict[str, Any],
+        source: str = "hud",
+    ) -> None:
+        pending = self.confirmation_store.issue(
+            action=action,
+            summary=summary,
+            payload=payload,
+            source=source,
+        )
+        self.bus.emit(
+            self._event_type.CONFIRM_REQUIRED,
+            {
+                "action_id": pending.action_id,
+                "action": pending.action,
+                "summary": pending.summary,
+                "expires_in_s": int(round(self.confirmation_store.ttl_s)),
+            },
+        )
+
+    def execute_confirmed_pending(self, pending: Any) -> dict[str, Any]:
+        """Execute a server-verified PendingConfirmation (invoked from HUD confirm_action or voice confirm.yes)."""
+        if self._closing:
+            return {"handled": False, "action": pending.action, "error": "Controller closing."}
+        action = str(pending.action or "").strip().lower()
+        payload = dict(pending.payload or {})
+        try:
+            if action == "lock":
+                self._run_system_intent_safe(
+                    "system.lock",
+                    {"confirmed": True},
+                    tool_name="lock_workstation",
+                    refresh_telemetry=False,
+                )
+                return {
+                    "handled": True,
+                    "action": "lock",
+                    "action_id": pending.action_id,
+                    "response_text": "Locking the workstation.",
+                }
+
+            if self.memory_store is None or getattr(self.memory_store, "closed", False):
+                self.bus.emit(
+                    self._event_type.ERROR,
+                    {"source": "memory", "message": "Persistent memory store is not available."},
+                )
+                return {
+                    "handled": False,
+                    "action": action,
+                    "error": "Persistent memory store is not available.",
+                }
+
+            if action == "memory_delete":
+                raw_id = payload.get("id")
+                raw_query = str(payload.get("query") or "").strip()
+                deleted = 0
+                if raw_id is not None and not isinstance(raw_id, bool):
+                    deleted = 1 if self.memory_store.delete_fact(int(raw_id)) else 0
+                elif raw_query:
+                    deleted = int(self.memory_store.forget_facts(raw_query))
+                self._emit_memory_snapshot()
+                msg = f"Deleted {deleted} saved memory fact(s)."
+                self.bus.emit(
+                    self._event_type.SYSTEM_NOTICE,
+                    {"source": "memory", "message": msg},
+                )
+                return {
+                    "handled": True,
+                    "action": "memory_delete",
+                    "deleted": deleted,
+                    "action_id": pending.action_id,
+                    "response_text": msg,
+                }
+
+            if action == "memory_clear":
+                deleted = int(self.memory_store.clear_facts())
+                self._emit_memory_snapshot()
+                msg = f"Cleared {deleted} saved memory fact(s)."
+                self.bus.emit(
+                    self._event_type.SYSTEM_NOTICE,
+                    {"source": "memory", "message": msg},
+                )
+                return {
+                    "handled": True,
+                    "action": "memory_clear",
+                    "deleted": deleted,
+                    "action_id": pending.action_id,
+                    "response_text": msg,
+                }
+
+            if action == "task_delete":
+                task_id = int(payload.get("id", payload.get("task_id", 0)))
+                deleted = bool(self.memory_store.delete_task(task_id)) if task_id > 0 else False
+                self._emit_tasks_snapshot()
+                msg = "Deleted scheduled task." if deleted else "Task not found."
+                self.bus.emit(
+                    self._event_type.SYSTEM_NOTICE,
+                    {"source": "tasks", "message": msg},
+                )
+                return {
+                    "handled": deleted,
+                    "action": "task_delete",
+                    "deleted": deleted,
+                    "task_id": task_id,
+                    "action_id": pending.action_id,
+                    "response_text": msg,
+                }
+
+            self.bus.emit(
+                self._event_type.ERROR,
+                {"source": "confirmation", "message": f"Unsupported pending action: {action}"},
+            )
+            return {"handled": False, "action": action, "error": f"Unsupported action: {action}"}
+        except Exception as exc:
+            self.bus.emit(self._event_type.ERROR, {"source": "confirmation", "message": str(exc)})
+            return {"handled": False, "action": action, "error": str(exc)}
 
 
 def _wire_memory_callbacks(dispatcher: Any, bus: Any | None, memory_store: Any | None) -> None:
@@ -730,7 +922,9 @@ def run_text_cli(
                 telemetry_sampler=telemetry_sampler,
                 vision_enabled=vision_enabled,
                 memory_store=active_memory_store,
+                confirmation_store=active_dispatcher.confirmation_store,
             )
+            active_dispatcher.on_store_confirm = hud_ctrl.execute_confirmed_pending
             hud_ctrl.start()
         bus.emit(EventType.SYSTEM_NOTICE, {"source": "text_cli", "message": "Text mode ready."})
 
@@ -935,6 +1129,7 @@ def run_voice_cli(
                     return disp.system_handler.handle(intent, args)
             return disp.system_handler.handle(intent, args)
 
+        voice_disp = getattr(active_assistant, "dispatcher", None)
         hud_ctrl = _HudBridgeController(
             bus=bus,
             ws_port=ws_port,
@@ -946,7 +1141,10 @@ def run_voice_cli(
             telemetry_sampler=telemetry_sampler,
             vision_enabled=vision_enabled,
             memory_store=active_memory_store,
+            confirmation_store=getattr(voice_disp, "confirmation_store", None),
         )
+        if voice_disp is not None:
+            voice_disp.on_store_confirm = hud_ctrl.execute_confirmed_pending
         hud_ctrl.start()
 
     mode_label = "WAKE-WORD ('Hey Victor')" if wake_enabled else "DIRECT VAD (--no-wake)"
@@ -1112,7 +1310,9 @@ def run_hud_cli(
         vision_engine=vision_engine,
         vision_enabled=vision_enabled,
         memory_store=active_memory_store,
+        confirmation_store=active_dispatcher.confirmation_store,
     )
+    active_dispatcher.on_store_confirm = hud_ctrl.execute_confirmed_pending
     should_prewarm = (dispatcher is None) if prewarm is None else bool(prewarm)
     prewarm_stop = threading.Event()
 

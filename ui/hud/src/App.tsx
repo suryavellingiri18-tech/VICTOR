@@ -73,7 +73,6 @@ export function App() {
   );
   const [archiveTab, setArchiveTab] = useState<ArchiveTab | null>(null);
   const [radialOpen, setRadialOpen] = useState(false);
-  const [mutedToggle, setMutedToggle] = useState(false);
   const [visionRequested, setVisionRequested] = useState(false);
   const [orbImpulseSeq, setOrbImpulseSeq] = useState(0);
   const [uiSoundEnabled, setUiSoundEnabled] = useState<boolean>(() => {
@@ -198,7 +197,7 @@ export function App() {
     ? bridge.assistantState
     : "OFFLINE";
 
-  const isMuted = bridge.telemetry.volume_pct === 0 || mutedToggle;
+  const isMuted = bridge.telemetry.volume_pct === 0;
 
   const toggleThemePair = () => {
     setHudPreset((prev) => {
@@ -249,9 +248,7 @@ export function App() {
   };
 
   const handleToggleMute = () => {
-    const nextMuted = bridge.telemetry.volume_pct === 0 ? false : !mutedToggle;
-    setMutedToggle(nextMuted);
-    bridge.sendSetMute(nextMuted);
+    bridge.sendSetMute(!isMuted);
   };
 
   const handleStopTts = () => {
@@ -470,6 +467,39 @@ export function App() {
                   onDismissTaskFlow={bridge.dismissTaskFlow}
                   onDrawerOpenChange={setDrawerActive}
                 />
+                {bridge.pendingConfirmation && (
+                  <div
+                    className="victor-glass lock-confirm-bar"
+                    role="alertdialog"
+                    aria-label="Action confirmation required"
+                    style={{ padding: "8px 12px", borderRadius: "12px", width: "100%", maxWidth: "460px" }}
+                  >
+                    <span className="lock-confirm-text">{bridge.pendingConfirmation.summary}?</span>
+                    <div className="lock-confirm-actions">
+                      <button
+                        type="button"
+                        className="quick-pill danger specular-rim accent-spark"
+                        disabled={!bridge.connected}
+                        onClick={() => {
+                          triggerSfx("submit");
+                          bridge.sendConfirmAction(bridge.pendingConfirmation!.action_id);
+                        }}
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        className="quick-pill specular-rim"
+                        onClick={() => {
+                          triggerSfx("tap");
+                          bridge.sendCancelAction(bridge.pendingConfirmation?.action_id);
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {!isCompactPreset && isCompactViewport && (
                   <div className="center-archive-inline">
                     <ArchiveStrip

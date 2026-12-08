@@ -43,12 +43,19 @@ def _encode_masked_client_frame(opcode: int, payload: bytes = b"") -> bytes:
     return bytes(header) + masked
 
 
-def _ws_connect(host: str, port: int) -> tuple[socket.socket, bytearray]:
+def _ws_connect(
+    host: str,
+    port: int,
+    *,
+    token: str | None = None,
+    origin: str = "http://127.0.0.1:5173",
+) -> tuple[socket.socket, bytearray]:
     sock = socket.create_connection((host, port), timeout=3.0)
     raw_key = base64.b64encode(os.urandom(16)).decode("ascii")
     req = (
         f"GET / HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
+        f"Origin: {origin}\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {raw_key}\r\n"
@@ -63,6 +70,15 @@ def _ws_connect(host: str, port: int) -> tuple[socket.socket, bytearray]:
             break
         buf.extend(chunk)
     sep = buf.find(b"\r\n\r\n")
+    leftover = bytearray(buf[sep + 4 :]) if sep != -1 else bytearray()
+    sock.settimeout(0.25)
+    if token is not None:
+        sock.sendall(
+            _encode_masked_client_frame(
+                0x1, json.dumps({"cmd": "auth", "token": token}).encode("utf-8")
+            )
+        )
+    return sock, leftover
     leftover = bytearray(buf[sep + 4 :]) if sep != -1 else bytearray()
     sock.settimeout(0.25)
     return sock, leftover
@@ -256,7 +272,7 @@ class TestHudVoiceBridge(unittest.TestCase):
 
         sock: socket.socket | None = None
         try:
-            sock, buf = _ws_connect(ctrl.bridge.host, ctrl.bridge.port)
+            sock, buf = _ws_connect(ctrl.bridge.host, ctrl.bridge.port, token=ctrl.bridge.ws_token)
             snap = _read_ws_with_timeout(sock, buf)
             self.assertIsNotNone(snap)
 
@@ -345,7 +361,7 @@ class TestHudVoiceBridge(unittest.TestCase):
         ctrl.start()
         sock: socket.socket | None = None
         try:
-            sock, buf = _ws_connect(ctrl.bridge.host, ctrl.bridge.port)
+            sock, buf = _ws_connect(ctrl.bridge.host, ctrl.bridge.port, token=ctrl.bridge.ws_token)
             _read_ws_with_timeout(sock, buf)
 
             sock.sendall(
@@ -414,7 +430,7 @@ class TestHudVoiceBridge(unittest.TestCase):
         ctrl.start()
         sock: socket.socket | None = None
         try:
-            sock, buf = _ws_connect(ctrl.bridge.host, ctrl.bridge.port)
+            sock, buf = _ws_connect(ctrl.bridge.host, ctrl.bridge.port, token=ctrl.bridge.ws_token)
             _read_ws_with_timeout(sock, buf)
 
             # Start speaking in background, then mute voice output via WS

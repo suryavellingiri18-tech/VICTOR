@@ -7,7 +7,10 @@ Stage 3A: Implements BaseLLM, OllamaLLM (/api/chat), CloudOpenAILLM
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
+import logging
 import re
 import socket
 import time
@@ -16,7 +19,50 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from core.llm.contracts import LLMConfig, LLMMessage, LLMResponse, LLMToolCall
+from core import __app_name__, __version__
+from core.llm.contracts import (
+    LLMConfig,
+    LLMMessage,
+    LLMResponse,
+    LLMToolCall,
+    is_coding_query,
+)
+
+logger = logging.getLogger("victor.llm.providers")
+
+_SECRET_TOKEN_RE = re.compile(r"\b(?:sk|gsk|nvapi|AIza)[A-Za-z0-9_\-]{6,}\b")
+
+
+class ProviderHTTPError(RuntimeError):
+    """HTTP error raised by a provider endpoint, carrying status code and optional Retry-After."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        retry_after_s: float | None = None,
+        response_body: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after_s = retry_after_s
+        self.response_body = response_body
+
+
+class TokenBudgetExceededError(RuntimeError):
+    """Raised when completion hit max_tokens ('length') before producing visible output."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        finish_reason: str = "length",
+        usage: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.finish_reason = finish_reason
+        self.usage = usage
 
 
 def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
@@ -132,6 +178,40 @@ class BaseLLM(ABC):
         raise NotImplementedError
 
 
+def _scrub_and_clip_error_body(raw_body: str, max_chars: int = 320) -> str:
+    collapsed = " ".join((raw_body or "").split())
+    if not collapsed:
+        return ""
+    scrubbed = _SECRET_TOKEN_RE.sub("[REDACTED]", collapsed)
+    if len(scrubbed) > max_chars:
+        return f"{scrubbed[: max_chars - 3].rstrip()}..."
+    return scrubbed
+
+
+def _parse_retry_after_seconds(headers: Any) -> float | None:
+    if headers is None:
+        return None
+    raw_val = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if raw_val is None:
+        return None
+    txt = str(raw_val).strip()
+    if not txt:
+        return None
+    try:
+        secs = float(txt)
+        return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        target_dt = parsedate_to_datetime(txt)
+        if target_dt.tzinfo is None:
+            target_dt = target_dt.replace(tzinfo=timezone.utc)
+        delta = (target_dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError):
+        return None
+
+
 def _post_json(
     url: str,
     payload: dict[str, Any],
@@ -143,15 +223,43 @@ def _post_json(
     body = json.dumps(payload).encode("utf-8")
     req_headers = {"Content-Type": "application/json", **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    netloc = urllib.parse.urlsplit(url).netloc
     try:
         with urlopen_fn(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as err:
-        raise RuntimeError(f"HTTP {err.code} from {urllib.parse.urlsplit(url).netloc}: {err.reason}") from err
+        err_body = ""
+        try:
+            if hasattr(err, "read"):
+                raw_err = err.read()
+                if isinstance(raw_err, bytes):
+                    err_body = _scrub_and_clip_error_body(raw_err.decode("utf-8", errors="replace"))
+                elif raw_err is not None:
+                    err_body = _scrub_and_clip_error_body(str(raw_err))
+        except Exception:
+            err_body = ""
+        retry_after_s = _parse_retry_after_seconds(getattr(err, "headers", None))
+        if err.code in (400, 429):
+            logger.warning(
+                "[LLM HTTP %d] %s (%s)%s",
+                err.code,
+                netloc,
+                err.reason,
+                f" | body={err_body}" if err_body else "",
+            )
+        detail = f"HTTP {err.code} from {netloc}: {err.reason}"
+        if err_body:
+            detail = f"{detail} | body={err_body}"
+        raise ProviderHTTPError(
+            detail,
+            status_code=int(err.code),
+            retry_after_s=retry_after_s,
+            response_body=err_body,
+        ) from err
     except urllib.error.URLError as err:
-        raise RuntimeError(f"Network error contacting {urllib.parse.urlsplit(url).netloc}: {err.reason}") from err
+        raise RuntimeError(f"Network error contacting {netloc}: {err.reason}") from err
     except TimeoutError as err:
-        raise RuntimeError(f"Request timed out contacting {urllib.parse.urlsplit(url).netloc}") from err
+        raise RuntimeError(f"Request timed out contacting {netloc}") from err
 
     try:
         parsed = json.loads(raw)
@@ -215,15 +323,7 @@ class OllamaLLM(BaseLLM):
             num_predict = int(max_tokens)
         else:
             last_user = next((m.content for m in reversed(messages) if m.role == "user"), "")
-            looks_like_code = bool(
-                re.search(
-                    r"\b(?:write\s+(?:a\s+)?(?:python|javascript|typescript|java|c\+\+|rust|code|script|class|function)"
-                    r"|class\s+\w+|def\s+\w+|debug(?:ging)?|stack\s+trace|traceback|refactor)\b",
-                    last_user,
-                    re.IGNORECASE,
-                )
-            )
-            num_predict = max(default_predict, 768) if looks_like_code else default_predict
+            num_predict = max(default_predict, 768) if is_coding_query(last_user) else default_predict
 
         url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
         payload: dict[str, Any] = {
@@ -302,6 +402,7 @@ class CloudOpenAILLM(BaseLLM):
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.config = config or LLMConfig()
         self._urlopen = urlopen_fn or urllib.request.urlopen
@@ -309,6 +410,8 @@ class CloudOpenAILLM(BaseLLM):
         self._api_key_override = api_key
         self._base_url_override = base_url
         self._model_override = model
+        self._clock_fn = clock_fn or time.monotonic
+        self._cooldown_until: float = 0.0
 
     @property
     def api_key(self) -> str:
@@ -335,6 +438,15 @@ class CloudOpenAILLM(BaseLLM):
                 f"Cloud LLM '{self.provider_name}' is not configured (API key, base URL, or model missing)."
             )
 
+        now = self._clock_fn()
+        if now < self._cooldown_until:
+            remaining = max(0.1, self._cooldown_until - now)
+            raise ProviderHTTPError(
+                f"Cloud LLM '{self.provider_name}' cooling down for {remaining:.1f}s after rate limit.",
+                status_code=429,
+                retry_after_s=remaining,
+            )
+
         base = self.base_url.rstrip("/")
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
@@ -348,40 +460,74 @@ class CloudOpenAILLM(BaseLLM):
         if tools:
             payload["tools"] = list(tools)
 
-        data = _post_json(
-            url=url,
-            payload=payload,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "User-Agent": "VICTOR/0.3.0",
-                "Accept": "application/json",
-            },
-            timeout_s=self.config.cloud_timeout_s,
-            urlopen_fn=self._urlopen,
-        )
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": f"{__app_name__}/{__version__}",
+            "Accept": "application/json",
+        }
 
-        choices = data.get("choices")
-        text = ""
-        tool_calls: tuple[LLMToolCall, ...] = ()
-        if isinstance(choices, list) and choices:
-            first = choices[0]
-            if isinstance(first, dict) and isinstance(first.get("message"), dict):
-                msg_obj = first["message"]
-                raw_content = msg_obj.get("content")
-                text = str(raw_content).strip() if raw_content is not None else ""
-                tool_calls = _extract_tool_calls(msg_obj.get("tool_calls"))
-        if not text and not tool_calls:
-            raise RuntimeError("Cloud LLM returned an empty completion.")
+        for attempt in range(2):
+            try:
+                data = _post_json(
+                    url=url,
+                    payload=payload,
+                    headers=headers,
+                    timeout_s=self.config.cloud_timeout_s,
+                    urlopen_fn=self._urlopen,
+                )
+            except ProviderHTTPError as err:
+                if err.status_code == 429 and err.retry_after_s is not None and err.retry_after_s > 0:
+                    self._cooldown_until = self._clock_fn() + err.retry_after_s
+                raise
 
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        return LLMResponse(
-            provider=self.provider_name,
-            model=self.model_name,
-            text=text,
-            latency_ms=round(latency_ms, 2),
-            used_fallback=False,
-            tool_calls=tool_calls,
-        )
+            choices = data.get("choices")
+            usage = data.get("usage")
+            finish_reason = ""
+            text = ""
+            tool_calls: tuple[LLMToolCall, ...] = ()
+            if isinstance(choices, list) and choices:
+                first = choices[0]
+                if isinstance(first, dict):
+                    finish_reason = str(first.get("finish_reason") or "").strip()
+                    if isinstance(first.get("message"), dict):
+                        msg_obj = first["message"]
+                        raw_content = msg_obj.get("content")
+                        text = str(raw_content).strip() if raw_content is not None else ""
+                        tool_calls = _extract_tool_calls(msg_obj.get("tool_calls"))
+
+            if text or tool_calls:
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                return LLMResponse(
+                    provider=self.provider_name,
+                    model=self.model_name,
+                    text=text,
+                    latency_ms=round(latency_ms, 2),
+                    used_fallback=False,
+                    tool_calls=tool_calls,
+                )
+
+            logger.warning(
+                "[%s] Cloud LLM empty completion (attempt=%d, finish_reason=%r, usage=%r)",
+                self.provider_name,
+                attempt + 1,
+                finish_reason or "unknown",
+                usage,
+            )
+            if finish_reason == "length":
+                raise TokenBudgetExceededError(
+                    f"Cloud LLM '{self.provider_name}' hit token budget limit before output "
+                    f"(finish_reason='length', usage={usage!r}).",
+                    finish_reason=finish_reason,
+                    usage=usage,
+                )
+            if attempt == 0:
+                continue
+            raise RuntimeError(
+                f"Cloud LLM '{self.provider_name}' returned an empty completion after retry "
+                f"(finish_reason={finish_reason or 'unknown'!r}, usage={usage!r})."
+            )
+
+        raise RuntimeError(f"Cloud LLM '{self.provider_name}' returned an empty completion.")
 
 
 class MockLLM(BaseLLM):

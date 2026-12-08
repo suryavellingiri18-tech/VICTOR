@@ -11,7 +11,8 @@ import threading
 from typing import Any, Sequence
 
 DEFAULT_MEMORY_DB_PATH = Path("data") / "victor_memory.db"
-_CURRENT_SCHEMA_VERSION = 1
+_CURRENT_SCHEMA_VERSION = 2
+ALLOWED_TURN_SOURCES = frozenset({"user", "model", "web", "tool", "mail"})
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _MEMORY_STOPWORDS = frozenset(
     {
@@ -124,11 +125,14 @@ def _turn_from_row(row: sqlite3.Row) -> dict[str, Any]:
             parsed_tools = []
     except json.JSONDecodeError:
         parsed_tools = []
+    row_keys = row.keys() if hasattr(row, "keys") else ()
+    raw_source = str(row["source"]).strip().lower() if ("source" in row_keys and row["source"]) else "user"
     return {
         "id": int(row["id"]),
         "user_text": str(row["user_text"]),
         "assistant_text": str(row["assistant_text"]),
         "route": str(row["route"]),
+        "source": raw_source if raw_source in ALLOWED_TURN_SOURCES else "user",
         "latency_ms": float(row["latency_ms"]),
         "tools": parsed_tools,
         "tools_json": raw_tools,
@@ -190,6 +194,8 @@ class MemoryStore:
             current_version = int(row["v"]) if (row is not None and row["v"] is not None) else 0
             if current_version < 1:
                 self._apply_v1_schema(conn)
+            if current_version < 2:
+                self._apply_v2_schema(conn)
             conn.commit()
 
     def _apply_v1_schema(self, conn: sqlite3.Connection) -> None:
@@ -227,6 +233,18 @@ class MemoryStore:
             CREATE INDEX IF NOT EXISTS idx_tasks_status_id ON tasks(status, id DESC);
             """
         )
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?, ?);",
+            (1, _utc_now_iso()),
+        )
+
+    def _apply_v2_schema(self, conn: sqlite3.Connection) -> None:
+        if not self.is_in_memory:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+        cols = {str(r["name"]).lower() for r in conn.execute("PRAGMA table_info(turns);").fetchall()}
+        if "source" not in cols:
+            conn.execute("ALTER TABLE turns ADD COLUMN source TEXT NOT NULL DEFAULT 'user';")
         conn.execute(
             "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?, ?);",
             (_CURRENT_SCHEMA_VERSION, _utc_now_iso()),
@@ -377,14 +395,21 @@ class MemoryStore:
         assistant_text: str,
         *,
         route: str = "CONVERSATION",
+        source: str = "user",
         latency_ms: float = 0.0,
         tools: Sequence[dict[str, Any] | str] | None = None,
     ) -> dict[str, Any]:
-        """Persist one completed user/assistant turn."""
+        """Persist one completed user/assistant turn with provenance source."""
         clean_user = (user_text or "").strip()
         clean_assistant = (assistant_text or "").strip()
         if not clean_user and not clean_assistant:
             raise ValueError("Cannot log an empty turn.")
+
+        clean_source = (source or "user").strip().lower() or "user"
+        if clean_source not in ALLOWED_TURN_SOURCES:
+            raise ValueError(
+                f"Unsupported turn source {source!r}; expected one of {sorted(ALLOWED_TURN_SOURCES)}."
+            )
 
         tools_list = list(tools) if tools else []
         tools_json = json.dumps(tools_list, ensure_ascii=False)
@@ -394,14 +419,22 @@ class MemoryStore:
             conn = self._require_conn()
             cur = conn.execute(
                 """
-                INSERT INTO turns(user_text, assistant_text, route, latency_ms, tools_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?);
+                INSERT INTO turns(user_text, assistant_text, route, source, latency_ms, tools_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
                 """,
-                (clean_user, clean_assistant, str(route or "CONVERSATION"), float(latency_ms), tools_json, now),
+                (
+                    clean_user,
+                    clean_assistant,
+                    str(route or "CONVERSATION"),
+                    clean_source,
+                    float(latency_ms),
+                    tools_json,
+                    now,
+                ),
             )
             conn.commit()
             row = conn.execute(
-                "SELECT id, user_text, assistant_text, route, latency_ms, tools_json, created_at FROM turns WHERE id = ?;",
+                "SELECT id, user_text, assistant_text, route, source, latency_ms, tools_json, created_at FROM turns WHERE id = ?;",
                 (int(cur.lastrowid),),
             ).fetchone()
             assert row is not None
@@ -414,7 +447,7 @@ class MemoryStore:
             conn = self._require_conn()
             rows = conn.execute(
                 """
-                SELECT id, user_text, assistant_text, route, latency_ms, tools_json, created_at
+                SELECT id, user_text, assistant_text, route, source, latency_ms, tools_json, created_at
                 FROM turns
                 ORDER BY id DESC
                 LIMIT ?;

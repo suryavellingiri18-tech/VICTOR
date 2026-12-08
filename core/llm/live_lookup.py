@@ -32,6 +32,14 @@ _CACHE_LOCK = threading.Lock()
 # Maps (scope_id, normalized_query) -> (monotonic_ts, cached_snippet)
 _LOOKUP_CACHE: dict[tuple[str | int, str], tuple[float, str]] = {}
 
+ALLOWED_LIVE_LOOKUP_SOURCES = frozenset({"user", "hud", "hud_voice", "voice", "text"})
+
+
+def is_source_allowed_for_live_lookup(source: str) -> bool:
+    """Only interactive user sources may trigger live external search (never mail, call, or local_rag)."""
+    clean = (source or "user").strip().lower() or "user"
+    return clean in ALLOWED_LIVE_LOOKUP_SOURCES
+
 
 def clear_live_lookup_cache() -> None:
     """Clear the in-memory live lookup TTL cache."""
@@ -307,8 +315,10 @@ def is_small_talk_or_excluded(query: str) -> bool:
     return False
 
 
-def needs_live_lookup(query: str) -> bool:
-    """Default-ON exclusion-based trigger for world topics, skipping small talk, local, coding/math/writing, and unresolved pronouns."""
+def needs_live_lookup(query: str, *, source: str = "user") -> bool:
+    """Default-ON exclusion-based trigger for allowlisted user sources; blocks mail/call/local_rag."""
+    if not is_source_allowed_for_live_lookup(source):
+        return False
     q = " ".join((query or "").split())
     if is_small_talk_or_excluded(q):
         return False
@@ -906,6 +916,7 @@ def _fetch_ddg_html_snippets(
 def fetch_live_web_context(
     query: str,
     *,
+    source: str = "user",
     timeout_s: float = _DEFAULT_LIVE_TIMEOUT_S,
     max_chars: int = 1400,
     urlopen_fn: Callable[..., Any] | None = None,
@@ -914,6 +925,8 @@ def fetch_live_web_context(
     clock_fn: Callable[[], float] | None = None,
 ) -> str:
     """Fetch bounded, deduplicated live snippets concurrently (DDG + Wikipedia) with 5-min TTL cache."""
+    if not is_source_allowed_for_live_lookup(source):
+        return ""
     raw_clean = _strip_leading_greeting(query)
     if is_small_talk_or_excluded(raw_clean) or not _has_meaningful_search_subject(raw_clean):
         return ""
@@ -979,16 +992,23 @@ def fetch_live_web_context(
             return ""
 
     pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="victor-lookup")
+    futures: tuple[Any, ...] = ()
     try:
         fut_html = pool.submit(_run_html)
         fut_wiki = pool.submit(_run_wiki)
         fut_ddg = pool.submit(_run_ddg_instant)
-        wait_futures((fut_html, fut_wiki, fut_ddg), timeout=effective_timeout + 0.25)
+        futures = (fut_html, fut_wiki, fut_ddg)
+        _done, not_done = wait_futures(futures, timeout=effective_timeout + 0.25)
+        for pending in not_done:
+            pending.cancel()
         html_res = fut_html.result() if fut_html.done() and not fut_html.cancelled() else ""
         wiki_res = fut_wiki.result() if fut_wiki.done() and not fut_wiki.cancelled() else ""
         ddg_res = fut_ddg.result() if fut_ddg.done() and not fut_ddg.cancelled() else ""
     finally:
-        pool.shutdown(wait=False)
+        for fut in futures:
+            if not fut.done():
+                fut.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # Blend DDG web snippets + Wikipedia so neither source starves the ~1,400-char budget
     collected: list[str] = []

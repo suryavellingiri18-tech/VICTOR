@@ -372,7 +372,11 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
-        # 1b. Persistent memory & personal task reflexes (checked before compound splitter)
+        # 1b. Persistent memory, personal task, & local document RAG reflexes (checked before compound splitter)
+        rag_match = self._match_local_rag(lowered, normalized, raw_text)
+        if rag_match is not None:
+            return rag_match
+
         memory_task_match = self._match_memory_and_tasks(lowered, normalized, raw_text)
         if memory_task_match is not None:
             return memory_task_match
@@ -707,6 +711,59 @@ class IntentRouter:
                     raw_text=raw_text,
                 )
 
+        return None
+
+    def _match_local_rag(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
+        if lowered in {
+            "search my documents",
+            "search my files",
+            "search documents",
+            "find in my documents",
+            "look in my documents",
+        }:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.rag_search",
+                args={"prompt": "What would you like me to search for in your local documents?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        rag_prefix = re.match(
+            r"^(?:search\s+(?:my\s+)?(?:documents|files|notes|docs)\s+(?:for|about)|"
+            r"(?:find|look)\s+(?:in\s+(?:my\s+)?(?:documents|files|notes|docs))\s+(?:for|about)?)\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if rag_prefix:
+            query = rag_prefix.group(1).strip()
+            if query:
+                return RouteResult(
+                    route=RouteType.REFLEX,
+                    intent="rag.search",
+                    args={"query": query},
+                    confidence=0.94,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+
+        rag_mid = re.match(
+            r"^(?:find|search)\s+(.+?)\s+in\s+(?:my\s+)?(?:documents|files|notes|docs)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if rag_mid:
+            query = rag_mid.group(1).strip()
+            if query:
+                return RouteResult(
+                    route=RouteType.REFLEX,
+                    intent="rag.search",
+                    args={"query": query},
+                    confidence=0.93,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
         return None
 
     def _match_memory_and_tasks(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:

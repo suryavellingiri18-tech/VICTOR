@@ -95,7 +95,7 @@ _EXPLORATORY_TOPIC_INSTRUCTION = (
 )
 _LEAKED_TAG_RE = re.compile(
     r"(?:\[(?:Live Web Context|Live Context|Local Memory|Locale & Time)\]|"
-    r"<<<UNTRUSTED_WEB_DATA_(?:START|END)>>>)\s*:?\s*",
+    r"<<<UNTRUSTED_(?:WEB_DATA|LOCAL_DOC)_(?:START|END)>>>)\s*:?\s*",
     re.IGNORECASE,
 )
 
@@ -189,8 +189,14 @@ def _provider_is_ready(provider: BaseLLM | None) -> bool:
     return True
 
 
+_FILE_ACTION_RE = re.compile(
+    r"\b(?:read|open|inspect|list|show|write|save|create)\b.*\b(?:file|files|folder|directory|document|documents|note|notes)\b",
+    re.IGNORECASE,
+)
+
+
 def _prompt_needs_tools(prompt_text: str) -> bool:
-    """Return True only when prompt_text genuinely asks for a math, runtime, or desktop tool action."""
+    """Return True only when prompt_text genuinely asks for a math, runtime, desktop, or file tool action."""
     q = " ".join((prompt_text or "").split())
     if not q:
         return False
@@ -199,6 +205,7 @@ def _prompt_needs_tools(prompt_text: str) -> bool:
         or _MATH_VERB_RE.search(q)
         or _LIVE_INFO_RE.search(q)
         or _DESKTOP_ACTION_RE.search(q)
+        or _FILE_ACTION_RE.search(q)
     )
 
 
@@ -370,7 +377,10 @@ class HybridLLMBrain:
         parts = [p for p in parts if p]
         return " ".join(parts) if parts else "Done."
 
-    def _resolve_provider_order(self, prompt_text: str) -> list[str]:
+    def _resolve_provider_order(self, prompt_text: str, *, local_only: bool = False) -> list[str]:
+        if local_only:
+            return ["ollama"] if "ollama" in self.providers else []
+
         order: list[str] = list(self.config.provider_order)
         for secondary in ("nim", "gemini"):
             if secondary not in order and _provider_is_ready(self.providers.get(secondary)):
@@ -403,6 +413,8 @@ class HybridLLMBrain:
         memory_context: str | None = None,
         live_context: str | None = None,
         query_source: str = "user",
+        local_only: bool = False,
+        rag_context: str | None = None,
     ) -> LLMResponse:
         """Query configured LLM providers in order with automatic failover and bounded tool calls."""
         prompt_text = (user_text or "").strip()
@@ -429,7 +441,8 @@ class HybridLLMBrain:
             history=self._history,
         )
         should_lookup = (
-            is_source_allowed_for_live_lookup(query_source)
+            (not local_only)
+            and is_source_allowed_for_live_lookup(query_source)
             and needs_live_lookup(lookup_query, source=query_source)
         )
 
@@ -477,12 +490,25 @@ class HybridLLMBrain:
                 )
             user_message_content = f"{prompt_text}\n\n{web_block}"
 
-        # Enforce tool gating AFTER web lookup; disable tools across all web-tainted turns/sessions.
-        web_tainted = should_lookup or bool(live_web_snippet) or self._history_tainted
-        if should_lookup or bool(live_web_snippet):
+        clean_rag = (rag_context or "").strip()
+        if clean_rag:
+            if len(clean_rag) > 2400:
+                clean_rag = f"{clean_rag[:2397].rstrip()}..."
+            rag_block = (
+                "<<<UNTRUSTED_LOCAL_DOC_START>>>\n"
+                f"{clean_rag}\n"
+                "<<<UNTRUSTED_LOCAL_DOC_END>>>"
+            )
+            user_message_content = f"{user_message_content}\n\n{rag_block}"
+
+        # Enforce tool gating AFTER web/local-doc lookup; disable tools across all tainted turns/sessions.
+        rag_tainted = bool(clean_rag) or str(query_source or "").strip().lower() == "local_rag"
+        web_tainted = should_lookup or bool(live_web_snippet)
+        is_tainted = web_tainted or rag_tainted or self._history_tainted
+        if web_tainted or rag_tainted:
             self._history_tainted = True
 
-        if web_tainted:
+        if is_tainted:
             active_tools: list[dict[str, Any]] = []
         elif tools and tool_executor is not None and _prompt_needs_tools(prompt_text):
             active_tools = list(tools)
@@ -512,7 +538,7 @@ class HybridLLMBrain:
         if is_coding_query(prompt_text):
             effective_max_tokens = max(effective_max_tokens, 768)
 
-        for idx, name in enumerate(self._resolve_provider_order(prompt_text)):
+        for idx, name in enumerate(self._resolve_provider_order(prompt_text, local_only=local_only)):
             provider = self.providers.get(name)
             if provider is None:
                 errors.append(f"{name}: unknown provider")
@@ -560,6 +586,10 @@ class HybridLLMBrain:
                                 "error": str(tool_exc),
                             }
                         collected_results.append(tool_out)
+                        if (tool_out.get("tool") or tc.name).strip().lower() == "file_read" and tool_out.get("ok"):
+                            self._history_tainted = True
+                            rag_tainted = True
+                            active_tools = []
                         if on_tool_call is not None and getattr(tool_executor, "on_tool_call", None) is None:
                             try:
                                 on_tool_call(
@@ -630,7 +660,9 @@ class HybridLLMBrain:
                     used_fallback=used_fallback,
                     error=None,
                     tool_results=tuple(collected_results),
-                    web_tainted=web_tainted,
+                    web_tainted=web_tainted or (self._history_tainted and not rag_tainted),
+                    rag_tainted=rag_tainted,
+                    local_only=bool(local_only),
                 )
             except TokenBudgetExceededError as exc:
                 err_msg = f"{name}: {exc}"
@@ -662,11 +694,18 @@ class HybridLLMBrain:
 
         total_ms = (time.perf_counter() - t0) * 1000.0
         summary = "; ".join(errors) if errors else "No LLM providers configured."
+        offline_msg = (
+            "Local Ollama is unreachable right now and cloud providers are disabled in local-only privacy mode."
+            if local_only
+            else "I'm currently offline — neither local Ollama nor a cloud LLM is reachable right now."
+        )
         return LLMResponse(
             provider="none",
             model="",
-            text="I'm currently offline — neither local Ollama nor a cloud LLM is reachable right now.",
+            text=offline_msg,
             latency_ms=round(total_ms, 2),
             used_fallback=False,
             error=summary,
+            local_only=bool(local_only),
+            rag_tainted=rag_tainted,
         )

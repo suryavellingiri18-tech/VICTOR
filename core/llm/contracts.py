@@ -177,6 +177,8 @@ class LLMResponse:
     tool_calls: tuple[LLMToolCall, ...] = ()
     tool_results: tuple[dict[str, Any], ...] = ()
     web_tainted: bool = False
+    rag_tainted: bool = False
+    local_only: bool = False
 
 
 _CODING_REQUEST_RE = re.compile(

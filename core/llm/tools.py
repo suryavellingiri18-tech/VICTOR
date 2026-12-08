@@ -9,8 +9,10 @@ are explicitly excluded.
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import shutil
+import tempfile
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -231,6 +233,61 @@ ALLOWLISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     }
                 },
                 "required": ["mute"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "file_list",
+            "description": "List filenames inside an allowed local user folder (Documents/Desktop/Downloads/Pictures/Videos).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory path inside allowed user folders.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "file_read",
+            "description": "Read up to 4000 UTF-8 characters from a file inside allowed user folders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path inside allowed user folders.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "file_write",
+            "description": "Atomically write UTF-8 text to a file inside allowed user folders (requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Target file path inside allowed user folders.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "UTF-8 file contents to write.",
+                    },
+                },
+                "required": ["path", "content"],
             },
         },
     },
@@ -700,16 +757,30 @@ class AllowlistedToolExecutor:
         return {"ok": False, "tool": name, "error": f"Unhandled allowlisted tool '{name}'."}
 
     def _execute_file_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        raw_path = str(args.get("path") or args.get("file_path") or args.get("target_path") or args.get("source") or args.get("src") or "").strip()
+        raw_path = str(
+            args.get("path")
+            or args.get("file_path")
+            or args.get("target_path")
+            or args.get("source")
+            or args.get("src")
+            or ""
+        ).strip()
         ok_p, resolved, err = self.policy_engine.evaluate_path(raw_path)
         if not ok_p or resolved is None:
             return {"ok": False, "tool": name, "policy_blocked": True, "error": err}
 
+        if resolved.is_symlink():
+            return {"ok": False, "tool": name, "policy_blocked": True, "error": "Symlinks are blocked by policy."}
+
         if name == "file_list":
-            if not resolved.is_dir():
+            if not resolved.exists():
                 return {"ok": False, "tool": name, "error": f"Directory not found: {resolved}"}
-            entries = sorted(p.name for p in resolved.iterdir())[:50]
-            return {"ok": True, "tool": name, "path": str(resolved), "entries": entries, "message": f"Listed {len(entries)} item(s)."}
+            real_dir = resolved.resolve(strict=True)
+            ok_real, _, err_real = self.policy_engine.evaluate_path(str(real_dir))
+            if not ok_real or real_dir != resolved or not real_dir.is_dir():
+                return {"ok": False, "tool": name, "policy_blocked": not ok_real, "error": err_real or f"Directory not found: {resolved}"}
+            entries = sorted(p.name for p in real_dir.iterdir())[:50]
+            return {"ok": True, "tool": name, "path": str(real_dir), "entries": entries, "message": f"Listed {len(entries)} item(s)."}
 
         if name == "inspect_path":
             exists = resolved.exists()
@@ -724,32 +795,73 @@ class AllowlistedToolExecutor:
             }
 
         if name == "file_read":
-            if not resolved.is_file():
+            if not resolved.exists():
                 return {"ok": False, "tool": name, "error": f"File not found: {resolved}"}
-            text = resolved.read_text(encoding="utf-8", errors="replace")[:4000]
-            return {"ok": True, "tool": name, "path": str(resolved), "content": text, "message": f"Read {resolved.name}."}
+            real_file = resolved.resolve(strict=True)
+            ok_real, _, err_real = self.policy_engine.evaluate_path(str(real_file))
+            if not ok_real or real_file != resolved or not real_file.is_file():
+                return {"ok": False, "tool": name, "policy_blocked": not ok_real, "error": err_real or f"File not found: {resolved}"}
+            text = real_file.read_text(encoding="utf-8", errors="replace")[:4000]
+            return {"ok": True, "tool": name, "path": str(real_file), "content": text, "message": f"Read {real_file.name}."}
 
         if name == "file_write":
             content = str(args.get("content") or "")
+            if resolved.parent.is_symlink():
+                return {"ok": False, "tool": name, "policy_blocked": True, "error": "Target parent directory cannot be a symlink."}
             resolved.parent.mkdir(parents=True, exist_ok=True)
-            resolved.write_text(content, encoding="utf-8")
-            return {"ok": True, "tool": name, "path": str(resolved), "bytes": len(content.encode("utf-8")), "message": f"Wrote {resolved.name}."}
+            real_parent = resolved.parent.resolve(strict=True)
+            ok_parent, _, err_parent = self.policy_engine.evaluate_path(str(real_parent))
+            if not ok_parent or real_parent != resolved.parent:
+                return {"ok": False, "tool": name, "policy_blocked": True, "error": err_parent or "Parent directory failed TOCTOU validation."}
+            payload_bytes = content.encode("utf-8")
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=str(real_parent),
+                    prefix=".victor_write_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_fh:
+                    tmp_path = tmp_fh.name
+                    tmp_fh.write(payload_bytes)
+                    tmp_fh.flush()
+                    os.fsync(tmp_fh.fileno())
+                if resolved.exists() and resolved.is_symlink():
+                    raise PermissionError("Refusing to replace symlink target.")
+                os.replace(tmp_path, str(resolved))
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            return {"ok": True, "tool": name, "path": str(resolved), "bytes": len(payload_bytes), "message": f"Wrote {resolved.name}."}
 
         if name == "file_delete":
-            if not resolved.is_file():
+            if not resolved.exists():
                 return {"ok": False, "tool": name, "error": f"File not found: {resolved}"}
-            resolved.unlink()
-            return {"ok": True, "tool": name, "path": str(resolved), "message": f"Deleted {resolved.name}."}
+            real_file = resolved.resolve(strict=True)
+            ok_real, _, err_real = self.policy_engine.evaluate_path(str(real_file))
+            if not ok_real or real_file != resolved or not real_file.is_file():
+                return {"ok": False, "tool": name, "policy_blocked": not ok_real, "error": err_real or f"File not found: {resolved}"}
+            real_file.unlink()
+            return {"ok": True, "tool": name, "path": str(real_file), "message": f"Deleted {real_file.name}."}
 
         if name == "file_move":
             raw_dest = str(args.get("destination") or args.get("dest") or "").strip()
             ok_d, dest_resolved, err_d = self.policy_engine.evaluate_path(raw_dest)
-            if not ok_d or dest_resolved is None:
-                return {"ok": False, "tool": name, "policy_blocked": True, "error": err_d}
+            if not ok_d or dest_resolved is None or dest_resolved.is_symlink():
+                return {"ok": False, "tool": name, "policy_blocked": True, "error": err_d or "Destination blocked by policy."}
             if not resolved.exists():
                 return {"ok": False, "tool": name, "error": f"Source not found: {resolved}"}
+            real_src = resolved.resolve(strict=True)
+            ok_real, _, err_real = self.policy_engine.evaluate_path(str(real_src))
+            if not ok_real or real_src != resolved:
+                return {"ok": False, "tool": name, "policy_blocked": True, "error": err_real or "Source failed TOCTOU validation."}
             dest_resolved.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(resolved), str(dest_resolved))
-            return {"ok": True, "tool": name, "source": str(resolved), "destination": str(dest_resolved), "message": f"Moved to {dest_resolved.name}."}
+            shutil.move(str(real_src), str(dest_resolved))
+            return {"ok": True, "tool": name, "source": str(real_src), "destination": str(dest_resolved), "message": f"Moved to {dest_resolved.name}."}
 
         return {"ok": False, "tool": name, "error": f"Unsupported file tool '{name}'."}

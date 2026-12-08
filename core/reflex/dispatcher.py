@@ -109,6 +109,7 @@ class ReflexDispatcher:
         policy_engine: PolicyEngine | None = None,
         audit_logger: AuditLogger | None = None,
         on_confirm_required: Callable[[dict[str, Any]], None] | None = None,
+        rag_retriever: Any | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -129,6 +130,7 @@ class ReflexDispatcher:
         self.on_store_confirm = on_store_confirm
         self.policy_engine = policy_engine or PolicyEngine()
         self.audit_logger = audit_logger or AuditLogger(self.policy_engine.profile.audit_log_path)
+        self.rag_retriever = rag_retriever
         self._default_media_reader: Any | None = None
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
@@ -296,6 +298,8 @@ class ReflexDispatcher:
                 "used_fallback": llm_resp.used_fallback,
                 "llm_latency_ms": llm_resp.latency_ms,
                 "web_tainted": bool(getattr(llm_resp, "web_tainted", False)),
+                "rag_tainted": bool(getattr(llm_resp, "rag_tainted", False)),
+                "local_only": bool(getattr(llm_resp, "local_only", False)),
             }
             if tool_results:
                 data["tool_results"] = list(tool_results)
@@ -503,11 +507,94 @@ class ReflexDispatcher:
                 )
             return res
 
+        if intent == "rag.search":
+            return self._handle_rag_search(route_result)
+
         return ReflexResult(
             handled=False,
             intent=intent,
             response_text=f"No reflex handler registered for '{intent}'.",
             error=f"Unhandled intent: {intent}",
+        )
+
+    def _handle_rag_search(self, route_result: RouteResult) -> ReflexResult:
+        query = str(route_result.args.get("query", route_result.normalized_text)).strip()
+        if not query:
+            return ReflexResult(
+                handled=False,
+                intent="rag.search",
+                response_text="What would you like me to search for in your local documents?",
+                error="Empty RAG query.",
+            )
+        retriever = self.rag_retriever
+        if retriever is None:
+            from core.rag import LocalRAGRetriever
+
+            retriever = LocalRAGRetriever(policy_engine=self.policy_engine)
+            self.rag_retriever = retriever
+
+        results = retriever.search(query, top_k=5)
+        if not results:
+            return ReflexResult(
+                handled=True,
+                intent="rag.search",
+                response_text=f"I couldn't find any matching snippets for '{query}' in your local indexed documents.",
+                data={
+                    "query": query,
+                    "results": [],
+                    "source": "local_rag",
+                    "local_only": True,
+                    "rag_tainted": True,
+                },
+            )
+
+        context_block = retriever.format_context_block(results, max_chars=2400)
+        if self.llm is not None:
+            ask_params = inspect.signature(self.llm.ask).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
+            rag_kwargs: dict[str, Any] = {"voice_mode": self.voice_mode}
+            if "local_only" in ask_params or has_varkw:
+                rag_kwargs["local_only"] = True
+            if "query_source" in ask_params or has_varkw:
+                rag_kwargs["query_source"] = "local_rag"
+            if "rag_context" in ask_params or has_varkw:
+                rag_kwargs["rag_context"] = context_block
+            if "tools" in ask_params and "tool_executor" in ask_params:
+                rag_kwargs["tools"] = ALLOWLISTED_TOOL_SCHEMAS
+                rag_kwargs["tool_executor"] = self._tool_executor
+
+            prompt = f"Answer the user's question using only the retrieved local document snippets. Question: {query}"
+            llm_resp = self.llm.ask(prompt, **rag_kwargs)
+            return ReflexResult(
+                handled=llm_resp.error is None,
+                intent="rag.search",
+                response_text=llm_resp.text,
+                data={
+                    "query": query,
+                    "results": results,
+                    "source": "local_rag",
+                    "local_only": True,
+                    "rag_tainted": True,
+                    "web_tainted": False,
+                    "provider": llm_resp.provider,
+                    "model": llm_resp.model,
+                    "llm_latency_ms": llm_resp.latency_ms,
+                },
+                error=llm_resp.error,
+            )
+
+        top_lines = "; ".join(f"{r['title']}: {r['snippet']}" for r in results[:3])
+        return ReflexResult(
+            handled=True,
+            intent="rag.search",
+            response_text=f"Found {len(results)} local document match(es): {top_lines}",
+            data={
+                "query": query,
+                "results": results,
+                "source": "local_rag",
+                "local_only": True,
+                "rag_tainted": True,
+            },
         )
 
     def _notify_memory_change(self) -> None:
@@ -621,7 +708,7 @@ class ReflexDispatcher:
             ]
             chosen = list(reversed(filtered[:2]))
             has_web_source = any(
-                str(t.get("source") or "").lower() == "web"
+                str(t.get("source") or "").lower() in {"web", "local_rag"}
                 for t in (chosen or turns)
             )
             if has_web_source and self.llm is not None and hasattr(self.llm, "mark_history_tainted"):

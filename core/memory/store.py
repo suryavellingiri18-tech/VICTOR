@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 DEFAULT_MEMORY_DB_PATH = Path("data") / "victor_memory.db"
 _CURRENT_SCHEMA_VERSION = 2
-ALLOWED_TURN_SOURCES = frozenset({"user", "model", "web", "tool", "mail"})
+ALLOWED_TURN_SOURCES = frozenset({"user", "model", "web", "tool", "mail", "local_rag"})
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _MEMORY_STOPWORDS = frozenset(
     {

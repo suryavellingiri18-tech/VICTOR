@@ -91,7 +91,15 @@ def _dispatch_text_turn_to_bus(
         try:
             raw_tools = data_dict.get("tool_results")
             tools_seq = raw_tools if isinstance(raw_tools, (list, tuple)) else None
-            turn_source = "web" if data_dict.get("web_tainted") else ("tool" if tools_seq else "user")
+            turn_source = (
+                "web"
+                if data_dict.get("web_tainted")
+                else (
+                    "local_rag"
+                    if (data_dict.get("rag_tainted") or data_dict.get("source") == "local_rag")
+                    else ("tool" if tools_seq else "user")
+                )
+            )
             memory_store.log_turn(
                 clean,
                 reflex_res.response_text,
@@ -1766,6 +1774,7 @@ def run_doctor_check(
     }
 
     from core.policy import AuditLogger, PolicyProfile
+    from core.rag import DEFAULT_RAG_DB_PATH
 
     policy_profile = PolicyProfile.from_config()
     audit_path = Path(policy_profile.audit_log_path)
@@ -1778,6 +1787,25 @@ def run_doctor_check(
         "audit_log_path": str(audit_path),
         "audit_log_exists": audit_path.is_file(),
         "audit_entries": audit_entries,
+    }
+
+    rag_db_path = Path(DEFAULT_RAG_DB_PATH)
+    rag_docs = 0
+    if rag_db_path.is_file():
+        rag_conn: sqlite3.Connection | None = None
+        try:
+            rag_conn = sqlite3.connect(f"file:{rag_db_path.resolve().as_posix()}?mode=ro", uri=True)
+            row = rag_conn.execute("SELECT COUNT(*) FROM documents;").fetchone()
+            rag_docs = int(row[0]) if row else 0
+        except Exception:
+            rag_docs = 0
+        finally:
+            if rag_conn is not None:
+                rag_conn.close()
+    rag_status = {
+        "db_path": str(rag_db_path),
+        "exists": rag_db_path.is_file(),
+        "documents": rag_docs,
     }
 
     return {
@@ -1797,6 +1825,7 @@ def run_doctor_check(
         "memory_db": db_status,
         "hud": hud_status,
         "policy": policy_status,
+        "rag": rag_status,
     }
 
 
@@ -1861,6 +1890,14 @@ def format_doctor_report(report: dict[str, Any]) -> str:
             f"[Policy] allowed_dirs={pol.get('allowed_dirs', 0)} | safe_apps={pol.get('safe_apps', 0)} | "
             f"confirm_apps={pol.get('confirm_apps', 0)} | audit={audit_state}"
         )
+    rag = report.get("rag")
+    if isinstance(rag, dict):
+        rag_state = (
+            f"{rag['db_path']} ({rag['documents']} documents)"
+            if rag.get("exists")
+            else f"{rag.get('db_path', 'data/victor_rag.db')} -> NOT INDEXED YET"
+        )
+        lines.append(f"[RAG] {rag_state}")
     lines.append("=" * 56)
     return "\n".join(lines)
 

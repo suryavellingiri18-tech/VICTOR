@@ -95,7 +95,7 @@ _EXPLORATORY_TOPIC_INSTRUCTION = (
 )
 _LEAKED_TAG_RE = re.compile(
     r"(?:\[(?:Live Web Context|Live Context|Local Memory|Locale & Time)\]|"
-    r"<<<UNTRUSTED_(?:WEB_DATA|LOCAL_DOC)_(?:START|END)>>>)\s*:?\s*",
+    r"<<<UNTRUSTED_(?:WEB_DATA|LOCAL_DOC|MAIL_DATA)_(?:START|END)>>>)\s*:?\s*",
     re.IGNORECASE,
 )
 
@@ -415,6 +415,7 @@ class HybridLLMBrain:
         query_source: str = "user",
         local_only: bool = False,
         rag_context: str | None = None,
+        mail_context: str | None = None,
     ) -> LLMResponse:
         """Query configured LLM providers in order with automatic failover and bounded tool calls."""
         prompt_text = (user_text or "").strip()
@@ -435,13 +436,18 @@ class HybridLLMBrain:
             f"{_NO_TAG_LEAKAGE_INSTRUCTION}\n\n{locale_block}"
         )
 
+        clean_rag = (rag_context or "").strip()
+        clean_mail = (mail_context or "").strip()
+        mail_tainted = bool(clean_mail) or str(query_source or "").strip().lower() == "mail"
+        effective_local_only = bool(local_only or mail_tainted)
+
         lookup_query = resolve_followup_query(
             prompt_text,
             active_topic=self._active_topic,
             history=self._history,
         )
         should_lookup = (
-            (not local_only)
+            (not effective_local_only)
             and is_source_allowed_for_live_lookup(query_source)
             and needs_live_lookup(lookup_query, source=query_source)
         )
@@ -490,7 +496,6 @@ class HybridLLMBrain:
                 )
             user_message_content = f"{prompt_text}\n\n{web_block}"
 
-        clean_rag = (rag_context or "").strip()
         if clean_rag:
             if len(clean_rag) > 2400:
                 clean_rag = f"{clean_rag[:2397].rstrip()}..."
@@ -501,11 +506,21 @@ class HybridLLMBrain:
             )
             user_message_content = f"{user_message_content}\n\n{rag_block}"
 
-        # Enforce tool gating AFTER web/local-doc lookup; disable tools across all tainted turns/sessions.
+        if clean_mail:
+            if len(clean_mail) > 2400:
+                clean_mail = f"{clean_mail[:2397].rstrip()}..."
+            mail_block = (
+                "<<<UNTRUSTED_MAIL_DATA_START>>>\n"
+                f"{clean_mail}\n"
+                "<<<UNTRUSTED_MAIL_DATA_END>>>"
+            )
+            user_message_content = f"{user_message_content}\n\n{mail_block}"
+
+        # Enforce tool gating AFTER web/local-doc/mail lookup; disable tools across all tainted turns/sessions.
         rag_tainted = bool(clean_rag) or str(query_source or "").strip().lower() == "local_rag"
         web_tainted = should_lookup or bool(live_web_snippet)
-        is_tainted = web_tainted or rag_tainted or self._history_tainted
-        if web_tainted or rag_tainted:
+        is_tainted = web_tainted or rag_tainted or mail_tainted or self._history_tainted
+        if web_tainted or rag_tainted or mail_tainted:
             self._history_tainted = True
 
         if is_tainted:
@@ -538,7 +553,7 @@ class HybridLLMBrain:
         if is_coding_query(prompt_text):
             effective_max_tokens = max(effective_max_tokens, 768)
 
-        for idx, name in enumerate(self._resolve_provider_order(prompt_text, local_only=local_only)):
+        for idx, name in enumerate(self._resolve_provider_order(prompt_text, local_only=effective_local_only)):
             provider = self.providers.get(name)
             if provider is None:
                 errors.append(f"{name}: unknown provider")
@@ -660,9 +675,10 @@ class HybridLLMBrain:
                     used_fallback=used_fallback,
                     error=None,
                     tool_results=tuple(collected_results),
-                    web_tainted=web_tainted or (self._history_tainted and not rag_tainted),
+                    web_tainted=web_tainted or (self._history_tainted and not rag_tainted and not mail_tainted),
                     rag_tainted=rag_tainted,
-                    local_only=bool(local_only),
+                    mail_tainted=mail_tainted,
+                    local_only=effective_local_only,
                 )
             except TokenBudgetExceededError as exc:
                 err_msg = f"{name}: {exc}"
@@ -696,7 +712,7 @@ class HybridLLMBrain:
         summary = "; ".join(errors) if errors else "No LLM providers configured."
         offline_msg = (
             "Local Ollama is unreachable right now and cloud providers are disabled in local-only privacy mode."
-            if local_only
+            if effective_local_only
             else "I'm currently offline — neither local Ollama nor a cloud LLM is reachable right now."
         )
         return LLMResponse(
@@ -706,6 +722,7 @@ class HybridLLMBrain:
             latency_ms=round(total_ms, 2),
             used_fallback=False,
             error=summary,
-            local_only=bool(local_only),
+            local_only=effective_local_only,
             rag_tainted=rag_tainted,
+            mail_tainted=mail_tainted,
         )

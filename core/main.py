@@ -95,9 +95,13 @@ def _dispatch_text_turn_to_bus(
                 "web"
                 if data_dict.get("web_tainted")
                 else (
-                    "local_rag"
-                    if (data_dict.get("rag_tainted") or data_dict.get("source") == "local_rag")
-                    else ("tool" if tools_seq else "user")
+                    "mail"
+                    if (data_dict.get("mail_tainted") or data_dict.get("source") == "mail")
+                    else (
+                        "local_rag"
+                        if (data_dict.get("rag_tainted") or data_dict.get("source") == "local_rag")
+                        else ("tool" if tools_seq else "user")
+                    )
                 )
             )
             memory_store.log_turn(
@@ -1773,6 +1777,7 @@ def run_doctor_check(
         "porcelain_bg": (h_dir / "public" / "backgrounds" / "victor-web-porcelain.png").is_file(),
     }
 
+    from core.mail import DEFAULT_MAIL_DB_PATH, ReadOnlyGmailClient
     from core.policy import AuditLogger, PolicyProfile
     from core.rag import DEFAULT_RAG_DB_PATH
 
@@ -1808,6 +1813,31 @@ def run_doctor_check(
         "documents": rag_docs,
     }
 
+    mail_db_path = Path(DEFAULT_MAIL_DB_PATH)
+    mail_msgs = 0
+    if mail_db_path.is_file():
+        mail_conn: sqlite3.Connection | None = None
+        try:
+            mail_conn = sqlite3.connect(f"file:{mail_db_path.resolve().as_posix()}?mode=ro", uri=True)
+            row = mail_conn.execute("SELECT COUNT(*) FROM messages;").fetchone()
+            mail_msgs = int(row[0]) if row else 0
+        except Exception:
+            mail_msgs = 0
+        finally:
+            if mail_conn is not None:
+                mail_conn.close()
+    mail_oauth_configured = False
+    try:
+        mail_oauth_configured = ReadOnlyGmailClient().is_configured()
+    except Exception:
+        mail_oauth_configured = False
+    mail_status = {
+        "db_path": str(mail_db_path),
+        "exists": mail_db_path.is_file(),
+        "messages": mail_msgs,
+        "oauth_configured": mail_oauth_configured,
+    }
+
     return {
         "app_name": __app_name__,
         "version": __version__,
@@ -1826,6 +1856,7 @@ def run_doctor_check(
         "hud": hud_status,
         "policy": policy_status,
         "rag": rag_status,
+        "mail": mail_status,
     }
 
 
@@ -1898,6 +1929,15 @@ def format_doctor_report(report: dict[str, Any]) -> str:
             else f"{rag.get('db_path', 'data/victor_rag.db')} -> NOT INDEXED YET"
         )
         lines.append(f"[RAG] {rag_state}")
+    mail = report.get("mail")
+    if isinstance(mail, dict):
+        oauth_state = "CONFIGURED" if mail.get("oauth_configured") else "UNCONFIGURED"
+        mail_state = (
+            f"{mail['db_path']} ({mail['messages']} messages) | oauth={oauth_state}"
+            if mail.get("exists")
+            else f"{mail.get('db_path', 'data/victor_mail.db')} -> NOT CACHED YET | oauth={oauth_state}"
+        )
+        lines.append(f"[Mail] {mail_state}")
     lines.append("=" * 56)
     return "\n".join(lines)
 

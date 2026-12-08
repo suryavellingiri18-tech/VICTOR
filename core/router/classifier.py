@@ -372,7 +372,11 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
-        # 1b. Persistent memory, personal task, & local document RAG reflexes (checked before compound splitter)
+        # 1b. Persistent memory, personal task, local mail, & document RAG reflexes (checked before compound splitter)
+        mail_match = self._match_mail(lowered, normalized, raw_text)
+        if mail_match is not None:
+            return mail_match
+
         rag_match = self._match_local_rag(lowered, normalized, raw_text)
         if rag_match is not None:
             return rag_match
@@ -710,6 +714,78 @@ class IntentRouter:
                     normalized_text=normalized,
                     raw_text=raw_text,
                 )
+
+        return None
+
+    def _match_mail(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
+        if lowered in {
+            "search my emails",
+            "search emails",
+            "search my email",
+            "search my mail",
+            "find in my emails",
+            "find emails",
+            "look in my emails",
+        }:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.mail_search",
+                args={"prompt": "What subject, keyword, or sender should I search for in your emails?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        from_match = re.match(
+            r"^(?:(?:any|check|search|find|show|get|do\s+i\s+have\s+any)\s+(?:my\s+|new\s+|recent\s+)?)?"
+            r"(?:e-?mails?|mails?|messages?)\s+from\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if from_match:
+            sender = from_match.group(1).strip().rstrip("?.!")
+            if sender:
+                return RouteResult(
+                    route=RouteType.REFLEX,
+                    intent="mail.search",
+                    args={"sender": sender, "query": ""},
+                    confidence=0.95,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+
+        search_match = re.match(
+            r"^(?:search\s+(?:my\s+)?(?:e-?mails?|mail|inbox)\s+(?:for|about)|"
+            r"(?:find|look)\s+(?:in\s+(?:my\s+)?(?:e-?mails?|mail|inbox)|(?:e-?mails?|mails?))\s+(?:for|about))\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if search_match:
+            query = search_match.group(1).strip().rstrip("?.!")
+            if query:
+                return RouteResult(
+                    route=RouteType.REFLEX,
+                    intent="mail.search",
+                    args={"query": query, "sender": ""},
+                    confidence=0.95,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+
+        if re.match(
+            r"^(?:check|summarize|summarise|read|show|get|any|what(?:'s|\s+is)\s+in)\s+"
+            r"(?:(?:my|the)\s+)?(?:(?:recent|latest|new|unread)\s+)?(?:e-?mails?|mail|inbox)"
+            r"(?:\s+(?:and\s+summarize(?:\s+them)?|summary))?$",
+            lowered,
+        ) or lowered in {"latest emails", "recent emails", "mail summary", "email summary"}:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="mail.summary",
+                args={"limit": 5},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
 
         return None
 

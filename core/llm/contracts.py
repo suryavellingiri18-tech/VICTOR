@@ -178,6 +178,7 @@ class LLMResponse:
     tool_results: tuple[dict[str, Any], ...] = ()
     web_tainted: bool = False
     rag_tainted: bool = False
+    mail_tainted: bool = False
     local_only: bool = False
 
 

@@ -110,6 +110,8 @@ class ReflexDispatcher:
         audit_logger: AuditLogger | None = None,
         on_confirm_required: Callable[[dict[str, Any]], None] | None = None,
         rag_retriever: Any | None = None,
+        mail_store: Any | None = None,
+        mail_client: Any | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -131,6 +133,8 @@ class ReflexDispatcher:
         self.policy_engine = policy_engine or PolicyEngine()
         self.audit_logger = audit_logger or AuditLogger(self.policy_engine.profile.audit_log_path)
         self.rag_retriever = rag_retriever
+        self.mail_store = mail_store
+        self.mail_client = mail_client
         self._default_media_reader: Any | None = None
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
@@ -299,6 +303,7 @@ class ReflexDispatcher:
                 "llm_latency_ms": llm_resp.latency_ms,
                 "web_tainted": bool(getattr(llm_resp, "web_tainted", False)),
                 "rag_tainted": bool(getattr(llm_resp, "rag_tainted", False)),
+                "mail_tainted": bool(getattr(llm_resp, "mail_tainted", False)),
                 "local_only": bool(getattr(llm_resp, "local_only", False)),
             }
             if tool_results:
@@ -510,11 +515,127 @@ class ReflexDispatcher:
         if intent == "rag.search":
             return self._handle_rag_search(route_result)
 
+        if intent in {"mail.search", "mail.summary"}:
+            return self._handle_mail_intent(route_result)
+
         return ReflexResult(
             handled=False,
             intent=intent,
             response_text=f"No reflex handler registered for '{intent}'.",
             error=f"Unhandled intent: {intent}",
+        )
+
+    def _handle_mail_intent(self, route_result: RouteResult) -> ReflexResult:
+        intent = route_result.intent
+        query = str(route_result.args.get("query", "")).strip()
+        sender = str(route_result.args.get("sender", "")).strip()
+        limit = max(1, min(10, int(route_result.args.get("limit", 5))))
+
+        if intent == "mail.search" and not query and not sender:
+            return ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text="What keyword or sender should I search for in your emails?",
+                error="Empty mail search query.",
+            )
+
+        store = self.mail_store
+        if store is None:
+            from core.mail import MailStore
+
+            store = MailStore()
+            self.mail_store = store
+
+        if self.mail_client is not None:
+            try:
+                if hasattr(self.mail_client, "is_configured") and self.mail_client.is_configured():
+                    self.mail_client.sync_recent(max_results=max(10, limit))
+            except Exception:
+                pass
+
+        if intent == "mail.summary" and not query:
+            results = store.list_recent(limit=limit, sender=sender or None)
+        else:
+            results = store.search(query, sender=sender or None, top_k=limit)
+
+        if not results:
+            target = sender or query
+            msg = (
+                f"I couldn't find any cached emails matching '{target}'."
+                if target
+                else "Your local mail cache doesn't have any emails yet."
+            )
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=msg,
+                data={
+                    "query": query,
+                    "sender": sender,
+                    "results": [],
+                    "source": "mail",
+                    "local_only": True,
+                    "mail_tainted": True,
+                    "web_tainted": False,
+                },
+            )
+
+        context_block = store.format_context_block(results, max_chars=2400)
+        if self.llm is not None:
+            ask_params = inspect.signature(self.llm.ask).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
+            mail_kwargs: dict[str, Any] = {"voice_mode": self.voice_mode}
+            if "local_only" in ask_params or has_varkw:
+                mail_kwargs["local_only"] = True
+            if "query_source" in ask_params or has_varkw:
+                mail_kwargs["query_source"] = "mail"
+            if "mail_context" in ask_params or has_varkw:
+                mail_kwargs["mail_context"] = context_block
+            if "tools" in ask_params and "tool_executor" in ask_params:
+                mail_kwargs["tools"] = ALLOWLISTED_TOOL_SCHEMAS
+                mail_kwargs["tool_executor"] = self._tool_executor
+
+            if intent == "mail.summary":
+                prompt = "Summarize these recent cached emails concisely using only the provided mail snippets."
+            elif sender and not query:
+                prompt = f"Answer concisely about emails from {sender} using only the provided mail snippets."
+            else:
+                prompt = f"Answer the user's email query '{query}' using only the provided mail snippets."
+
+            llm_resp = self.llm.ask(prompt, **mail_kwargs)
+            return ReflexResult(
+                handled=llm_resp.error is None,
+                intent=intent,
+                response_text=llm_resp.text,
+                data={
+                    "query": query,
+                    "sender": sender,
+                    "results": results,
+                    "source": "mail",
+                    "local_only": True,
+                    "mail_tainted": True,
+                    "web_tainted": False,
+                    "provider": llm_resp.provider,
+                    "model": llm_resp.model,
+                    "llm_latency_ms": llm_resp.latency_ms,
+                },
+                error=llm_resp.error,
+            )
+
+        top_lines = "; ".join(f"{r['sender']}: {r['subject']}" for r in results[:3])
+        return ReflexResult(
+            handled=True,
+            intent=intent,
+            response_text=f"Found {len(results)} cached email(s): {top_lines}",
+            data={
+                "query": query,
+                "sender": sender,
+                "results": results,
+                "source": "mail",
+                "local_only": True,
+                "mail_tainted": True,
+                "web_tainted": False,
+            },
         )
 
     def _handle_rag_search(self, route_result: RouteResult) -> ReflexResult:
@@ -708,7 +829,7 @@ class ReflexDispatcher:
             ]
             chosen = list(reversed(filtered[:2]))
             has_web_source = any(
-                str(t.get("source") or "").lower() in {"web", "local_rag"}
+                str(t.get("source") or "").lower() in {"web", "local_rag", "mail"}
                 for t in (chosen or turns)
             )
             if has_web_source and self.llm is not None and hasattr(self.llm, "mark_history_tainted"):

@@ -411,9 +411,13 @@ class VictorAssistant:
                     "web"
                     if data_dict.get("web_tainted")
                     else (
-                        "local_rag"
-                        if (data_dict.get("rag_tainted") or data_dict.get("source") == "local_rag")
-                        else ("tool" if tools_seq else "user")
+                        "mail"
+                        if (data_dict.get("mail_tainted") or data_dict.get("source") == "mail")
+                        else (
+                            "local_rag"
+                            if (data_dict.get("rag_tainted") or data_dict.get("source") == "local_rag")
+                            else ("tool" if tools_seq else "user")
+                        )
                     )
                 )
                 self.memory_store.log_turn(

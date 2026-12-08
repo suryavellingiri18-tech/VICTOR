@@ -28,10 +28,19 @@ from core.reflex.system_reflex import MockSystemActionBackend, SystemReflexHandl
 from core.router.classifier import IntentRouter
 
 
-def _encode_client_frame(opcode: int, payload: bytes, *, masked: bool = True) -> bytes:
+def _encode_client_frame(
+    opcode: int,
+    payload: bytes,
+    *,
+    masked: bool = True,
+    fin: bool = True,
+    rsv: int = 0,
+) -> bytes:
     length = len(payload)
     mask_bit = 0x80 if masked else 0x00
-    header = bytearray([0x80 | (opcode & 0x0F)])
+    fin_bit = 0x80 if fin else 0x00
+    rsv_bits = (rsv & 0x07) << 4
+    header = bytearray([fin_bit | rsv_bits | (opcode & 0x0F)])
     if length < 126:
         header.append(mask_bit | length)
     elif length < 65536:
@@ -294,6 +303,302 @@ class Stage70bWebSocketSecurityTests(unittest.TestCase):
         finally:
             if sock is not None:
                 sock.close()
+            bridge.stop()
+
+    def test_authenticated_client_survives_past_auth_timeout_with_real_clock(self) -> None:
+        bus = EventBus()
+        commands: list[dict[str, object]] = []
+        bridge = WebSocketEventBridge(
+            bus,
+            host="127.0.0.1",
+            port=0,
+            on_command=commands.append,
+            auth_token="long-lived-session-token",
+            auth_timeout_s=0.15,
+            idle_timeout_s=5.0,
+        )
+        bridge.start()
+        sock = None
+        try:
+            sock, head, rx = _raw_upgrade("127.0.0.1", bridge.port)
+            self.assertIn("101 Switching Protocols", head)
+            sock.sendall(
+                _encode_client_frame(
+                    0x1,
+                    json.dumps({"cmd": "auth", "token": "long-lived-session-token"}).encode("utf-8"),
+                )
+            )
+            snap = _read_ws_with_timeout(sock, rx, timeout_s=1.5)
+            self.assertIsNotNone(snap)
+            self.assertEqual(json.loads(snap[2].decode("utf-8"))["type"], "SNAPSHOT")
+
+            # Wait strictly > 2x auth_timeout_s on the real clock without mocking clock_fn
+            time.sleep(0.35)
+
+            bus.emit(EventType.USER_TRANSCRIPT, {"text": "still connected past auth_timeout"})
+            ev_frame = _read_ws_with_timeout(sock, rx, timeout_s=1.5)
+            self.assertIsNotNone(ev_frame)
+            self.assertEqual(ev_frame[1], 0x1)
+            ev_obj = json.loads(ev_frame[2].decode("utf-8"))
+            self.assertEqual(ev_obj["type"], "USER_TRANSCRIPT")
+            self.assertEqual(ev_obj["payload"]["text"], "still connected past auth_timeout")
+
+            sock.sendall(_encode_client_frame(0x1, json.dumps({"cmd": "stop_tts"}).encode("utf-8")))
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not commands:
+                time.sleep(0.01)
+            self.assertEqual(commands, [{"cmd": "stop_tts"}])
+        finally:
+            if sock is not None:
+                sock.close()
+            bridge.stop()
+
+    def test_post_auth_idle_timeout_keepalive_and_disconnect(self) -> None:
+        bus = EventBus()
+        bridge = WebSocketEventBridge(
+            bus,
+            host="127.0.0.1",
+            port=0,
+            auth_token="idle-token",
+            auth_timeout_s=0.5,
+            idle_timeout_s=0.30,
+        )
+        bridge.start()
+        sock_keepalive = sock_idle = None
+        try:
+            # 1. Keepalive client replies PONG to server PING and survives past idle_timeout_s
+            sock_keepalive, _h1, rx1 = _raw_upgrade("127.0.0.1", bridge.port)
+            sock_keepalive.sendall(
+                _encode_client_frame(0x1, json.dumps({"cmd": "auth", "token": "idle-token"}).encode("utf-8"))
+            )
+            _ = _read_ws_with_timeout(sock_keepalive, rx1, timeout_s=1.5)  # SNAPSHOT
+
+            ping_frame = _read_ws_with_timeout(sock_keepalive, rx1, timeout_s=1.0)
+            self.assertIsNotNone(ping_frame)
+            self.assertEqual(ping_frame[1], 0x9)  # Server keepalive PING
+            sock_keepalive.sendall(_encode_client_frame(0xA, ping_frame[2]))
+
+            time.sleep(0.20)
+            bus.emit(EventType.USER_TRANSCRIPT, {"text": "alive after pong"})
+            live_ev = _read_ws_with_timeout(sock_keepalive, rx1, timeout_s=1.0)
+            self.assertIsNotNone(live_ev)
+            self.assertEqual(live_ev[1], 0x1)
+
+            # 2. Completely silent client is closed cleanly at idle_timeout_s
+            sock_idle, _h2, rx2 = _raw_upgrade("127.0.0.1", bridge.port)
+            sock_idle.sendall(
+                _encode_client_frame(0x1, json.dumps({"cmd": "auth", "token": "idle-token"}).encode("utf-8"))
+            )
+            _ = _read_ws_with_timeout(sock_idle, rx2, timeout_s=1.5)  # SNAPSHOT
+
+            seen_close = False
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not seen_close:
+                f = _read_ws_with_timeout(sock_idle, rx2, timeout_s=0.5)
+                if f is None:
+                    break
+                if f[1] == 0x8:
+                    seen_close = True
+            self.assertTrue(seen_close)
+        finally:
+            for s in (sock_keepalive, sock_idle):
+                if s is not None:
+                    s.close()
+            bridge.stop()
+
+    def test_slowloris_http_header_timeout_closes_incomplete_upgrade(self) -> None:
+        bus = EventBus()
+        bridge = WebSocketEventBridge(
+            bus,
+            host="127.0.0.1",
+            port=0,
+            header_timeout_s=0.20,
+        )
+        bridge.start()
+        sock = None
+        try:
+            sock = socket.create_connection(("127.0.0.1", bridge.port), timeout=2.0)
+            sock.sendall(f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{bridge.port}\r\n".encode("ascii"))
+            sock.settimeout(1.5)
+            chunks = bytearray()
+            while True:
+                data = sock.recv(1024)
+                if not data:
+                    break
+                chunks.extend(data)
+            self.assertIn(b"408 Request Timeout", bytes(chunks))
+        finally:
+            if sock is not None:
+                sock.close()
+            bridge.stop()
+
+    def test_duplicate_host_missing_version_and_invalid_key_rejected_with_400(self) -> None:
+        bus = EventBus()
+        bridge = WebSocketEventBridge(bus, host="127.0.0.1", port=0)
+        bridge.start()
+        try:
+            valid_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            cases = [
+                # Duplicate Host header
+                (
+                    f"GET / HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{bridge.port}\r\n"
+                    f"Host: localhost:{bridge.port}\r\n"
+                    f"Origin: http://127.0.0.1:5173\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {valid_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ),
+                # Missing Sec-WebSocket-Version
+                (
+                    f"GET / HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{bridge.port}\r\n"
+                    f"Origin: http://127.0.0.1:5173\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {valid_key}\r\n\r\n"
+                ),
+                # Wrong Sec-WebSocket-Version
+                (
+                    f"GET / HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{bridge.port}\r\n"
+                    f"Origin: http://127.0.0.1:5173\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {valid_key}\r\nSec-WebSocket-Version: 12\r\n\r\n"
+                ),
+                # Invalid non-16-byte Sec-WebSocket-Key
+                (
+                    f"GET / HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{bridge.port}\r\n"
+                    f"Origin: http://127.0.0.1:5173\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {base64.b64encode(b'short').decode('ascii')}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ),
+            ]
+            for req in cases:
+                sock = socket.create_connection(("127.0.0.1", bridge.port), timeout=2.0)
+                try:
+                    sock.sendall(req.encode("ascii"))
+                    resp = sock.recv(1024).decode("ascii", errors="replace")
+                    self.assertIn("400 Bad Request", resp)
+                finally:
+                    sock.close()
+        finally:
+            bridge.stop()
+
+    def test_1002_socket_close_on_rsv_reserved_opcode_and_mid_fragment_text_frame(self) -> None:
+        bus = EventBus()
+        commands: list[dict[str, object]] = []
+        bridge = WebSocketEventBridge(
+            bus,
+            host="127.0.0.1",
+            port=0,
+            on_command=commands.append,
+            auth_token="proto-1002-token",
+        )
+        bridge.start()
+        try:
+            bad_sequences = [
+                # Non-zero RSV1 bit on valid TEXT opcode
+                [_encode_client_frame(0x1, json.dumps({"cmd": "stop_tts"}).encode("utf-8"), rsv=0x4)],
+                # Reserved non-control opcode 0x3
+                [_encode_client_frame(0x3, b"reserved")],
+                # Mid-fragment: start un-finished TEXT fragment then send non-continuation TEXT frame
+                [
+                    _encode_client_frame(0x1, b'{"cmd":', fin=False),
+                    _encode_client_frame(0x1, json.dumps({"cmd": "stop_tts"}).encode("utf-8"), fin=True),
+                ],
+            ]
+            for frames in bad_sequences:
+                sock, _head, rx = _raw_upgrade("127.0.0.1", bridge.port)
+                try:
+                    sock.sendall(
+                        _encode_client_frame(
+                            0x1, json.dumps({"cmd": "auth", "token": "proto-1002-token"}).encode("utf-8")
+                        )
+                    )
+                    snap = _read_ws_with_timeout(sock, rx, timeout_s=1.5)
+                    self.assertIsNotNone(snap)
+
+                    for raw_frame in frames:
+                        sock.sendall(raw_frame)
+
+                    close_frame = _read_ws_with_timeout(sock, rx, timeout_s=1.5)
+                    self.assertIsNotNone(close_frame)
+                    self.assertEqual(close_frame[1], 0x8)
+                    self.assertEqual(struct.unpack("!H", close_frame[2][:2])[0], 1002)
+
+                    # Verify server also closes the TCP socket cleanly after sending 1002
+                    eof_frame = _read_ws_with_timeout(sock, rx, timeout_s=1.0)
+                    self.assertIsNone(eof_frame)
+                finally:
+                    sock.close()
+            self.assertEqual(commands, [])
+        finally:
+            bridge.stop()
+
+    def test_preauth_and_client_caps_are_enforced_independently(self) -> None:
+        bus = EventBus()
+        bridge = WebSocketEventBridge(
+            bus,
+            host="127.0.0.1",
+            port=0,
+            auth_token="cap-token",
+            max_preauth=2,
+            max_clients=2,
+            header_timeout_s=2.0,
+            auth_timeout_s=2.0,
+        )
+        bridge.start()
+        sockets: list[socket.socket] = []
+        try:
+            # 1. Hold 2 pre-auth sockets open -> 3rd gets 503 Service Unavailable
+            for _ in range(2):
+                s = socket.create_connection(("127.0.0.1", bridge.port), timeout=2.0)
+                s.sendall(f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{bridge.port}\r\n".encode("ascii"))
+                sockets.append(s)
+
+            # Give accept thread a moment to enter both pre-auth handlers
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and bridge._preauth_count < 2:
+                time.sleep(0.01)
+
+            s_pre_overflow = socket.create_connection(("127.0.0.1", bridge.port), timeout=2.0)
+            sockets.append(s_pre_overflow)
+            resp_503 = s_pre_overflow.recv(1024).decode("ascii", errors="replace")
+            self.assertIn("503 Service Unavailable", resp_503)
+
+            # Close those 2 stalled pre-auth sockets cleanly so new upgrades can pass pre-auth slot
+            for s in sockets[:2]:
+                s.close()
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and bridge._preauth_count > 0:
+                time.sleep(0.01)
+
+            # 2. Authenticate 2 full clients -> 3rd authenticated connection exceeds max_clients=2
+            for _ in range(2):
+                sc, _hd, rx = _raw_upgrade("127.0.0.1", bridge.port)
+                sockets.append(sc)
+                sc.sendall(
+                    _encode_client_frame(0x1, json.dumps({"cmd": "auth", "token": "cap-token"}).encode("utf-8"))
+                )
+                snap = _read_ws_with_timeout(sc, rx, timeout_s=1.5)
+                self.assertIsNotNone(snap)
+                self.assertEqual(json.loads(snap[2].decode("utf-8"))["type"], "SNAPSHOT")
+
+            sc3, _hd3, rx3 = _raw_upgrade("127.0.0.1", bridge.port)
+            sockets.append(sc3)
+            sc3.sendall(
+                _encode_client_frame(0x1, json.dumps({"cmd": "auth", "token": "cap-token"}).encode("utf-8"))
+            )
+            rej_frame = _read_ws_with_timeout(sc3, rx3, timeout_s=1.5)
+            self.assertIsNotNone(rej_frame)
+            self.assertEqual(rej_frame[1], 0x8)
+            self.assertEqual(struct.unpack("!H", rej_frame[2][:2])[0], 1013)
+        finally:
+            for s in sockets:
+                try:
+                    s.close()
+                except OSError:
+                    pass
             bridge.stop()
 
 

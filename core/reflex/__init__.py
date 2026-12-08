@@ -5,7 +5,14 @@ Stage 2A: Sub-millisecond math, system, and Windows window control reflexes.
 
 from __future__ import annotations
 
-from core.reflex.confirmation import PendingConfirmation, PendingConfirmationStore
+from core.reflex.confirmation import (
+    CONTENT_BOUND_TOOLS,
+    PendingConfirmation,
+    PendingConfirmationCapacityError,
+    PendingConfirmationStore,
+    canonical_args_digest,
+    summarize_action_args,
+)
 from core.reflex.contracts import ReflexResult
 from core.reflex.dispatcher import ReflexDispatcher
 from core.reflex.math_eval import SafeMathEvaluator, normalize_math_expression
@@ -30,8 +37,12 @@ from core.reflex.window_control import (
 )
 
 __all__ = [
+    "CONTENT_BOUND_TOOLS",
     "PendingConfirmation",
+    "PendingConfirmationCapacityError",
     "PendingConfirmationStore",
+    "canonical_args_digest",
+    "summarize_action_args",
     "ReflexResult",
     "ReflexDispatcher",
     "SafeMathEvaluator",

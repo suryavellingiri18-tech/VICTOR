@@ -347,7 +347,7 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
-        num_sel = re.fullmatch(r"(?:(?:number|option|choice)\s+|#)?([1-9])", lowered)
+        num_sel = re.fullmatch(r"(?:(?:confirm|number|option|choice)\s+|#)?([1-9])", lowered)
         if num_sel:
             return RouteResult(
                 route=RouteType.REFLEX,

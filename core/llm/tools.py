@@ -9,10 +9,19 @@ are explicitly excluded.
 from __future__ import annotations
 
 import math
+from pathlib import Path
+import shutil
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from core.llm.contracts import LLMToolCall
+from core.policy import (
+    TIER_BLOCKED,
+    TIER_CONFIRM,
+    TIER_READ_ONLY,
+    AuditLogger,
+    PolicyEngine,
+)
 
 if TYPE_CHECKING:
     from core.reflex.contracts import ReflexResult
@@ -242,7 +251,7 @@ _WINDOW_TOOL_TO_INTENT: dict[str, str] = {
 
 
 class AllowlistedToolExecutor:
-    """Executes only explicitly allowlisted tools against deterministic handlers."""
+    """Executes only explicitly allowlisted tools gated by PolicyEngine and AuditLogger."""
 
     def __init__(
         self,
@@ -255,6 +264,12 @@ class AllowlistedToolExecutor:
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+        policy_engine: PolicyEngine | None = None,
+        audit_logger: AuditLogger | None = None,
+        confirmation_store: Any | None = None,
+        on_confirm_required: Callable[[dict[str, Any]], None] | None = None,
+        source: str = "llm_tool",
+        file_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator
         self.system_handler = system_handler
@@ -265,6 +280,12 @@ class AllowlistedToolExecutor:
         self._clock = clock_fn or time.perf_counter
         self._recent_launch_until_mono: float = 0.0
         self.on_tool_call = on_tool_call
+        self.policy_engine = policy_engine or PolicyEngine()
+        self.audit_logger = audit_logger or AuditLogger(self.policy_engine.profile.audit_log_path)
+        self.confirmation_store = confirmation_store
+        self.on_confirm_required = on_confirm_required
+        self.source = str(source or "llm_tool").strip() or "llm_tool"
+        self._file_handlers = dict(file_handlers or {})
 
     @staticmethod
     def _from_reflex(tool_name: str, res: ReflexResult) -> dict[str, Any]:
@@ -280,32 +301,283 @@ class AllowlistedToolExecutor:
             out["error"] = res.error
         return out
 
+    def _emit_tool_callback(self, tool_name: str, result: dict[str, Any]) -> None:
+        if self.on_tool_call is None:
+            return
+        try:
+            self.on_tool_call(
+                {
+                    "tool_name": str(result.get("tool") or tool_name),
+                    "ok": bool(result.get("ok", False)),
+                    "summary": str(result.get("message") or result.get("error") or ""),
+                    "intent": str(result.get("intent") or ""),
+                }
+            )
+        except Exception:
+            pass
+
+    def _log_audit(
+        self,
+        *,
+        tool_name: str,
+        tier: str,
+        decision: str,
+        args: dict[str, Any],
+        success: bool,
+        start_mono: float,
+        reason: str = "",
+        action_id: str = "",
+        strict: bool = False,
+    ) -> None:
+        latency_ms = max(0.0, (self._clock() - start_mono) * 1000.0)
+        try:
+            self.audit_logger.log_event(
+                source=self.source,
+                tool_name=tool_name,
+                tier=tier,
+                decision=decision,
+                args=args,
+                success=success,
+                latency_ms=latency_ms,
+                reason=reason,
+                action_id=action_id,
+            )
+        except Exception:
+            if strict:
+                raise
+
     def __call__(self, tool_call: LLMToolCall) -> dict[str, Any]:
-        result = self._execute(tool_call)
-        if self.on_tool_call is not None:
-            try:
-                self.on_tool_call(
-                    {
-                        "tool_name": str(result.get("tool") or tool_call.name),
-                        "ok": bool(result.get("ok", False)),
-                        "summary": str(result.get("message") or result.get("error") or ""),
-                        "intent": str(result.get("intent") or ""),
-                    }
+        t0 = self._clock()
+        name = (tool_call.name or "").strip().lower()
+        args = dict(tool_call.arguments) if isinstance(tool_call.arguments, dict) else {}
+
+        decision = self.policy_engine.evaluate(
+            name,
+            args,
+            context={"source": self.source},
+        )
+        effective_args = dict(decision.resolved_args) if decision.resolved_args else args
+
+        # 1. Blocked tier: audit denial BEFORE returning structured policy-blocked result
+        if decision.tier == TIER_BLOCKED:
+            self._log_audit(
+                tool_name=name,
+                tier=TIER_BLOCKED,
+                decision="denied",
+                args=args,
+                success=False,
+                start_mono=t0,
+                reason=decision.reason,
+                strict=False,
+            )
+            result = {
+                "ok": False,
+                "tool": name,
+                "tier": TIER_BLOCKED,
+                "policy_blocked": True,
+                "error": decision.reason,
+            }
+            self._emit_tool_callback(name, result)
+            return result
+
+        # 2. Confirm tier: fail-closed when no store attached, enforce (action, target_key, args_digest) + fail-closed audit
+        audit_decision = "allow"
+        approved_action_id = ""
+        if decision.tier == TIER_CONFIRM:
+            from core.reflex.confirmation import (
+                CONTENT_BOUND_TOOLS,
+                PendingConfirmationCapacityError,
+                canonical_args_digest,
+                summarize_action_args,
+            )
+
+            if self.confirmation_store is None:
+                reason = "Confirmation required but no PendingConfirmationStore is attached (fail-closed)."
+                self._log_audit(
+                    tool_name=name,
+                    tier=TIER_CONFIRM,
+                    decision="denied",
+                    args=args,
+                    success=False,
+                    start_mono=t0,
+                    reason=reason,
+                    strict=False,
                 )
-            except Exception:
-                pass
+                result = {
+                    "ok": False,
+                    "tool": name,
+                    "tier": TIER_CONFIRM,
+                    "requires_confirmation": True,
+                    "policy_blocked": True,
+                    "error": reason,
+                }
+                self._emit_tool_callback(name, result)
+                return result
+
+            args_digest = canonical_args_digest(effective_args) if name in CONTENT_BOUND_TOOLS else ""
+            approved = self.confirmation_store.consume_approved(
+                action=decision.action,
+                target_key=decision.target_key,
+                args_digest=args_digest,
+            )
+            if approved is None:
+                base_summary = decision.summary or f"Confirm {name}"
+                preview = summarize_action_args(name, effective_args)
+                full_summary = (
+                    f"{base_summary} {preview}".strip()
+                    if (preview and preview not in base_summary)
+                    else base_summary
+                )
+                try:
+                    pending = self.confirmation_store.issue(
+                        action=decision.action,
+                        summary=full_summary,
+                        payload={
+                            "tool_name": name,
+                            "arguments": effective_args,
+                            "target_key": decision.target_key,
+                        },
+                        source=self.source,
+                        target_key=decision.target_key,
+                        args_digest=args_digest,
+                    )
+                except PendingConfirmationCapacityError as cap_err:
+                    self._log_audit(
+                        tool_name=name,
+                        tier=TIER_CONFIRM,
+                        decision="denied",
+                        args=effective_args,
+                        success=False,
+                        start_mono=t0,
+                        reason=str(cap_err),
+                        strict=False,
+                    )
+                    result = {
+                        "ok": False,
+                        "tool": name,
+                        "tier": TIER_CONFIRM,
+                        "requires_confirmation": False,
+                        "policy_blocked": True,
+                        "message": str(cap_err),
+                        "error": str(cap_err),
+                    }
+                    self._emit_tool_callback(name, result)
+                    return result
+
+                try:
+                    self._log_audit(
+                        tool_name=name,
+                        tier=TIER_CONFIRM,
+                        decision="confirm_required",
+                        args=effective_args,
+                        success=False,
+                        start_mono=t0,
+                        reason=decision.reason,
+                        action_id=pending.action_id,
+                        strict=True,
+                    )
+                except Exception as audit_err:
+                    self.confirmation_store.consume_by_action_id(pending.action_id)
+                    fail_msg = f"Audit logging failed; confirm-tier request aborted (fail-closed): {audit_err}"
+                    result = {
+                        "ok": False,
+                        "tool": name,
+                        "tier": TIER_CONFIRM,
+                        "policy_blocked": True,
+                        "error": fail_msg,
+                    }
+                    self._emit_tool_callback(name, result)
+                    return result
+
+                if self.on_confirm_required is not None:
+                    try:
+                        self.on_confirm_required(
+                            {
+                                "action_id": pending.action_id,
+                                "action": pending.action,
+                                "summary": pending.summary,
+                                "expires_in_s": int(round(self.confirmation_store.ttl_s)),
+                            }
+                        )
+                    except Exception:
+                        pass
+                result = {
+                    "ok": False,
+                    "tool": name,
+                    "tier": TIER_CONFIRM,
+                    "requires_confirmation": True,
+                    "action_id": pending.action_id,
+                    "action": pending.action,
+                    "target_key": decision.target_key,
+                    "message": (
+                        f"Confirmation required: {pending.summary}. "
+                        "Confirm in HUD or say 'yes' to proceed."
+                    ),
+                    "error": decision.reason,
+                }
+                self._emit_tool_callback(name, result)
+                return result
+
+            # Write confirm-tier audit intent BEFORE executing handler; abort if audit logging fails
+            try:
+                self._log_audit(
+                    tool_name=name,
+                    tier=TIER_CONFIRM,
+                    decision="confirmed",
+                    args=effective_args,
+                    success=True,
+                    start_mono=t0,
+                    reason=f"Confirmed execution intent: {decision.reason}",
+                    action_id=approved.action_id,
+                    strict=True,
+                )
+            except Exception as audit_err:
+                fail_msg = f"Audit logging failed; confirm-tier execution aborted (fail-closed): {audit_err}"
+                result = {
+                    "ok": False,
+                    "tool": name,
+                    "tier": TIER_CONFIRM,
+                    "policy_blocked": True,
+                    "error": fail_msg,
+                }
+                self._emit_tool_callback(name, result)
+                return result
+
+            audit_decision = "confirmed"
+            approved_action_id = approved.action_id
+
+        # 3. Execute verified read_only or approved confirm-tier handler
+        result = self._execute(name, effective_args)
+        self._log_audit(
+            tool_name=name,
+            tier=decision.tier,
+            decision=audit_decision if result.get("ok", False) or "error" not in result else "error",
+            args=effective_args,
+            success=bool(result.get("ok", False)),
+            start_mono=t0,
+            reason=str(result.get("error") or decision.reason),
+            action_id=approved_action_id,
+            strict=False,
+        )
+        self._emit_tool_callback(name, result)
         return result
 
-    def _execute(self, tool_call: LLMToolCall) -> dict[str, Any]:
-        name = (tool_call.name or "").strip()
+    def _execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name in self._file_handlers:
+            return self._file_handlers[name](args)
+
+        if name in {"file_read", "file_list", "inspect_path", "file_write", "file_move", "file_delete"}:
+            return self._execute_file_tool(name, args)
+
+        if name == "lock_workstation":
+            return self._from_reflex(name, self.system_handler.handle("system.lock", {"confirmed": True}))
+
         if name not in ALLOWLISTED_TOOL_NAMES:
             return {
                 "ok": False,
                 "tool": name,
                 "error": f"Tool '{name}' is not allowlisted.",
             }
-
-        args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
 
         if name == "get_time":
             return self._from_reflex(name, self.system_handler.handle("system.time", {}))
@@ -426,3 +698,58 @@ class AllowlistedToolExecutor:
             return self._from_reflex(name, win_res)
 
         return {"ok": False, "tool": name, "error": f"Unhandled allowlisted tool '{name}'."}
+
+    def _execute_file_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(args.get("path") or args.get("file_path") or args.get("target_path") or args.get("source") or args.get("src") or "").strip()
+        ok_p, resolved, err = self.policy_engine.evaluate_path(raw_path)
+        if not ok_p or resolved is None:
+            return {"ok": False, "tool": name, "policy_blocked": True, "error": err}
+
+        if name == "file_list":
+            if not resolved.is_dir():
+                return {"ok": False, "tool": name, "error": f"Directory not found: {resolved}"}
+            entries = sorted(p.name for p in resolved.iterdir())[:50]
+            return {"ok": True, "tool": name, "path": str(resolved), "entries": entries, "message": f"Listed {len(entries)} item(s)."}
+
+        if name == "inspect_path":
+            exists = resolved.exists()
+            return {
+                "ok": True,
+                "tool": name,
+                "path": str(resolved),
+                "exists": exists,
+                "is_dir": resolved.is_dir() if exists else False,
+                "size_bytes": resolved.stat().st_size if exists and resolved.is_file() else 0,
+                "message": f"Inspected {resolved.name}.",
+            }
+
+        if name == "file_read":
+            if not resolved.is_file():
+                return {"ok": False, "tool": name, "error": f"File not found: {resolved}"}
+            text = resolved.read_text(encoding="utf-8", errors="replace")[:4000]
+            return {"ok": True, "tool": name, "path": str(resolved), "content": text, "message": f"Read {resolved.name}."}
+
+        if name == "file_write":
+            content = str(args.get("content") or "")
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            resolved.write_text(content, encoding="utf-8")
+            return {"ok": True, "tool": name, "path": str(resolved), "bytes": len(content.encode("utf-8")), "message": f"Wrote {resolved.name}."}
+
+        if name == "file_delete":
+            if not resolved.is_file():
+                return {"ok": False, "tool": name, "error": f"File not found: {resolved}"}
+            resolved.unlink()
+            return {"ok": True, "tool": name, "path": str(resolved), "message": f"Deleted {resolved.name}."}
+
+        if name == "file_move":
+            raw_dest = str(args.get("destination") or args.get("dest") or "").strip()
+            ok_d, dest_resolved, err_d = self.policy_engine.evaluate_path(raw_dest)
+            if not ok_d or dest_resolved is None:
+                return {"ok": False, "tool": name, "policy_blocked": True, "error": err_d}
+            if not resolved.exists():
+                return {"ok": False, "tool": name, "error": f"Source not found: {resolved}"}
+            dest_resolved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(resolved), str(dest_resolved))
+            return {"ok": True, "tool": name, "source": str(resolved), "destination": str(dest_resolved), "message": f"Moved to {dest_resolved.name}."}
+
+        return {"ok": False, "tool": name, "error": f"Unsupported file tool '{name}'."}

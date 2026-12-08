@@ -12,7 +12,9 @@ import re
 import time
 from typing import Any, Callable
 
+from core.llm.contracts import LLMToolCall
 from core.llm.tools import ALLOWLISTED_TOOL_SCHEMAS, AllowlistedToolExecutor
+from core.policy import TIER_CONFIRM, AuditLogger, PolicyEngine
 from core.reflex.confirmation import PendingConfirmation, PendingConfirmationStore
 from core.reflex.contracts import ReflexResult
 from core.reflex.math_eval import SafeMathEvaluator
@@ -104,6 +106,9 @@ class ReflexDispatcher:
         live_context_fn: Callable[[], str] | None = None,
         confirmation_store: PendingConfirmationStore | None = None,
         on_store_confirm: Callable[[PendingConfirmation], Any] | None = None,
+        policy_engine: PolicyEngine | None = None,
+        audit_logger: AuditLogger | None = None,
+        on_confirm_required: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -122,6 +127,8 @@ class ReflexDispatcher:
             clock_fn=self._clock,
         )
         self.on_store_confirm = on_store_confirm
+        self.policy_engine = policy_engine or PolicyEngine()
+        self.audit_logger = audit_logger or AuditLogger(self.policy_engine.profile.audit_log_path)
         self._default_media_reader: Any | None = None
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
@@ -132,6 +139,11 @@ class ReflexDispatcher:
             app_launch_wait_s=app_launch_wait_s,
             clock_fn=self._clock,
             on_tool_call=on_tool_call,
+            policy_engine=self.policy_engine,
+            audit_logger=self.audit_logger,
+            confirmation_store=self.confirmation_store,
+            on_confirm_required=on_confirm_required,
+            source="voice_llm_tool" if voice_mode else "llm_tool",
         )
 
     @property
@@ -142,6 +154,15 @@ class ReflexDispatcher:
     @on_tool_call.setter
     def on_tool_call(self, fn: Callable[[dict[str, Any]], None] | None) -> None:
         self._tool_executor.on_tool_call = fn
+
+    @property
+    def on_confirm_required(self) -> Callable[[dict[str, Any]], None] | None:
+        """Callback invoked when a confirm-tier tool issues a PendingConfirmation."""
+        return self._tool_executor.on_confirm_required
+
+    @on_confirm_required.setter
+    def on_confirm_required(self, fn: Callable[[dict[str, Any]], None] | None) -> None:
+        self._tool_executor.on_confirm_required = fn
 
     @property
     def has_pending_confirmation(self) -> bool:
@@ -288,39 +309,53 @@ class ReflexDispatcher:
 
         intent = route_result.intent
 
-        # Handle numbered / ordinal choice against active pending window disambiguation
+        # Handle numbered / ordinal choice against active pending window disambiguation or confirmation queue
         if intent == "confirm.select":
             self._pending_close = None
-            if not self.has_pending_disambiguation or self._pending_disambiguation is None:
-                return ReflexResult(
-                    handled=False,
-                    intent=intent,
-                    response_text="There is no pending window selection.",
-                    error="No pending disambiguation.",
-                )
-            pending_dis = self._pending_disambiguation
             idx = int(route_result.args.get("index", 0))
-            if not (1 <= idx <= len(pending_dis.candidates)):
-                return ReflexResult(
-                    handled=False,
-                    intent=intent,
-                    response_text=f"Please choose a number between 1 and {len(pending_dis.candidates)}.",
-                    error="Selection out of range.",
+            if self.has_pending_disambiguation and self._pending_disambiguation is not None:
+                pending_dis = self._pending_disambiguation
+                if not (1 <= idx <= len(pending_dis.candidates)):
+                    return ReflexResult(
+                        handled=False,
+                        intent=intent,
+                        response_text=f"Please choose a number between 1 and {len(pending_dis.candidates)}.",
+                        error="Selection out of range.",
+                    )
+                self._pending_disambiguation = None
+                chosen = pending_dis.candidates[idx - 1]
+                res = self.window_handler.execute_window_action(
+                    pending_dis.intent,
+                    chosen,
+                    pending_dis.args,
                 )
-            self._pending_disambiguation = None
-            chosen = pending_dis.candidates[idx - 1]
-            res = self.window_handler.execute_window_action(
-                pending_dis.intent,
-                chosen,
-                pending_dis.args,
+                if res.requires_confirmation and "hwnd" in res.data and "title" in res.data:
+                    self._pending_close = _PendingClose(
+                        hwnd=int(res.data["hwnd"]),
+                        title=str(res.data["title"]),
+                        expires_at_mono=now_mono + self.confirmation_ttl_s,
+                    )
+                return res
+
+            pending_items = self.confirmation_store.list_pending()
+            if pending_items:
+                if not (1 <= idx <= len(pending_items)):
+                    return ReflexResult(
+                        handled=False,
+                        intent=intent,
+                        response_text=f"Please choose a confirmation between 1 and {len(pending_items)}.",
+                        error="Confirmation selection out of range.",
+                    )
+                chosen_item = self.confirmation_store.consume_by_index(idx)
+                if chosen_item is not None:
+                    return self._execute_pending_store_action(chosen_item)
+
+            return ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text="There is no pending selection.",
+                error="No pending disambiguation.",
             )
-            if res.requires_confirmation and "hwnd" in res.data and "title" in res.data:
-                self._pending_close = _PendingClose(
-                    hwnd=int(res.data["hwnd"]),
-                    title=str(res.data["title"]),
-                    expires_at_mono=now_mono + self.confirmation_ttl_s,
-                )
-            return res
 
         # Handle confirmation responses against active pending close or shared store
         if intent == "confirm.yes":
@@ -331,7 +366,24 @@ class ReflexDispatcher:
                     self._pending_close = None
                     return self.window_handler.execute_confirmed_close(pending.hwnd, pending.title)
                 self._pending_close = None
-            pending_action = self.confirmation_store.consume_latest()
+            pending_action, ambiguous = self.confirmation_store.consume_single_latest()
+            if ambiguous:
+                items = self.confirmation_store.list_pending()
+                numbered = "; ".join(f"{i}: {it.summary}" for i, it in enumerate(items, start=1))
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    requires_confirmation=True,
+                    response_text=(
+                        f"There are {len(items)} pending actions: {numbered}. "
+                        "Say 'confirm 1', 'confirm 2', or 'cancel'."
+                    ),
+                    data={
+                        "ambiguous": True,
+                        "pending_count": len(items),
+                        "summaries": [it.summary for it in items],
+                    },
+                )
             if pending_action is not None:
                 return self._execute_pending_store_action(pending_action)
             return ReflexResult(
@@ -349,13 +401,33 @@ class ReflexDispatcher:
                     intent=intent,
                     response_text=f"Cancelled closing '{title}'.",
                 )
-            pending_action = self.confirmation_store.consume_latest()
-            if pending_action is not None:
+            pending_items = self.confirmation_store.list_pending()
+            if pending_items:
+                self.confirmation_store.clear()
+                for pending_action in pending_items:
+                    try:
+                        self.audit_logger.log_event(
+                            source="voice" if self.voice_mode else "text",
+                            tool_name=pending_action.action,
+                            tier=TIER_CONFIRM,
+                            decision="denied",
+                            args=pending_action.payload,
+                            success=False,
+                            reason="Cancelled by user via confirm.no.",
+                            action_id=pending_action.action_id,
+                        )
+                    except Exception:
+                        pass
                 self.clear_pending_confirmation()
+                msg = (
+                    f"Cancelled {pending_items[0].summary.lower()}."
+                    if len(pending_items) == 1
+                    else f"Cancelled all {len(pending_items)} pending actions."
+                )
                 return ReflexResult(
                     handled=True,
                     intent=intent,
-                    response_text=f"Cancelled {pending_action.summary.lower()}.",
+                    response_text=msg,
                 )
             if self.has_pending_disambiguation:
                 self.clear_pending_confirmation()
@@ -752,8 +824,39 @@ class ReflexDispatcher:
 
         action = pending.action
         payload = pending.payload or {}
+        if action.startswith("tool:") or payload.get("tool_name"):
+            tool_name = str(payload.get("tool_name") or action.removeprefix("tool:")).strip()
+            tool_args = dict(payload.get("arguments") or {})
+            self.confirmation_store.grant_approved(pending)
+            res_dict = self._tool_executor(
+                LLMToolCall(
+                    id=f"confirm_{pending.action_id}",
+                    name=tool_name,
+                    arguments=tool_args,
+                )
+            )
+            ok = bool(res_dict.get("ok", False))
+            msg = str(res_dict.get("message") or res_dict.get("error") or f"Executed {tool_name}.")
+            return ReflexResult(
+                handled=ok,
+                intent="confirm.yes",
+                response_text=msg,
+                data={**res_dict, "action_id": pending.action_id},
+                error=res_dict.get("error"),
+            )
+
         if action == "lock":
             res = self.system_handler.lock()
+            self.audit_logger.log_event(
+                source="voice" if self.voice_mode else "text",
+                tool_name="lock_workstation",
+                tier=TIER_CONFIRM,
+                decision="confirmed",
+                args=payload,
+                success=res.handled,
+                reason="Confirmed via confirm.yes.",
+                action_id=pending.action_id,
+            )
             return ReflexResult(
                 handled=res.handled,
                 intent="confirm.yes",
@@ -767,6 +870,16 @@ class ReflexDispatcher:
                 deleted = int(self.memory_store.clear_facts())
                 if self.on_memory_change is not None:
                     self.on_memory_change()
+            self.audit_logger.log_event(
+                source="voice" if self.voice_mode else "text",
+                tool_name="memory_clear",
+                tier=TIER_CONFIRM,
+                decision="confirmed",
+                args=payload,
+                success=True,
+                reason="Confirmed via confirm.yes.",
+                action_id=pending.action_id,
+            )
             return ReflexResult(
                 handled=True,
                 intent="confirm.yes",
@@ -784,6 +897,16 @@ class ReflexDispatcher:
                     deleted = int(self.memory_store.forget_facts(raw_query))
                 if self.on_memory_change is not None:
                     self.on_memory_change()
+            self.audit_logger.log_event(
+                source="voice" if self.voice_mode else "text",
+                tool_name="memory_delete",
+                tier=TIER_CONFIRM,
+                decision="confirmed",
+                args=payload,
+                success=deleted > 0,
+                reason="Confirmed via confirm.yes.",
+                action_id=pending.action_id,
+            )
             return ReflexResult(
                 handled=deleted > 0,
                 intent="confirm.yes",
@@ -797,6 +920,16 @@ class ReflexDispatcher:
                 deleted = bool(self.memory_store.delete_task(task_id))
                 if self.on_tasks_change is not None:
                     self.on_tasks_change()
+            self.audit_logger.log_event(
+                source="voice" if self.voice_mode else "text",
+                tool_name="task_delete",
+                tier=TIER_CONFIRM,
+                decision="confirmed",
+                args=payload,
+                success=deleted,
+                reason="Confirmed via confirm.yes.",
+                action_id=pending.action_id,
+            )
             return ReflexResult(
                 handled=deleted,
                 intent="confirm.yes",

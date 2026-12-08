@@ -35,6 +35,10 @@ DEFAULT_HUD_HOST = "127.0.0.1"
 DEFAULT_HUD_PORT = 8765
 DEFAULT_HUD_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 DEFAULT_AUTH_TIMEOUT_S = 5.0
+DEFAULT_IDLE_TIMEOUT_S = 90.0
+DEFAULT_HEADER_TIMEOUT_S = 5.0
+DEFAULT_MAX_PREAUTH = 8
+DEFAULT_MAX_CLIENTS = 16
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_CLIENT_FRAME_BYTES = 64 * 1024
 _MAX_HTTP_HEADER_BYTES = 8 * 1024
@@ -50,9 +54,14 @@ _OP_BINARY = 0x2
 _OP_CLOSE = 0x8
 _OP_PING = 0x9
 _OP_PONG = 0xA
+_VALID_WS_OPCODES = frozenset({_OP_CONTINUATION, _OP_TEXT, _OP_BINARY, _OP_CLOSE, _OP_PING, _OP_PONG})
 
 
-class UnmaskedClientFrameError(ValueError):
+class WebSocketProtocolError(ValueError):
+    """Raised when an inbound RFC 6455 WebSocket frame violates protocol framing rules."""
+
+
+class UnmaskedClientFrameError(WebSocketProtocolError):
     """Raised when a client-to-server WebSocket frame omits the RFC 6455 MASK bit."""
 
 
@@ -184,11 +193,16 @@ def read_ws_frame(
         return None
 
     b1, b2 = hdr[0], hdr[1]
+    rsv = b1 & 0x70
     fin = bool(b1 & 0x80)
     opcode = b1 & 0x0F
     masked = bool(b2 & 0x80)
     length = b2 & 0x7F
 
+    if rsv != 0:
+        raise WebSocketProtocolError(f"Non-zero reserved WebSocket bits (0x{rsv:x}) are not allowed.")
+    if opcode not in _VALID_WS_OPCODES:
+        raise WebSocketProtocolError(f"Unsupported reserved WebSocket opcode 0x{opcode:x}.")
     if require_masked and not masked:
         raise UnmaskedClientFrameError("Client-to-server WebSocket frames must be masked (RFC 6455).")
 
@@ -305,6 +319,10 @@ class WebSocketEventBridge:
         auth_token: str | None = None,
         allowed_origins: Sequence[str] | None = None,
         auth_timeout_s: float = DEFAULT_AUTH_TIMEOUT_S,
+        idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_S,
+        header_timeout_s: float = DEFAULT_HEADER_TIMEOUT_S,
+        max_preauth: int = DEFAULT_MAX_PREAUTH,
+        max_clients: int = DEFAULT_MAX_CLIENTS,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.bus = bus
@@ -316,12 +334,17 @@ class WebSocketEventBridge:
         self.max_frame_bytes = max(1024, int(max_frame_bytes))
         self._ws_token, self.auto_generated_token = _resolve_ws_token(auth_token)
         self._allowed_origins = _resolve_allowed_origins(allowed_origins)
-        self.auth_timeout_s = max(0.2, float(auth_timeout_s))
+        self.auth_timeout_s = max(0.05, float(auth_timeout_s))
+        self.idle_timeout_s = max(0.1, float(idle_timeout_s))
+        self.header_timeout_s = max(0.05, float(header_timeout_s))
+        self.max_preauth = max(1, int(max_preauth))
+        self.max_clients = max(1, int(max_clients))
         self._clock_fn = clock_fn or time.monotonic
 
         self._lifecycle_lock = threading.Lock()
         self._clients_lock = threading.Lock()
         self._clients: list[_ClientConnection] = []
+        self._preauth_count: int = 0
         self._client_threads: list[threading.Thread] = []
         self._accept_thread: threading.Thread | None = None
         self._server_sock: socket.socket | None = None
@@ -404,6 +427,7 @@ class WebSocketEventBridge:
             clients = list(self._clients)
             threads = list(self._client_threads)
             self._clients.clear()
+            self._preauth_count = 0
             self._client_threads.clear()
 
         for client in clients:
@@ -448,6 +472,26 @@ class WebSocketEventBridge:
             except OSError:
                 break
 
+            with self._clients_lock:
+                self._client_threads = [t for t in self._client_threads if t.is_alive()]
+                if self._preauth_count >= self.max_preauth:
+                    reject_preauth = True
+                else:
+                    reject_preauth = False
+                    self._preauth_count += 1
+
+            if reject_preauth:
+                logger.warning("[WebSocketEventBridge] Pre-auth connection limit (%d) reached; returning 503.", self.max_preauth)
+                try:
+                    conn.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+
             th = threading.Thread(
                 target=self._handle_client,
                 args=(conn, addr),
@@ -455,19 +499,33 @@ class WebSocketEventBridge:
                 daemon=True,
             )
             with self._clients_lock:
-                self._client_threads = [t for t in self._client_threads if t.is_alive()]
                 self._client_threads.append(th)
             th.start()
 
     @staticmethod
-    def _read_http_headers(sock: socket.socket) -> tuple[dict[str, str], bytearray] | None:
-        sock.settimeout(2.0)
+    def _read_http_headers(
+        sock: socket.socket,
+        *,
+        deadline_mono: float | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[dict[str, str], bytearray] | None:
+        now_fn = clock_fn or time.monotonic
+        sock.settimeout(0.25)
         buf = bytearray()
         while b"\r\n\r\n" not in buf:
+            if stop_event is not None and stop_event.is_set():
+                return None
+            if deadline_mono is not None and now_fn() >= deadline_mono:
+                raise TimeoutError("HTTP header read deadline exceeded.")
             if len(buf) >= _MAX_HTTP_HEADER_BYTES:
                 return None
             try:
                 chunk = sock.recv(1024)
+            except socket.timeout:
+                if deadline_mono is not None and now_fn() >= deadline_mono:
+                    raise TimeoutError("HTTP header read deadline exceeded.")
+                continue
             except OSError:
                 return None
             if not chunk:
@@ -484,7 +542,10 @@ class WebSocketEventBridge:
         for line in lines[1:]:
             if ":" in line:
                 k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
+                key = k.strip().lower()
+                if key == "host" and "host" in headers:
+                    raise ValueError("Duplicate Host header is not allowed.")
+                headers[key] = v.strip()
         return headers, leftover
 
     def _is_valid_host_header(self, host_header: str) -> bool:
@@ -514,11 +575,33 @@ class WebSocketEventBridge:
 
     def _handle_client(self, raw_sock: socket.socket, _addr: Any) -> None:
         client: _ClientConnection | None = None
+        in_preauth = True
         try:
-            parsed_hdr = self._read_http_headers(raw_sock)
+            header_deadline = self._clock_fn() + self.header_timeout_s
+            try:
+                parsed_hdr = self._read_http_headers(
+                    raw_sock,
+                    deadline_mono=header_deadline,
+                    clock_fn=self._clock_fn,
+                    stop_event=self._stop_event,
+                )
+            except TimeoutError:
+                logger.warning("[WebSocketEventBridge] HTTP header read timed out (anti-Slowloris); closing.")
+                try:
+                    raw_sock.sendall(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                return
+            except ValueError as hdr_err:
+                logger.warning("[WebSocketEventBridge] Invalid HTTP upgrade headers: %s", hdr_err)
+                try:
+                    raw_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                return
+
             if not parsed_hdr:
                 raw_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-                raw_sock.close()
                 return
             headers, rx_buf = parsed_hdr
 
@@ -531,14 +614,20 @@ class WebSocketEventBridge:
                     origin_hdr,
                 )
                 raw_sock.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                raw_sock.close()
                 return
 
-            ws_key = headers.get("sec-websocket-key", "")
+            ws_key = headers.get("sec-websocket-key", "").strip()
+            ws_version = headers.get("sec-websocket-version", "").strip()
             upgrade = headers.get("upgrade", "").lower()
-            if not ws_key or upgrade != "websocket":
+            valid_key = False
+            if ws_key:
+                try:
+                    decoded_key = base64.b64decode(ws_key.encode("ascii"), validate=True)
+                    valid_key = len(decoded_key) == 16
+                except Exception:
+                    valid_key = False
+            if not valid_key or ws_version != "13" or upgrade != "websocket":
                 raw_sock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-                raw_sock.close()
                 return
 
             accept_val = compute_ws_accept_key(ws_key)
@@ -575,8 +664,8 @@ class WebSocketEventBridge:
                     logger.warning("[WebSocketEventBridge] Auth timed out; closing client (4001).")
                     client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
                     return
-                except UnmaskedClientFrameError as mask_err:
-                    logger.warning("[WebSocketEventBridge] Closing unmasked client before auth: %s", mask_err)
+                except WebSocketProtocolError as proto_err:
+                    logger.warning("[WebSocketEventBridge] Closing client on pre-auth protocol error: %s", proto_err)
                     client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1002)))
                     return
                 except ValueError as size_err:
@@ -622,7 +711,15 @@ class WebSocketEventBridge:
                 return
 
             with self._clients_lock:
+                self._preauth_count = max(0, self._preauth_count - 1)
+                in_preauth = False
                 if self._stop_event.is_set():
+                    client.close(send_close_frame=False)
+                    return
+                active_clients = sum(1 for c in self._clients if not c.closed)
+                if active_clients >= self.max_clients:
+                    logger.warning("[WebSocketEventBridge] Max authenticated clients (%d) reached; rejecting.", self.max_clients)
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1013)))
                     client.close(send_close_frame=False)
                     return
                 self._clients.append(client)
@@ -641,8 +738,13 @@ class WebSocketEventBridge:
             frag_buf = bytearray()
             cmd_times: collections.deque[float] = collections.deque()
             ask_times: collections.deque[float] = collections.deque()
+            idle_deadline = self._clock_fn() + self.idle_timeout_s
+            ping_sent = False
 
             while not self._stop_event.is_set():
+                half_idle = max(0.05, self.idle_timeout_s * 0.5)
+                ping_at = idle_deadline - half_idle
+                step_deadline = ping_at if not ping_sent else idle_deadline
                 try:
                     frame = read_ws_frame(
                         raw_sock,
@@ -650,15 +752,20 @@ class WebSocketEventBridge:
                         max_payload_bytes=self.max_frame_bytes,
                         rx_buf=rx_buf,
                         require_masked=True,
-                        deadline_mono=auth_deadline,
+                        deadline_mono=step_deadline,
                         clock_fn=self._clock_fn,
                     )
                 except TimeoutError:
-                    logger.warning("[WebSocketEventBridge] Auth timed out; closing client (4001).")
-                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
-                    return
-                except UnmaskedClientFrameError as mask_err:
-                    logger.warning("[WebSocketEventBridge] Closing client sending unmasked frame: %s", mask_err)
+                    now_mono = self._clock_fn()
+                    if not ping_sent and now_mono < idle_deadline:
+                        client.send_frame(encode_ws_frame(_OP_PING, b"keepalive"))
+                        ping_sent = True
+                        continue
+                    logger.info("[WebSocketEventBridge] Client idle timeout (%.1fs); closing.", self.idle_timeout_s)
+                    client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1000)))
+                    break
+                except WebSocketProtocolError as proto_err:
+                    logger.warning("[WebSocketEventBridge] Closing client on protocol error: %s", proto_err)
                     client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1002)))
                     break
                 except ValueError as size_err:
@@ -668,6 +775,10 @@ class WebSocketEventBridge:
 
                 if frame is None:
                     break
+
+                # Reset post-auth idle deadline on any frame received (including PING/PONG)
+                idle_deadline = self._clock_fn() + self.idle_timeout_s
+                ping_sent = False
 
                 fin, opcode, payload = frame
 
@@ -681,15 +792,26 @@ class WebSocketEventBridge:
                     continue
 
                 if opcode in (_OP_TEXT, _OP_BINARY):
+                    if frag_opcode is not None:
+                        logger.warning("[WebSocketEventBridge] Received non-continuation data frame mid-fragment; closing (1002).")
+                        frag_opcode = None
+                        frag_buf.clear()
+                        client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1002)))
+                        break
                     if fin:
                         if opcode == _OP_TEXT:
                             self._dispatch_client_text(payload, client=client, cmd_times=cmd_times, ask_times=ask_times)
                     else:
                         frag_opcode = opcode
                         frag_buf = bytearray(payload)
-                elif opcode == _OP_CONTINUATION and frag_opcode is not None:
+                elif opcode == _OP_CONTINUATION:
+                    if frag_opcode is None:
+                        logger.warning("[WebSocketEventBridge] Received unexpected CONTINUATION frame; closing (1002).")
+                        client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1002)))
+                        break
                     if len(frag_buf) + len(payload) > self.max_frame_bytes:
                         logger.warning("[WebSocketEventBridge] Fragmented client message exceeded %d byte cap.", self.max_frame_bytes)
+                        client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 1009)))
                         break
                     frag_buf.extend(payload)
                     if fin:
@@ -702,6 +824,9 @@ class WebSocketEventBridge:
         except OSError:
             pass
         finally:
+            if in_preauth:
+                with self._clients_lock:
+                    self._preauth_count = max(0, self._preauth_count - 1)
             if client is not None:
                 with self._clients_lock:
                     self._clients = [c for c in self._clients if c is not client]

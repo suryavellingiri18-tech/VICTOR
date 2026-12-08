@@ -133,8 +133,12 @@ class _HudBridgeController:
         vision_enabled: bool = False,
         memory_store: Any | None = None,
         confirmation_store: Any | None = None,
+        policy_engine: Any | None = None,
+        audit_logger: Any | None = None,
+        tool_executor: Any | None = None,
     ) -> None:
         from core.events import EventType, SystemTelemetrySampler, WebSocketEventBridge
+        from core.policy import AuditLogger, PolicyEngine
         from core.reflex.confirmation import PendingConfirmationStore
         from core.vision import VisionGestureEngine
 
@@ -153,6 +157,9 @@ class _HudBridgeController:
         self._initial_vision_enabled = bool(vision_enabled)
         self.memory_store = memory_store
         self.confirmation_store = confirmation_store or PendingConfirmationStore()
+        self.policy_engine = policy_engine or PolicyEngine()
+        self.audit_logger = audit_logger or AuditLogger(self.policy_engine.profile.audit_log_path)
+        self.tool_executor = tool_executor
         self.sampler = telemetry_sampler or SystemTelemetrySampler(bus)
         self.vision = vision_engine or VisionGestureEngine(bus, on_action=self._handle_gesture_action)
         self.bridge = WebSocketEventBridge(bus, port=ws_port, on_command=self.handle_command)
@@ -299,6 +306,39 @@ class _HudBridgeController:
                     {"source": "ws_bridge", "message": "open_app requires non-empty 'app'."},
                 )
                 return
+            decision = self.policy_engine.evaluate("open_app", {"app": app}, context={"source": "ws_bridge"})
+            if decision.tier == "blocked":
+                self.audit_logger.log_event(
+                    source="ws_bridge",
+                    tool_name="open_app",
+                    tier="blocked",
+                    decision="denied",
+                    args={"app": app},
+                    success=False,
+                    reason=decision.reason,
+                )
+                self.bus.emit(
+                    self._event_type.ERROR,
+                    {"source": "policy", "message": decision.reason},
+                )
+                return
+            if decision.tier == "confirm":
+                self._issue_confirmation(
+                    action=decision.action,
+                    summary=decision.summary or f"Launch '{app}'",
+                    payload={"tool_name": "open_app", "arguments": {"app": app}, "target_key": decision.target_key},
+                    target_key=decision.target_key,
+                )
+                return
+            self.audit_logger.log_event(
+                source="ws_bridge",
+                tool_name="open_app",
+                tier=decision.tier,
+                decision="allow",
+                args={"app": app},
+                success=True,
+                reason=decision.reason,
+            )
             try:
                 self._executor.submit(
                     self._run_system_intent_safe,
@@ -343,6 +383,7 @@ class _HudBridgeController:
                 action="lock",
                 summary="Lock Windows workstation",
                 payload={},
+                target_key="system:lock",
             )
             return
 
@@ -350,6 +391,16 @@ class _HudBridgeController:
             action_id = str(cmd.get("action_id", "")).strip()
             pending = self.confirmation_store.consume_by_action_id(action_id)
             if pending is None:
+                self.audit_logger.log_event(
+                    source="ws_bridge",
+                    tool_name="confirm_action",
+                    tier="confirm",
+                    decision="denied",
+                    args={"action_id": action_id},
+                    success=False,
+                    reason="Confirmation expired or invalid action_id.",
+                    action_id=action_id,
+                )
                 self.bus.emit(
                     self._event_type.ERROR,
                     {
@@ -372,6 +423,17 @@ class _HudBridgeController:
                 if action_id
                 else self.confirmation_store.consume_latest()
             )
+            if pending is not None:
+                self.audit_logger.log_event(
+                    source="ws_bridge",
+                    tool_name=pending.action,
+                    tier="confirm",
+                    decision="denied",
+                    args=pending.payload,
+                    success=False,
+                    reason="Cancelled by user via HUD cancel_action.",
+                    action_id=pending.action_id,
+                )
             self.bus.emit(
                 self._event_type.SYSTEM_NOTICE,
                 {
@@ -654,13 +716,72 @@ class _HudBridgeController:
         summary: str,
         payload: dict[str, Any],
         source: str = "hud",
+        target_key: str = "",
     ) -> None:
-        pending = self.confirmation_store.issue(
-            action=action,
-            summary=summary,
-            payload=payload,
-            source=source,
+        from core.reflex.confirmation import (
+            CONTENT_BOUND_TOOLS,
+            PendingConfirmationCapacityError,
+            canonical_args_digest,
+            summarize_action_args,
         )
+
+        norm_action = str(action or "").strip().lower()
+        base_tool = norm_action.removeprefix("tool:")
+        args_digest = (
+            canonical_args_digest(payload)
+            if (norm_action in CONTENT_BOUND_TOOLS or base_tool in CONTENT_BOUND_TOOLS)
+            else ""
+        )
+        preview = summarize_action_args(base_tool, payload)
+        full_summary = f"{summary} {preview}".strip() if (preview and preview not in summary) else summary
+
+        try:
+            pending = self.confirmation_store.issue(
+                action=action,
+                summary=full_summary,
+                payload=payload,
+                source=source,
+                target_key=target_key,
+                args_digest=args_digest,
+            )
+        except PendingConfirmationCapacityError as cap_err:
+            try:
+                self.audit_logger.log_event(
+                    source=source,
+                    tool_name=action,
+                    tier="confirm",
+                    decision="denied",
+                    args=payload,
+                    success=False,
+                    reason=str(cap_err),
+                )
+            except Exception:
+                pass
+            self.bus.emit(
+                self._event_type.ERROR,
+                {"source": "confirmation", "message": str(cap_err)},
+            )
+            return
+
+        try:
+            self.audit_logger.log_event(
+                source=source,
+                tool_name=action,
+                tier="confirm",
+                decision="confirm_required",
+                args=payload,
+                success=False,
+                reason=full_summary,
+                action_id=pending.action_id,
+            )
+        except Exception as audit_err:
+            self.confirmation_store.consume_by_action_id(pending.action_id)
+            self.bus.emit(
+                self._event_type.ERROR,
+                {"source": "audit", "message": f"Audit logging failed; confirmation aborted: {audit_err}"},
+            )
+            return
+
         self.bus.emit(
             self._event_type.CONFIRM_REQUIRED,
             {
@@ -678,12 +799,73 @@ class _HudBridgeController:
         action = str(pending.action or "").strip().lower()
         payload = dict(pending.payload or {})
         try:
+            if action.startswith("tool:") or payload.get("tool_name"):
+                tool_name = str(payload.get("tool_name") or action.removeprefix("tool:")).strip()
+                tool_args = dict(payload.get("arguments") or {})
+                if self.tool_executor is not None:
+                    from core.llm.contracts import LLMToolCall
+
+                    self.confirmation_store.grant_approved(pending)
+                    res_dict = self.tool_executor(
+                        LLMToolCall(
+                            id=f"confirm_{pending.action_id}",
+                            name=tool_name,
+                            arguments=tool_args,
+                        )
+                    )
+                    ok = bool(res_dict.get("ok", False))
+                    msg = str(res_dict.get("message") or res_dict.get("error") or f"Executed {tool_name}.")
+                    self.bus.emit(
+                        self._event_type.SYSTEM_NOTICE if ok else self._event_type.ERROR,
+                        {"source": "policy", "message": msg, "action_id": pending.action_id},
+                    )
+                    return {
+                        "handled": ok,
+                        "action": action,
+                        "action_id": pending.action_id,
+                        "response_text": msg,
+                        "error": res_dict.get("error"),
+                    }
+                if tool_name == "open_app":
+                    self._run_system_intent_safe(
+                        "app.open",
+                        tool_args,
+                        tool_name="open_app",
+                        refresh_telemetry=False,
+                    )
+                    self.audit_logger.log_event(
+                        source=getattr(pending, "source", "hud"),
+                        tool_name="open_app",
+                        tier="confirm",
+                        decision="confirmed",
+                        args=tool_args,
+                        success=True,
+                        reason="Confirmed open_app.",
+                        action_id=pending.action_id,
+                    )
+                    return {
+                        "handled": True,
+                        "action": action,
+                        "action_id": pending.action_id,
+                        "response_text": f"Opening {tool_args.get('app', 'app')}.",
+                    }
+
             if action == "lock":
                 self._run_system_intent_safe(
                     "system.lock",
                     {"confirmed": True},
                     tool_name="lock_workstation",
                     refresh_telemetry=False,
+                )
+                self.audit_logger.log_event(
+                    source=getattr(pending, "source", "hud"),
+                    tool_name="lock_workstation",
+                    tier="confirm",
+                    decision="confirmed",
+                    args=payload,
+                    success=True,
+                    reason="Confirmed workstation lock.",
+                    action_id=pending.action_id,
                 )
                 return {
                     "handled": True,
@@ -713,6 +895,16 @@ class _HudBridgeController:
                     deleted = int(self.memory_store.forget_facts(raw_query))
                 self._emit_memory_snapshot()
                 msg = f"Deleted {deleted} saved memory fact(s)."
+                self.audit_logger.log_event(
+                    source=getattr(pending, "source", "hud"),
+                    tool_name="memory_delete",
+                    tier="confirm",
+                    decision="confirmed",
+                    args=payload,
+                    success=True,
+                    reason=msg,
+                    action_id=pending.action_id,
+                )
                 self.bus.emit(
                     self._event_type.SYSTEM_NOTICE,
                     {"source": "memory", "message": msg},
@@ -729,6 +921,16 @@ class _HudBridgeController:
                 deleted = int(self.memory_store.clear_facts())
                 self._emit_memory_snapshot()
                 msg = f"Cleared {deleted} saved memory fact(s)."
+                self.audit_logger.log_event(
+                    source=getattr(pending, "source", "hud"),
+                    tool_name="memory_clear",
+                    tier="confirm",
+                    decision="confirmed",
+                    args=payload,
+                    success=True,
+                    reason=msg,
+                    action_id=pending.action_id,
+                )
                 self.bus.emit(
                     self._event_type.SYSTEM_NOTICE,
                     {"source": "memory", "message": msg},
@@ -746,6 +948,16 @@ class _HudBridgeController:
                 deleted = bool(self.memory_store.delete_task(task_id)) if task_id > 0 else False
                 self._emit_tasks_snapshot()
                 msg = "Deleted scheduled task." if deleted else "Task not found."
+                self.audit_logger.log_event(
+                    source=getattr(pending, "source", "hud"),
+                    tool_name="task_delete",
+                    tier="confirm",
+                    decision="confirmed",
+                    args=payload,
+                    success=deleted,
+                    reason=msg,
+                    action_id=pending.action_id,
+                )
                 self.bus.emit(
                     self._event_type.SYSTEM_NOTICE,
                     {"source": "tasks", "message": msg},
@@ -923,8 +1135,12 @@ def run_text_cli(
                 vision_enabled=vision_enabled,
                 memory_store=active_memory_store,
                 confirmation_store=active_dispatcher.confirmation_store,
+                policy_engine=getattr(active_dispatcher, "policy_engine", None),
+                audit_logger=getattr(active_dispatcher, "audit_logger", None),
+                tool_executor=getattr(active_dispatcher, "_tool_executor", None),
             )
             active_dispatcher.on_store_confirm = hud_ctrl.execute_confirmed_pending
+            active_dispatcher.on_confirm_required = lambda payload: bus.emit(EventType.CONFIRM_REQUIRED, payload)
             hud_ctrl.start()
         bus.emit(EventType.SYSTEM_NOTICE, {"source": "text_cli", "message": "Text mode ready."})
 
@@ -1142,9 +1358,13 @@ def run_voice_cli(
             vision_enabled=vision_enabled,
             memory_store=active_memory_store,
             confirmation_store=getattr(voice_disp, "confirmation_store", None),
+            policy_engine=getattr(voice_disp, "policy_engine", None),
+            audit_logger=getattr(voice_disp, "audit_logger", None),
+            tool_executor=getattr(voice_disp, "_tool_executor", None),
         )
         if voice_disp is not None:
             voice_disp.on_store_confirm = hud_ctrl.execute_confirmed_pending
+            voice_disp.on_confirm_required = lambda payload: bus.emit(EventType.CONFIRM_REQUIRED, payload)
         hud_ctrl.start()
 
     mode_label = "WAKE-WORD ('Hey Victor')" if wake_enabled else "DIRECT VAD (--no-wake)"
@@ -1311,8 +1531,12 @@ def run_hud_cli(
         vision_enabled=vision_enabled,
         memory_store=active_memory_store,
         confirmation_store=active_dispatcher.confirmation_store,
+        policy_engine=getattr(active_dispatcher, "policy_engine", None),
+        audit_logger=getattr(active_dispatcher, "audit_logger", None),
+        tool_executor=getattr(active_dispatcher, "_tool_executor", None),
     )
     active_dispatcher.on_store_confirm = hud_ctrl.execute_confirmed_pending
+    active_dispatcher.on_confirm_required = lambda payload: bus.emit(EventType.CONFIRM_REQUIRED, payload)
     should_prewarm = (dispatcher is None) if prewarm is None else bool(prewarm)
     prewarm_stop = threading.Event()
 
@@ -1541,6 +1765,21 @@ def run_doctor_check(
         "porcelain_bg": (h_dir / "public" / "backgrounds" / "victor-web-porcelain.png").is_file(),
     }
 
+    from core.policy import AuditLogger, PolicyProfile
+
+    policy_profile = PolicyProfile.from_config()
+    audit_path = Path(policy_profile.audit_log_path)
+    audit_entries = AuditLogger(audit_path, enabled=False).count_entries() if audit_path.is_file() else 0
+    policy_status = {
+        "allowed_dirs": len(policy_profile.allowed_dirs),
+        "safe_apps": len(policy_profile.safe_apps),
+        "confirm_apps": len(policy_profile.confirm_apps),
+        "blocked_tools": len(policy_profile.blocked_tools),
+        "audit_log_path": str(audit_path),
+        "audit_log_exists": audit_path.is_file(),
+        "audit_entries": audit_entries,
+    }
+
     return {
         "app_name": __app_name__,
         "version": __version__,
@@ -1557,6 +1796,7 @@ def run_doctor_check(
         "audio": audio_status,
         "memory_db": db_status,
         "hud": hud_status,
+        "policy": policy_status,
     }
 
 
@@ -1610,6 +1850,17 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         f"dist={'OK' if hud['dist_built'] else 'MISSING'} | "
         f"bgs={'OK' if (hud['obsidian_bg'] and hud['porcelain_bg']) else 'PARTIAL/MISSING'}"
     )
+    pol = report.get("policy")
+    if isinstance(pol, dict):
+        audit_state = (
+            f"{pol['audit_log_path']} ({pol['audit_entries']} entries)"
+            if pol.get("audit_log_exists")
+            else f"{pol.get('audit_log_path', 'logs/audit.log')} (not written yet)"
+        )
+        lines.append(
+            f"[Policy] allowed_dirs={pol.get('allowed_dirs', 0)} | safe_apps={pol.get('safe_apps', 0)} | "
+            f"confirm_apps={pol.get('confirm_apps', 0)} | audit={audit_state}"
+        )
     lines.append("=" * 56)
     return "\n".join(lines)
 

@@ -54,6 +54,7 @@ DEFAULT_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "file_read",
         "file_list",
         "inspect_path",
+        "media_inspect",
     }
 )
 
@@ -69,6 +70,10 @@ DEFAULT_CONFIRM_TOOLS: frozenset[str] = frozenset(
         "memory_clear",
         "memory_delete",
         "task_delete",
+        "image_edit",
+        "image_vectorize",
+        "video_edit",
+        "video_transcribe",
     }
 )
 
@@ -122,9 +127,29 @@ _APP_ALIASES: dict[str, str] = {
     "windows settings": "settings",
 }
 
-_PATH_INSPECT_TOOLS = frozenset({"file_read", "file_list", "inspect_path"})
-_PATH_MUTATE_TOOLS = frozenset({"file_write", "file_move", "file_delete"})
-_PATH_ARG_KEYS = ("path", "file_path", "target_path", "source", "src", "destination", "dest")
+_PATH_INSPECT_TOOLS = frozenset({"file_read", "file_list", "inspect_path", "media_inspect"})
+_PATH_MUTATE_TOOLS = frozenset(
+    {
+        "file_write",
+        "file_move",
+        "file_delete",
+        "image_edit",
+        "image_vectorize",
+        "video_edit",
+        "video_transcribe",
+    }
+)
+_PATH_ARG_KEYS = (
+    "path",
+    "file_path",
+    "target_path",
+    "input_path",
+    "output_path",
+    "source",
+    "src",
+    "destination",
+    "dest",
+)
 
 
 def default_allowed_user_dirs(home_dir: Path | None = None) -> tuple[Path, ...]:
@@ -225,14 +250,17 @@ def _matches_immutable_protected_pattern(
     """Return a denial reason if sanitized or resolved path touches any immutable protected location."""
     res_parts = [p.rstrip(". ").lower() for p in resolved_path.parts]
 
-    # 1. Any .env or .env.* file is blocked EVERYWHERE
+    # 1. Any .env / .env.* or .victor directory/file is blocked EVERYWHERE
     for parts in (sanitized_segments, res_parts):
         for seg in parts:
             if seg == ".env" or seg.startswith(".env."):
                 return f"Protected environment file '{raw_path}' is permanently blocked."
+            if seg == ".victor":
+                return f"Protected VICTOR credential directory '{raw_path}' is permanently blocked."
 
-    # 2. Repo-scoped protected directories & database path (never blocks user folders like Documents/tests)
+    # 2. User-home .victor config/credentials and repo-scoped protected directories
     protected_roots = (
+        (Path.home() / ".victor", "~/.victor/"),
         (repo_root / ".env", ".env"),
         (repo_root / "core" / "policy", "core/policy/"),
         (repo_root / "logs", "logs/"),
@@ -241,7 +269,7 @@ def _matches_immutable_protected_pattern(
     )
     for prot_path, label in protected_roots:
         if _is_subpath(resolved_path, prot_path.resolve(strict=False)):
-            return f"Protected repository location '{label}' is permanently blocked."
+            return f"Protected location '{label}' is permanently blocked."
 
     return None
 

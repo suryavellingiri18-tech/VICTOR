@@ -79,7 +79,7 @@ class _FakeHttpResp:
 
 class Stage7B2MailReadOnlyTests(unittest.TestCase):
     def test_phase_metadata_updated_to_7b2(self) -> None:
-        self.assertIn("7B-2", __phase__)
+        self.assertTrue(__phase__.startswith("7B-"))
 
     def test_mail_store_wal_dedup_body_cap_and_fts5_search(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

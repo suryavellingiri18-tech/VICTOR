@@ -1838,6 +1838,19 @@ def run_doctor_check(
         "oauth_configured": mail_oauth_configured,
     }
 
+    import importlib.util
+    import shutil
+
+    media_status = {
+        "pillow": bool(importlib.util.find_spec("PIL")),
+        "opencv": bool(importlib.util.find_spec("cv2")),
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffprobe": bool(shutil.which("ffprobe")),
+        "faster_whisper": bool(importlib.util.find_spec("faster_whisper")),
+        "vtracer": bool(importlib.util.find_spec("vtracer")),
+        "svgo": bool(shutil.which("svgo")),
+    }
+
     return {
         "app_name": __app_name__,
         "version": __version__,
@@ -1857,6 +1870,7 @@ def run_doctor_check(
         "policy": policy_status,
         "rag": rag_status,
         "mail": mail_status,
+        "media": media_status,
     }
 
 
@@ -1938,6 +1952,15 @@ def format_doctor_report(report: dict[str, Any]) -> str:
             else f"{mail.get('db_path', 'data/victor_mail.db')} -> NOT CACHED YET | oauth={oauth_state}"
         )
         lines.append(f"[Mail] {mail_state}")
+    media = report.get("media")
+    if isinstance(media, dict):
+        lines.append(
+            f"[Media] pillow={'OK' if media.get('pillow') else 'MISSING'} | "
+            f"cv2={'OK' if media.get('opencv') else 'MISSING'} | "
+            f"ffmpeg={'OK' if media.get('ffmpeg') else 'MISSING'} | "
+            f"vtracer={'OK' if media.get('vtracer') else 'MISSING'} | "
+            f"svgo={'OK' if media.get('svgo') else 'MISSING'}"
+        )
     lines.append("=" * 56)
     return "\n".join(lines)
 

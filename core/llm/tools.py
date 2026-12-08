@@ -291,6 +291,108 @@ ALLOWLISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "media_inspect",
+            "description": "Inspect image or video dimensions, format, codec, duration, and file size inside allowed user folders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input_path": {
+                        "type": "string",
+                        "description": "Image or video file path inside allowed user folders.",
+                    }
+                },
+                "required": ["input_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "image_edit",
+            "description": "Edit an image deterministically (resize, crop, convert format, adjust brightness/contrast/grayscale, or remove solid background; requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": ["resize", "crop", "convert", "adjust", "remove_background"],
+                    },
+                    "input_path": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "height": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "keep_aspect": {"type": "boolean"},
+                    "left": {"type": "integer", "minimum": 0},
+                    "top": {"type": "integer", "minimum": 0},
+                    "right": {"type": "integer", "minimum": 1},
+                    "bottom": {"type": "integer", "minimum": 1},
+                    "target_format": {"type": "string", "enum": ["PNG", "JPEG", "JPG", "WEBP"]},
+                    "brightness": {"type": "number"},
+                    "contrast": {"type": "number"},
+                    "grayscale": {"type": "boolean"},
+                    "tolerance": {"type": "integer", "minimum": 0, "maximum": 200},
+                },
+                "required": ["operation", "input_path", "output_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "image_vectorize",
+            "description": "Vectorize a raster image into a sanitized SVG file inside allowed user folders (requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input_path": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "color_mode": {"type": "string", "enum": ["color", "bw", "binary", "mono"]},
+                },
+                "required": ["input_path", "output_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "video_edit",
+            "description": "Edit a video deterministically with ffmpeg (trim, extract_audio, reframe; requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["trim", "extract_audio", "reframe"]},
+                    "input_path": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "start_s": {"type": "number", "minimum": 0},
+                    "end_s": {"type": "number", "minimum": 0},
+                    "width": {"type": "integer", "minimum": 16, "maximum": 7680},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 7680},
+                    "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 96000},
+                    "mono": {"type": "boolean"},
+                },
+                "required": ["operation", "input_path", "output_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "video_transcribe",
+            "description": "Transcribe a video audio track locally to an .srt subtitle file (requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input_path": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "model_size": {"type": "string", "enum": ["tiny", "tiny.en", "base", "base.en", "small", "small.en"]},
+                },
+                "required": ["input_path", "output_path"],
+            },
+        },
+    },
 )
 
 ALLOWLISTED_TOOL_NAMES: frozenset[str] = frozenset(
@@ -626,6 +728,9 @@ class AllowlistedToolExecutor:
         if name in {"file_read", "file_list", "inspect_path", "file_write", "file_move", "file_delete"}:
             return self._execute_file_tool(name, args)
 
+        if name in {"media_inspect", "image_edit", "image_vectorize", "video_edit", "video_transcribe"}:
+            return self._execute_media_tool(name, args)
+
         if name == "lock_workstation":
             return self._from_reflex(name, self.system_handler.handle("system.lock", {"confirmed": True}))
 
@@ -865,3 +970,155 @@ class AllowlistedToolExecutor:
             return {"ok": True, "tool": name, "source": str(real_src), "destination": str(dest_resolved), "message": f"Moved to {dest_resolved.name}."}
 
         return {"ok": False, "tool": name, "error": f"Unsupported file tool '{name}'."}
+
+    def _validate_tool_path(self, raw_path: str, *, must_exist: bool) -> tuple[bool, Path | None, dict[str, Any] | None]:
+        ok_p, resolved, err = self.policy_engine.evaluate_path(raw_path)
+        if not ok_p or resolved is None:
+            return False, None, {"policy_blocked": True, "error": err}
+        if resolved.is_symlink():
+            return False, None, {"policy_blocked": True, "error": "Symlinks are blocked by policy."}
+        if must_exist:
+            if not resolved.exists():
+                return False, None, {"error": f"Input file not found: {resolved}"}
+            real_in = resolved.resolve(strict=True)
+            ok_real, _, err_real = self.policy_engine.evaluate_path(str(real_in))
+            if not ok_real or real_in != resolved or not real_in.is_file():
+                return False, None, {"policy_blocked": not ok_real, "error": err_real or f"Invalid file: {resolved}"}
+            return True, real_in, None
+        if resolved.parent.is_symlink():
+            return False, None, {"policy_blocked": True, "error": "Target parent directory cannot be a symlink."}
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        real_parent = resolved.parent.resolve(strict=True)
+        ok_parent, _, err_parent = self.policy_engine.evaluate_path(str(real_parent))
+        if not ok_parent or real_parent != resolved.parent:
+            return False, None, {"policy_blocked": True, "error": err_parent or "Output directory failed TOCTOU validation."}
+        return True, real_parent / resolved.name, None
+
+    def _execute_media_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        from core.media import (
+            IMAGE_EXTENSIONS,
+            VIDEO_EXTENSIONS,
+            adjust_image,
+            convert_image,
+            crop_image,
+            extract_audio,
+            inspect_image,
+            inspect_video,
+            reframe_video,
+            remove_background_simple,
+            resize_image,
+            transcribe_video_to_srt,
+            trim_video,
+            vectorize_image_to_svg,
+        )
+
+        raw_in = str(args.get("input_path") or args.get("path") or args.get("source") or "").strip()
+        ok_in, src_path, err_in = self._validate_tool_path(raw_in, must_exist=True)
+        if not ok_in or src_path is None:
+            return {"ok": False, "tool": name, **(err_in or {"error": "Invalid input_path."})}
+
+        try:
+            if name == "media_inspect":
+                ext = src_path.suffix.lower()
+                if ext in VIDEO_EXTENSIONS or (ext not in IMAGE_EXTENSIONS and ext in {".wav", ".mp3", ".aac"}):
+                    out = inspect_video(src_path)
+                else:
+                    out = inspect_image(src_path)
+                return {"tool": name, **out}
+
+            raw_out = str(args.get("output_path") or args.get("destination") or args.get("dest") or "").strip()
+            ok_out, dst_path, err_out = self._validate_tool_path(raw_out, must_exist=False)
+            if not ok_out or dst_path is None:
+                return {"ok": False, "tool": name, **(err_out or {"error": "Invalid output_path."})}
+
+            if name == "image_edit":
+                op = str(args.get("operation") or "").strip().lower()
+                if op == "resize":
+                    out = resize_image(
+                        src_path,
+                        dst_path,
+                        width=args.get("width"),
+                        height=args.get("height"),
+                        keep_aspect=bool(args.get("keep_aspect", True)),
+                    )
+                elif op == "crop":
+                    out = crop_image(
+                        src_path,
+                        dst_path,
+                        left=int(args["left"]),
+                        top=int(args["top"]),
+                        right=int(args["right"]),
+                        bottom=int(args["bottom"]),
+                    )
+                elif op == "convert":
+                    out = convert_image(
+                        src_path,
+                        dst_path,
+                        target_format=args.get("target_format"),
+                    )
+                elif op == "adjust":
+                    out = adjust_image(
+                        src_path,
+                        dst_path,
+                        brightness=float(args.get("brightness", 1.0)),
+                        contrast=float(args.get("contrast", 1.0)),
+                        grayscale=bool(args.get("grayscale", False)),
+                    )
+                elif op == "remove_background":
+                    out = remove_background_simple(
+                        src_path,
+                        dst_path,
+                        tolerance=int(args.get("tolerance", 30)),
+                    )
+                else:
+                    return {"ok": False, "tool": name, "error": f"Unsupported image_edit operation '{op}'."}
+                return {"tool": name, **out}
+
+            if name == "image_vectorize":
+                out = vectorize_image_to_svg(
+                    src_path,
+                    dst_path,
+                    color_mode=str(args.get("color_mode") or "color"),
+                )
+                return {"tool": name, **out}
+
+            if name == "video_edit":
+                op = str(args.get("operation") or "").strip().lower()
+                if op == "trim":
+                    out = trim_video(
+                        src_path,
+                        dst_path,
+                        start_s=args.get("start_s", 0.0),
+                        end_s=args.get("end_s"),
+                    )
+                elif op == "extract_audio":
+                    out = extract_audio(
+                        src_path,
+                        dst_path,
+                        sample_rate=int(args.get("sample_rate", 16000)),
+                        mono=bool(args.get("mono", True)),
+                    )
+                elif op == "reframe":
+                    out = reframe_video(
+                        src_path,
+                        dst_path,
+                        width=args.get("width"),
+                        height=args.get("height"),
+                    )
+                else:
+                    return {"ok": False, "tool": name, "error": f"Unsupported video_edit operation '{op}'."}
+                return {"tool": name, **out}
+
+            if name == "video_transcribe":
+                out = transcribe_video_to_srt(
+                    src_path,
+                    dst_path,
+                    model_size=str(args.get("model_size") or "tiny"),
+                )
+                return {"tool": name, **out}
+        except (ValueError, KeyError, TypeError, FileNotFoundError, PermissionError) as exc:
+            return {"ok": False, "tool": name, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "tool": name, "error": str(exc)}
+
+        return {"ok": False, "tool": name, "error": f"Unsupported media tool '{name}'."}

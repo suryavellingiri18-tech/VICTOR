@@ -190,13 +190,17 @@ def _provider_is_ready(provider: BaseLLM | None) -> bool:
 
 
 _FILE_ACTION_RE = re.compile(
-    r"\b(?:read|open|inspect|list|show|write|save|create)\b.*\b(?:file|files|folder|directory|document|documents|note|notes)\b",
+    r"\b(?:read|open|inspect|list|show|write|save|create)\b.*\b(?:file|files|folder|directory|document|documents|note|notes|image|photo|picture|video|svg)\b",
+    re.IGNORECASE,
+)
+_MEDIA_ACTION_RE = re.compile(
+    r"\b(?:resize|crop|vectorize|transcribe|reframe|extract\s+audio|remove\s+background|convert)\b.*\b(?:image|photo|picture|png|jpg|jpeg|webp|svg|video|mp4|mov|srt)\b",
     re.IGNORECASE,
 )
 
 
 def _prompt_needs_tools(prompt_text: str) -> bool:
-    """Return True only when prompt_text genuinely asks for a math, runtime, desktop, or file tool action."""
+    """Return True only when prompt_text genuinely asks for a math, runtime, desktop, file, or media tool action."""
     q = " ".join((prompt_text or "").split())
     if not q:
         return False
@@ -206,6 +210,7 @@ def _prompt_needs_tools(prompt_text: str) -> bool:
         or _LIVE_INFO_RE.search(q)
         or _DESKTOP_ACTION_RE.search(q)
         or _FILE_ACTION_RE.search(q)
+        or _MEDIA_ACTION_RE.search(q)
     )
 
 

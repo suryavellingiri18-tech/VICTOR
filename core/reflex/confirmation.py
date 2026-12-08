@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -18,6 +19,10 @@ CONTENT_BOUND_TOOLS: frozenset[str] = frozenset(
         "memory_clear",
         "memory_delete",
         "task_delete",
+        "image_edit",
+        "image_vectorize",
+        "video_edit",
+        "video_transcribe",
     }
 )
 
@@ -61,6 +66,10 @@ def summarize_action_args(tool_name: str, args: Mapping[str, Any] | None) -> str
         return f"({args['count']} fact(s))"
     if name == "task_delete" and args.get("id") is not None:
         return f"(id={args['id']})"
+    if name in {"image_edit", "image_vectorize", "video_edit", "video_transcribe"}:
+        out_p = str(args.get("output_path") or "").strip()
+        op = str(args.get("operation") or args.get("color_mode") or name).strip()
+        return f"({op} -> {Path(out_p).name})" if out_p else f"({op})"
     return ""
 
 

@@ -23,6 +23,9 @@ CONTENT_BOUND_TOOLS: frozenset[str] = frozenset(
         "image_vectorize",
         "video_edit",
         "video_transcribe",
+        "self_dev_prepare_branch",
+        "self_dev_apply_patch",
+        "self_dev_run_tests",
     }
 )
 
@@ -70,6 +73,16 @@ def summarize_action_args(tool_name: str, args: Mapping[str, Any] | None) -> str
         out_p = str(args.get("output_path") or "").strip()
         op = str(args.get("operation") or args.get("color_mode") or name).strip()
         return f"({op} -> {Path(out_p).name})" if out_p else f"({op})"
+    if name == "self_dev_prepare_branch":
+        slug = str(args.get("slug") or "").strip()
+        return f"(branch=self-dev/{slug})" if slug else ""
+    if name == "self_dev_apply_patch":
+        rel = str(args.get("rel_path") or "").strip()
+        n_bytes = len(str(args.get("content") or "").encode("utf-8"))
+        return f"({rel}, {n_bytes} B)" if rel else f"({n_bytes} B)"
+    if name == "self_dev_run_tests":
+        mod = str(args.get("test_module") or "").strip()
+        return f"(module={mod or 'discover:tests'})"
     return ""
 
 

@@ -98,6 +98,14 @@ _LEAKED_TAG_RE = re.compile(
     r"<<<UNTRUSTED_(?:WEB_DATA|LOCAL_DOC|MAIL_DATA)_(?:START|END)>>>)\s*:?\s*",
     re.IGNORECASE,
 )
+_UNTRUSTED_MARKER_INPUT_RE = re.compile(r"<<<[^>\n]*UNTRUSTED[^>\n]*>>>", re.IGNORECASE)
+
+
+def _escape_untrusted_delimiters(text: str) -> str:
+    """Neutralize spoofed untrusted delimiter markers before wrapping untrusted context."""
+    if not text:
+        return ""
+    return _UNTRUSTED_MARKER_INPUT_RE.sub("[untrusted-marker-removed]", text)
 
 
 def _strip_leaked_internal_tags(text: str) -> str:
@@ -197,10 +205,14 @@ _MEDIA_ACTION_RE = re.compile(
     r"\b(?:resize|crop|vectorize|transcribe|reframe|extract\s+audio|remove\s+background|convert)\b.*\b(?:image|photo|picture|png|jpg|jpeg|webp|svg|video|mp4|mov|srt)\b",
     re.IGNORECASE,
 )
+_SELF_DEV_ACTION_RE = re.compile(
+    r"\b(?:self[- ]?dev|git\s+branch|prepare\s+branch|apply\s+patch|run\s+(?:the\s+)?(?:unit\s+)?tests?)\b",
+    re.IGNORECASE,
+)
 
 
 def _prompt_needs_tools(prompt_text: str) -> bool:
-    """Return True only when prompt_text genuinely asks for a math, runtime, desktop, file, or media tool action."""
+    """Return True only when prompt_text genuinely asks for a math, runtime, desktop, file, media, or self-dev tool action."""
     q = " ".join((prompt_text or "").split())
     if not q:
         return False
@@ -211,6 +223,7 @@ def _prompt_needs_tools(prompt_text: str) -> bool:
         or _DESKTOP_ACTION_RE.search(q)
         or _FILE_ACTION_RE.search(q)
         or _MEDIA_ACTION_RE.search(q)
+        or _SELF_DEV_ACTION_RE.search(q)
     )
 
 
@@ -311,6 +324,7 @@ class HybridLLMBrain:
         self._now_fn: Callable[[], datetime] = now_fn or datetime.now
         max_msgs = max(0, int(self.config.max_history_turns) * 2)
         self._history: collections.deque[LLMMessage] = collections.deque(maxlen=max_msgs)
+        self._history_privacy: collections.deque[bool] = collections.deque(maxlen=max_msgs)
         self._active_topic: str = ""
         self._history_tainted: bool = False
 
@@ -335,9 +349,14 @@ class HybridLLMBrain:
         """Return True if any turn since the last clear_history() ingested untrusted web data."""
         return self._history_tainted
 
+    def _public_history(self) -> list[LLMMessage]:
+        """Return rolling history excluding private mail/RAG turns."""
+        return [msg for msg, is_priv in zip(self._history, self._history_privacy) if not is_priv]
+
     def clear_history(self) -> None:
         """Clear all stored rolling conversation turns and reset active topic and taint state."""
         self._history.clear()
+        self._history_privacy.clear()
         self._active_topic = ""
         self._history_tainted = False
 
@@ -358,19 +377,24 @@ class HybridLLMBrain:
                     logger.debug("[HybridLLMBrain] Prewarm failed for %s: %s", name, exc)
         return warmed
 
-    def record_turn(self, user_text: str, assistant_reply: str) -> None:
+    def record_turn(self, user_text: str, assistant_reply: str, *, private: bool = False) -> None:
         """Append a completed turn (e.g. from a REFLEX handler) to rolling history."""
         u = (user_text or "").strip()
         a = (assistant_reply or "").strip()
         if not u or not a or not self._history.maxlen:
             return
         self._history.append(LLMMessage(role="user", content=u))
+        self._history_privacy.append(bool(private))
         self._history.append(LLMMessage(role="assistant", content=a))
-        self._active_topic = extract_turn_topic(
-            u,
-            assistant_reply=a,
-            previous_topic=self._active_topic,
-        )
+        self._history_privacy.append(bool(private))
+        if private:
+            self._active_topic = ""
+        else:
+            self._active_topic = extract_turn_topic(
+                u,
+                assistant_reply=a,
+                previous_topic=self._active_topic,
+            )
 
     @staticmethod
     def _synthesize_from_tool_results(tool_results: Sequence[dict[str, Any]]) -> str:
@@ -441,15 +465,17 @@ class HybridLLMBrain:
             f"{_NO_TAG_LEAKAGE_INSTRUCTION}\n\n{locale_block}"
         )
 
-        clean_rag = (rag_context or "").strip()
-        clean_mail = (mail_context or "").strip()
+        clean_rag = _escape_untrusted_delimiters((rag_context or "").strip())
+        clean_mail = _escape_untrusted_delimiters((mail_context or "").strip())
+        rag_tainted = bool(clean_rag) or str(query_source or "").strip().lower() == "local_rag"
         mail_tainted = bool(clean_mail) or str(query_source or "").strip().lower() == "mail"
-        effective_local_only = bool(local_only or mail_tainted)
+        effective_local_only = bool(local_only or mail_tainted or rag_tainted)
+        public_history = self._public_history()
 
         lookup_query = resolve_followup_query(
             prompt_text,
             active_topic=self._active_topic,
-            history=self._history,
+            history=public_history,
         )
         should_lookup = (
             (not effective_local_only)
@@ -469,7 +495,11 @@ class HybridLLMBrain:
         if len(clean_live) > 250:
             clean_live = f"{clean_live[:247].rstrip()}..."
 
-        if self._history or clean_live or clean_memory:
+        if self._history:
+            public_or_local = public_history
+        else:
+            public_or_local = []
+        if public_or_local or clean_live or clean_memory:
             sys_prompt = f"{sys_prompt}{_ANTI_CONFLATION_INSTRUCTION}"
 
         if clean_live:
@@ -485,6 +515,7 @@ class HybridLLMBrain:
                     logger.debug("[HybridLLMBrain] Live lookup failed cleanly: %s", exc)
                     live_web_snippet = ""
             if live_web_snippet:
+                live_web_snippet = _escape_untrusted_delimiters(live_web_snippet)
                 if len(live_web_snippet) > 1400:
                     live_web_snippet = f"{live_web_snippet[:1397].rstrip()}..."
                 web_block = (
@@ -522,7 +553,6 @@ class HybridLLMBrain:
             user_message_content = f"{user_message_content}\n\n{mail_block}"
 
         # Enforce tool gating AFTER web/local-doc/mail lookup; disable tools across all tainted turns/sessions.
-        rag_tainted = bool(clean_rag) or str(query_source or "").strip().lower() == "local_rag"
         web_tainted = should_lookup or bool(live_web_snippet)
         is_tainted = web_tainted or rag_tainted or mail_tainted or self._history_tainted
         if web_tainted or rag_tainted or mail_tainted:
@@ -545,7 +575,12 @@ class HybridLLMBrain:
                 f"{sys_prompt}{_MEMORY_HONESTY_INSTRUCTION}\n\n[Local Memory]\n{clean_memory}"
             )
 
-        base_messages: list[LLMMessage] = [
+        cloud_base_messages: list[LLMMessage] = [
+            LLMMessage(role="system", content=sys_prompt),
+            *public_history,
+            LLMMessage(role="user", content=user_message_content),
+        ]
+        local_base_messages: list[LLMMessage] = [
             LLMMessage(role="system", content=sys_prompt),
             *list(self._history),
             LLMMessage(role="user", content=user_message_content),
@@ -558,15 +593,34 @@ class HybridLLMBrain:
         if is_coding_query(prompt_text):
             effective_max_tokens = max(effective_max_tokens, 768)
 
-        for idx, name in enumerate(self._resolve_provider_order(prompt_text, local_only=effective_local_only)):
+        provider_queue = list(self._resolve_provider_order(prompt_text, local_only=effective_local_only))
+        tried_providers: set[str] = set()
+        handoff_local_messages: list[LLMMessage] | None = None
+        idx = -1
+
+        while provider_queue:
+            name = provider_queue.pop(0)
+            if name in tried_providers:
+                continue
+            if effective_local_only and name != "ollama":
+                continue
+            tried_providers.add(name)
+            idx += 1
+
             provider = self.providers.get(name)
             if provider is None:
                 errors.append(f"{name}: unknown provider")
                 continue
 
-            turn_messages = list(base_messages)
+            if name == "ollama" and handoff_local_messages is not None:
+                turn_messages = list(handoff_local_messages)
+            elif name == "ollama":
+                turn_messages = list(local_base_messages)
+            else:
+                turn_messages = list(cloud_base_messages)
             collected_results: list[dict[str, Any]] = []
             provider_t0 = time.perf_counter()
+            aborted_cloud_for_local = False
 
             try:
                 raw_resp: LLMResponse | None = None
@@ -609,6 +663,7 @@ class HybridLLMBrain:
                         if (tool_out.get("tool") or tc.name).strip().lower() == "file_read" and tool_out.get("ok"):
                             self._history_tainted = True
                             rag_tainted = True
+                            effective_local_only = True
                             active_tools = []
                         if on_tool_call is not None and getattr(tool_executor, "on_tool_call", None) is None:
                             try:
@@ -630,12 +685,28 @@ class HybridLLMBrain:
                                 name=tc.name,
                             )
                         )
+                        if effective_local_only and name != "ollama":
+                            aborted_cloud_for_local = True
+                            break
+
+                    if aborted_cloud_for_local:
+                        handoff_local_messages = list(turn_messages)
+                        if "ollama" in self.providers and "ollama" not in tried_providers:
+                            provider_queue = ["ollama"]
+                        else:
+                            provider_queue = []
+                        break
+
+                if aborted_cloud_for_local:
+                    errors.append(f"{name}: aborted cloud escalation after local file_read")
+                    continue
 
                 assert raw_resp is not None
                 final_text = _strip_leaked_internal_tags(raw_resp.text.strip())
                 if not collected_results and _looks_like_leaked_tool_json(final_text):
+                    retry_base = local_base_messages if name == "ollama" else cloud_base_messages
                     retry_messages = [
-                        *base_messages,
+                        *retry_base,
                         LLMMessage(
                             role="system",
                             content=(
@@ -662,14 +733,16 @@ class HybridLLMBrain:
 
                 used_fallback = idx > 0
                 prev_topic = self._active_topic
-                self.record_turn(prompt_text, final_text)
-                self._active_topic = extract_turn_topic(
-                    prompt_text,
-                    resolved_query=lookup_query,
-                    assistant_reply=final_text,
-                    live_snippet=live_web_snippet,
-                    previous_topic=prev_topic,
-                )
+                is_private_turn = mail_tainted or rag_tainted
+                self.record_turn(prompt_text, final_text, private=is_private_turn)
+                if not is_private_turn:
+                    self._active_topic = extract_turn_topic(
+                        prompt_text,
+                        resolved_query=lookup_query,
+                        assistant_reply=final_text,
+                        live_snippet=live_web_snippet,
+                        previous_topic=prev_topic,
+                    )
 
                 total_provider_ms = (time.perf_counter() - provider_t0) * 1000.0
                 return LLMResponse(
@@ -701,7 +774,7 @@ class HybridLLMBrain:
                 err_msg = f"{name}: {exc}"
                 errors.append(err_msg)
                 logger.warning("[HybridLLMBrain] Provider '%s' failed (%s); trying next.", name, exc)
-                if collected_results:
+                if collected_results and not (effective_local_only and name != "ollama"):
                     total_provider_ms = (time.perf_counter() - provider_t0) * 1000.0
                     return LLMResponse(
                         provider=name,
@@ -711,6 +784,9 @@ class HybridLLMBrain:
                         used_fallback=idx > 0,
                         error=err_msg,
                         tool_results=tuple(collected_results),
+                        local_only=effective_local_only,
+                        rag_tainted=rag_tainted,
+                        mail_tainted=mail_tainted,
                     )
 
         total_ms = (time.perf_counter() - t0) * 1000.0

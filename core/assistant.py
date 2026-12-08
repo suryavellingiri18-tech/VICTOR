@@ -365,15 +365,28 @@ class VictorAssistant:
             reflex_ms = reflex_res.latency_ms
 
         response = (reflex_res.response_text or "").strip()
+        data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
+        is_private_reflex = bool(
+            data_dict.get("mail_tainted")
+            or data_dict.get("rag_tainted")
+            or data_dict.get("source") in {"mail", "local_rag"}
+        )
+        already_recorded_by_brain = bool(data_dict.get("provider"))
 
         if (
             route_res.route != RouteType.CONVERSATION
+            and not already_recorded_by_brain
             and response
             and self.llm is not None
             and hasattr(self.llm, "record_turn")
         ):
             try:
-                self.llm.record_turn(text, response)
+                self.llm.record_turn(text, response, private=is_private_reflex)
+            except TypeError:
+                try:
+                    self.llm.record_turn(text, response)
+                except Exception as rec_err:
+                    logger.debug("[VictorAssistant] Failed to record non-LLM turn into brain history: %s", rec_err)
             except Exception as rec_err:
                 logger.debug("[VictorAssistant] Failed to record non-LLM turn into brain history: %s", rec_err)
 

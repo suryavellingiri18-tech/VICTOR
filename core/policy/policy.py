@@ -55,6 +55,7 @@ DEFAULT_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "file_list",
         "inspect_path",
         "media_inspect",
+        "self_dev_status",
     }
 )
 
@@ -74,6 +75,16 @@ DEFAULT_CONFIRM_TOOLS: frozenset[str] = frozenset(
         "image_vectorize",
         "video_edit",
         "video_transcribe",
+        "self_dev_prepare_branch",
+        "self_dev_apply_patch",
+        "self_dev_run_tests",
+    }
+)
+IMMUTABLE_CONFIRM_TOOLS: frozenset[str] = frozenset(
+    {
+        "self_dev_prepare_branch",
+        "self_dev_apply_patch",
+        "self_dev_run_tests",
     }
 )
 
@@ -98,7 +109,7 @@ DEFAULT_CONFIRM_APPS: frozenset[str] = frozenset(
 IMMUTABLE_CONFIRM_APPS: frozenset[str] = DEFAULT_CONFIRM_APPS
 
 _WIN32_RESERVED_NAMES: frozenset[str] = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
 )
@@ -296,15 +307,16 @@ class PolicyProfile:
 
         forced_blocked = frozenset(self.blocked_tools) | IMMUTABLE_BLOCKED_TOOLS
         object.__setattr__(self, "blocked_tools", forced_blocked)
+        forced_confirm = (frozenset(self.confirm_tools) | IMMUTABLE_CONFIRM_TOOLS) - forced_blocked
         object.__setattr__(
             self,
             "read_only_tools",
-            frozenset(self.read_only_tools) - forced_blocked,
+            frozenset(self.read_only_tools) - forced_blocked - forced_confirm,
         )
         object.__setattr__(
             self,
             "confirm_tools",
-            frozenset(self.confirm_tools) - forced_blocked,
+            forced_confirm,
         )
         # Immutable confirm floor: powershell/terminal always require confirmation and cannot move into safe_apps
         clean_confirm_apps = (
@@ -530,7 +542,81 @@ class PolicyEngine:
                 summary=f"{name.replace('_', ' ').title()} on {Path(resolved_targets[0]).name}",
             )
 
-        # 4. Explicit confirm-tier tools & privileged/destructive intents
+        # 4. Branch-isolated self-dev governance tools
+        if name == "self_dev_prepare_branch":
+            from core.self_dev import validate_branch_slug
+
+            ok_slug, slug, slug_err = validate_branch_slug(str(clean_args.get("slug", "")))
+            if not ok_slug:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=TIER_BLOCKED,
+                    decision="denied",
+                    action="tool:self_dev_prepare_branch",
+                    target_key=str(clean_args.get("slug", "")).strip().lower(),
+                    reason=slug_err,
+                )
+            return PolicyDecision(
+                allowed=False,
+                tier=TIER_CONFIRM,
+                decision="confirm_required",
+                action="tool:self_dev_prepare_branch",
+                target_key=f"self_dev:branch:{slug}",
+                reason=f"Preparing self-dev branch 'self-dev/{slug}' requires confirmation.",
+                summary=f"Prepare branch self-dev/{slug}",
+                resolved_args={"slug": slug},
+            )
+
+        if name == "self_dev_apply_patch":
+            from core.self_dev import validate_self_dev_rel_path
+
+            ok_rel, norm_rel, _resolved_t, rel_err = validate_self_dev_rel_path(
+                str(clean_args.get("rel_path", "")),
+                self.profile.repo_root,
+            )
+            if not ok_rel:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=TIER_BLOCKED,
+                    decision="denied",
+                    action="tool:self_dev_apply_patch",
+                    target_key=str(clean_args.get("rel_path", "")).strip(),
+                    reason=rel_err,
+                )
+            return PolicyDecision(
+                allowed=False,
+                tier=TIER_CONFIRM,
+                decision="confirm_required",
+                action="tool:self_dev_apply_patch",
+                target_key=f"self_dev:patch:{norm_rel}",
+                reason=f"Applying self-dev patch to '{norm_rel}' requires confirmation.",
+                summary=f"Self-dev patch on {norm_rel}",
+                resolved_args={"rel_path": norm_rel, "content": clean_args.get("content", "")},
+            )
+
+        if name == "self_dev_run_tests":
+            mod = str(clean_args.get("test_module", "") or "").strip()
+            if mod and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", mod):
+                return PolicyDecision(
+                    allowed=False,
+                    tier=TIER_BLOCKED,
+                    decision="denied",
+                    action="tool:self_dev_run_tests",
+                    target_key=mod,
+                    reason=f"Invalid unittest module specifier '{mod}'.",
+                )
+            return PolicyDecision(
+                allowed=False,
+                tier=TIER_CONFIRM,
+                decision="confirm_required",
+                action="tool:self_dev_run_tests",
+                target_key=f"self_dev:tests:{mod or 'discover'}",
+                reason=f"Executing unittest suite ({mod or 'discover:tests'}) requires confirmation.",
+                summary=f"Run unittest ({mod or 'discover:tests'})",
+                resolved_args={"test_module": mod},
+            )
+
+        # 5. Explicit confirm-tier tools & privileged/destructive intents
         if name in self.profile.confirm_tools:
             if name in {"system.lock", "lock_workstation", "quick_action:lock"}:
                 return PolicyDecision(

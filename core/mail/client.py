@@ -25,6 +25,12 @@ from core.mail.store import MAX_BODY_CHARS, MailStore
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 ALLOWED_GMAIL_SCOPES: frozenset[str] = frozenset({GMAIL_READONLY_SCOPE})
+ALLOWED_TOKEN_URIS: frozenset[str] = frozenset(
+    {
+        "https://oauth2.googleapis.com/token",
+        "https://accounts.google.com/o/oauth2/token",
+    }
+)
 
 DEFAULT_MAIL_CONFIG_DIR = Path.home() / ".victor" / "mail"
 DEFAULT_MAIL_CREDENTIALS_PATH = DEFAULT_MAIL_CONFIG_DIR / "credentials.json"
@@ -69,6 +75,36 @@ def validate_readonly_scopes(scopes: Sequence[str] | str | None) -> tuple[str, .
             f"ReadOnlyGmailClient forbids non-readonly scope(s): {', '.join(disallowed)}"
         )
     return tuple(parsed)
+
+
+def require_explicit_readonly_scopes(scopes: Sequence[str] | str | None) -> tuple[str, ...]:
+    """Require an explicit non-empty scope claim containing ONLY gmail.readonly."""
+    parsed = _parse_scopes(scopes)
+    if not parsed:
+        raise PermissionError("OAuth token missing required explicit 'scope' claim.")
+    validated = validate_readonly_scopes(parsed)
+    if set(validated) != ALLOWED_GMAIL_SCOPES:
+        raise PermissionError("OAuth token must authorize https://www.googleapis.com/auth/gmail.readonly only.")
+    return validated
+
+
+def validate_token_uri(raw_uri: Any) -> str:
+    """Pin Google OAuth token refresh endpoint strictly to official Google URLs."""
+    text = str(raw_uri or "").strip()
+    if not text:
+        return _DEFAULT_TOKEN_URI
+    parsed = urllib.parse.urlsplit(text)
+    normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}"
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or normalized not in ALLOWED_TOKEN_URIS
+    ):
+        raise PermissionError(f"Untrusted OAuth token_uri rejected: {text}")
+    return normalized
 
 
 def _decode_b64url(data: str) -> str:
@@ -181,16 +217,20 @@ class ReadOnlyGmailClient:
         return data if isinstance(data, dict) else None
 
     def is_configured(self) -> bool:
-        """Return True only when a readable local OAuth token JSON with read-only scopes exists."""
+        """Return True only when a readable local OAuth token JSON with explicit readonly scope and trusted token_uri exists."""
         tok = self._load_json_dict(self.token_path)
         if tok is None:
             return False
         raw_scopes = tok.get("scopes") if "scopes" in tok else tok.get("scope")
-        if raw_scopes:
-            try:
-                validate_readonly_scopes(raw_scopes)
-            except PermissionError:
-                return False
+        try:
+            require_explicit_readonly_scopes(raw_scopes)
+            creds = self._load_json_dict(self.credentials_path) or {}
+            installed = creds.get("installed") or creds.get("web") or {}
+            raw_uri = tok.get("token_uri") or installed.get("token_uri")
+            if raw_uri:
+                validate_token_uri(raw_uri)
+        except PermissionError:
+            return False
         return bool(str(tok.get("token") or tok.get("access_token") or tok.get("refresh_token") or "").strip())
 
     def _get_access_token(self) -> tuple[str | None, str | None]:
@@ -199,7 +239,7 @@ class ReadOnlyGmailClient:
             return None, "OAuth token not configured."
 
         raw_scopes = tok.get("scopes") if "scopes" in tok else tok.get("scope")
-        validate_readonly_scopes(raw_scopes)
+        require_explicit_readonly_scopes(raw_scopes)
 
         access_token = str(tok.get("token") or tok.get("access_token") or "").strip()
         if access_token:
@@ -216,7 +256,7 @@ class ReadOnlyGmailClient:
         installed = creds.get("installed") or creds.get("web") or {}
         client_id = str(tok.get("client_id") or installed.get("client_id") or "").strip()
         client_secret = str(tok.get("client_secret") or installed.get("client_secret") or "").strip()
-        token_uri = str(tok.get("token_uri") or installed.get("token_uri") or _DEFAULT_TOKEN_URI).strip()
+        token_uri = validate_token_uri(tok.get("token_uri") or installed.get("token_uri") or _DEFAULT_TOKEN_URI)
         if not client_id or not client_secret:
             return None, "OAuth refresh credentials incomplete."
 

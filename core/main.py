@@ -52,16 +52,23 @@ def _dispatch_text_turn_to_bus(
         route_res = router.classify(text)
         reflex_res = dispatcher.dispatch(route_res)
 
+    data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
     reply_text = (reflex_res.response_text or "").strip()
-    if route_res.route != RouteType.CONVERSATION and clean and reply_text:
+    is_private_reflex = bool(
+        data_dict.get("mail_tainted")
+        or data_dict.get("rag_tainted")
+        or data_dict.get("source") in {"mail", "local_rag"}
+    )
+    already_recorded_by_brain = bool(data_dict.get("provider"))
+    if route_res.route != RouteType.CONVERSATION and not already_recorded_by_brain and clean and reply_text:
         llm_brain = getattr(dispatcher, "llm", None)
         if llm_brain is not None and hasattr(llm_brain, "record_turn"):
             try:
+                llm_brain.record_turn(clean, reply_text, private=is_private_reflex)
+            except TypeError:
                 llm_brain.record_turn(clean, reply_text)
             except Exception:
                 pass
-
-    data_dict = reflex_res.data if isinstance(reflex_res.data, dict) else {}
     if bus is not None:
         bus.emit(
             EventType.ASSISTANT_RESPONSE,
@@ -1840,6 +1847,7 @@ def run_doctor_check(
 
     import importlib.util
     import shutil
+    from core.self_dev import SelfDevWorkspace
 
     media_status = {
         "pillow": bool(importlib.util.find_spec("PIL")),
@@ -1850,6 +1858,8 @@ def run_doctor_check(
         "vtracer": bool(importlib.util.find_spec("vtracer")),
         "svgo": bool(shutil.which("svgo")),
     }
+
+    self_dev_status = SelfDevWorkspace().get_status()
 
     return {
         "app_name": __app_name__,
@@ -1871,6 +1881,13 @@ def run_doctor_check(
         "rag": rag_status,
         "mail": mail_status,
         "media": media_status,
+        "self_dev": {
+            "branch": self_dev_status.get("branch") or "none",
+            "on_self_dev_branch": bool(self_dev_status.get("on_self_dev_branch")),
+            "dirty": bool(self_dev_status.get("dirty")),
+            "isolation_ready": bool(self_dev_status.get("isolation_ready")),
+            "git_available": bool(self_dev_status.get("git_available")),
+        },
     }
 
 
@@ -1960,6 +1977,14 @@ def format_doctor_report(report: dict[str, Any]) -> str:
             f"ffmpeg={'OK' if media.get('ffmpeg') else 'MISSING'} | "
             f"vtracer={'OK' if media.get('vtracer') else 'MISSING'} | "
             f"svgo={'OK' if media.get('svgo') else 'MISSING'}"
+        )
+    sdev = report.get("self_dev")
+    if isinstance(sdev, dict):
+        lines.append(
+            f"[Self-Dev] branch={sdev.get('branch') or 'none'} | "
+            f"isolated={'YES' if sdev.get('on_self_dev_branch') else 'NO'} | "
+            f"dirty={'YES' if sdev.get('dirty') else 'NO'} | "
+            f"isolation_ready={'READY' if sdev.get('isolation_ready') else 'BLOCKED'}"
         )
     lines.append("=" * 56)
     return "\n".join(lines)

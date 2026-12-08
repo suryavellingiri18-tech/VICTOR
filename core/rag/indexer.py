@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fnmatch
 import hashlib
 import os
 from pathlib import Path
@@ -17,9 +18,27 @@ INDEXED_TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".txt", ".md", ".py", ".ts", ".tsx", ".json", ".csv"}
 )
 SKIP_DIR_NAMES: frozenset[str] = frozenset(
-    {".git", "node_modules", ".venv", "__pycache__", "dist"}
+    {".git", ".victor", "node_modules", ".venv", "__pycache__", "dist"}
+)
+CREDENTIAL_DENYLIST_PATTERNS: tuple[str, ...] = (
+    "credentials*.json",
+    "client_secret*",
+    "*.pem",
+    "*.key",
+    "id_rsa*",
+    "*secret*",
+    "*token*",
+    ".env*",
 )
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB cap per file
+
+
+def is_credential_filename(name_or_path: str | Path) -> bool:
+    """Return True if filename matches any case-insensitive credential/key/token denylist pattern."""
+    low = Path(name_or_path).name.strip().lower()
+    if not low:
+        return True
+    return any(fnmatch.fnmatchcase(low, pat) for pat in CREDENTIAL_DENYLIST_PATTERNS)
 
 
 def _utc_now_iso() -> str:
@@ -168,6 +187,9 @@ class LocalRAGIndexer:
                         if fpath.is_symlink():
                             stats["skipped_policy"] += 1
                             continue
+                        if is_credential_filename(fname):
+                            stats["skipped_policy"] += 1
+                            continue
                         if fpath.suffix.lower() not in INDEXED_TEXT_EXTENSIONS:
                             stats["skipped_other"] += 1
                             continue
@@ -181,7 +203,7 @@ class LocalRAGIndexer:
                             # Re-check canonical target with strict=True right before reading (TOCTOU guard)
                             canon_real = resolved_f.resolve(strict=True)
                             ok_real, _, _ = self.policy_engine.evaluate_path(str(canon_real))
-                            if not ok_real or not canon_real.is_file():
+                            if not ok_real or not canon_real.is_file() or is_credential_filename(canon_real.name):
                                 stats["skipped_policy"] += 1
                                 continue
                             st = canon_real.stat()

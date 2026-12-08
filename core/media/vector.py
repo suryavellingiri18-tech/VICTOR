@@ -2,90 +2,170 @@
 
 from __future__ import annotations
 
+import html
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 from typing import Any, Callable
 import xml.etree.ElementTree as ET
 
-from core.media._io import atomic_write_bytes, ensure_safe_existing_input
+from core.media._io import atomic_write_bytes, ensure_safe_existing_input, resolve_safe_executable
 
-_SCRIPT_BLOCK_RE = re.compile(r"<\s*(?:script|foreignObject|iframe|object|embed)\b[^>]*>.*?<\s*/\s*(?:script|foreignObject|iframe|object|embed)\s*>", re.IGNORECASE | re.DOTALL)
-_SELF_CLOSING_DANGEROUS_RE = re.compile(r"<\s*(?:script|foreignObject|iframe|object|embed)\b[^>]*/>", re.IGNORECASE | re.DOTALL)
-_EVENT_ATTR_RE = re.compile(r"""\s+on[a-zA-Z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE)
-_EXTERNAL_MEDIA_TAG_RE = re.compile(
-    r"""<\s*(?:image|use)\b[^>]*(?:href|xlink:href)\s*=\s*(?:"(?:https?:|//|javascript:|vbscript:|data:text/html)[^"]*"|'(?:https?:|//|javascript:|vbscript:|data:text/html)[^']*')[^>]*>(?:.*?<\s*/\s*(?:image|use)\s*>)?""",
-    re.IGNORECASE | re.DOTALL,
+SAFE_EMPTY_SVG = '<svg xmlns="http://www.w3.org/2000/svg" />'
+
+ALLOWED_SVG_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "svg",
+        "g",
+        "defs",
+        "path",
+        "rect",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "text",
+        "tspan",
+        "lineargradient",
+        "radialgradient",
+        "stop",
+        "clippath",
+        "mask",
+        "title",
+        "desc",
+    }
 )
-_DANGEROUS_URI_RE = re.compile(r"(?:javascript|vbscript)\s*:|data\s*:\s*text/html|expression\s*\(", re.IGNORECASE)
+
+ALLOWED_SVG_ATTRS: frozenset[str] = frozenset(
+    {
+        "xmlns",
+        "viewbox",
+        "width",
+        "height",
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "cx",
+        "cy",
+        "r",
+        "rx",
+        "ry",
+        "d",
+        "points",
+        "transform",
+        "fill",
+        "fill-opacity",
+        "fill-rule",
+        "stroke",
+        "stroke-width",
+        "stroke-opacity",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "opacity",
+        "stop-color",
+        "stop-opacity",
+        "offset",
+        "gradientunits",
+        "gradienttransform",
+        "shape-rendering",
+        "text-anchor",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "dx",
+        "dy",
+        "id",
+        "class",
+        "clip-rule",
+        "clip-path",
+        "mask",
+        "style",
+    }
+)
+
+_LOCAL_FRAGMENT_URL_RE = re.compile(r"^url\(#[-a-z0-9_]+\)$", re.IGNORECASE)
+_DANGEROUS_SCHEMES = (
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+    "data:image/svg+xml",
+    "http:",
+    "https:",
+    "@import",
+    "expression(",
+)
+
+
+def _is_safe_svg_attr(local_key: str, raw_value: str) -> bool:
+    if local_key not in ALLOWED_SVG_ATTRS:
+        return False
+    decoded = str(raw_value or "")
+    for _ in range(3):
+        nxt = html.unescape(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    compact = re.sub(r"[\x00-\x20\x7f]+", "", decoded).lower()
+    if any(bad in compact for bad in _DANGEROUS_SCHEMES) or "//" in compact:
+        return False
+    if "url(" in compact:
+        if local_key in {"fill", "stroke", "clip-path", "mask"}:
+            return bool(_LOCAL_FRAGMENT_URL_RE.fullmatch(compact))
+        return False
+    return True
 
 
 def sanitize_svg_text(svg_text: str) -> str:
-    """Strip active script tags, event handlers, javascript: URIs, and external image/use refs from SVG."""
+    """Strict element + attribute SVG allowlist serializer returning a safe placeholder on ParseError."""
     text = str(svg_text or "").strip()
     if not text:
-        return ""
-
-    # Pre-strip obvious active tags/handlers/external refs cleanly before XML pass
-    cleaned = _SCRIPT_BLOCK_RE.sub("", text)
-    cleaned = _SELF_CLOSING_DANGEROUS_RE.sub("", cleaned)
-    cleaned = _EXTERNAL_MEDIA_TAG_RE.sub("", cleaned)
-    cleaned = _EVENT_ATTR_RE.sub("", cleaned)
+        return SAFE_EMPTY_SVG
 
     try:
-        root = ET.fromstring(cleaned)
+        root = ET.fromstring(text)
     except ET.ParseError:
-        return _DANGEROUS_URI_RE.sub("blocked:", cleaned)
+        return SAFE_EMPTY_SVG
 
     def _local_name(tag: str) -> str:
         return tag.split("}", 1)[-1].lower() if isinstance(tag, str) else ""
 
+    if _local_name(root.tag) != "svg":
+        return SAFE_EMPTY_SVG
+
     def _clean_elem(elem: ET.Element) -> None:
-        # Clean attributes on elem
         for attr_key in list(elem.attrib.keys()):
             local_k = _local_name(attr_key)
-            val = str(elem.attrib.get(attr_key) or "")
-            if local_k.startswith("on"):
+            if not _is_safe_svg_attr(local_k, str(elem.attrib.get(attr_key) or "")):
                 del elem.attrib[attr_key]
-                continue
-            if local_k in {"href", "src"} or "href" in local_k or local_k == "style":
-                if _DANGEROUS_URI_RE.search(val):
-                    del elem.attrib[attr_key]
 
-        # Filter dangerous child elements recursively
         kept_children: list[ET.Element] = []
         for child in list(elem):
             cname = _local_name(child.tag)
-            if cname in {"script", "foreignobject", "iframe", "object", "embed"}:
-                continue
-            if cname in {"image", "use"}:
-                href_vals = [
-                    str(v).strip()
-                    for k, v in child.attrib.items()
-                    if _local_name(k) in {"href", "src"} or "href" in _local_name(k)
-                ]
-                if any(
-                    re.match(r"^(?:https?:|//|javascript:|vbscript:|data:text/html)", hv, re.IGNORECASE)
-                    for hv in href_vals
-                ):
-                    continue
-            _clean_elem(child)
-            kept_children.append(child)
+            if cname in ALLOWED_SVG_ELEMENTS:
+                _clean_elem(child)
+                kept_children.append(child)
+            elif cname == "a":
+                # Strip anchor wrapper + href while preserving safe vector geometry children inside
+                _clean_elem(child)
+                kept_children.extend(list(child))
+            # All non-allowlisted elements (script, foreignObject, handler, listener, set, animate*, feImage, style, image, use) are dropped
         elem[:] = kept_children
 
     _clean_elem(root)
-    if _local_name(root.tag) == "svg" and "xmlns" not in root.attrib:
+    if "xmlns" not in root.attrib:
         root.set("xmlns", "http://www.w3.org/2000/svg")
-    # Remove XML namespace prefixes injected by ElementTree like ns0: when serializing SVG
     for el in root.iter():
         if isinstance(el.tag, str) and el.tag.startswith("{http://www.w3.org/2000/svg}"):
             el.tag = el.tag.split("}", 1)[1]
-    serialized = ET.tostring(root, encoding="unicode")
-    serialized = _DANGEROUS_URI_RE.sub("blocked:", serialized)
-    return serialized
+    return ET.tostring(root, encoding="unicode")
 
 
 def _fallback_pillow_svg(img, *, color_mode: str = "color", max_dim: int = 96) -> tuple[str, int, int]:
@@ -172,8 +252,8 @@ def vectorize_image_to_svg(
 
     sanitized_svg = sanitize_svg_text(raw_svg)
 
-    # Optional svgo optimization when available on PATH (always shell=False)
-    svgo_bin = str(svgo_path) if svgo_path else shutil.which("svgo")
+    # Optional svgo optimization when available on PATH excluding cwd (always shell=False)
+    svgo_bin = resolve_safe_executable("svgo", override=svgo_path)
     svgo_applied = False
     if svgo_bin:
         runner = run_fn or subprocess.run

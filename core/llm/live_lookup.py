@@ -83,6 +83,7 @@ _SELF_OR_LOCAL_RE = re.compile(
     r"(?:(?:the|a|my|this|recent|latest|new|unread)\s+)*"
     r"(?:file|files|folder|folders|directory|directories|document|documents|email|emails|mail|mails|inbox|"
     r"image|images|photo|photos|picture|pictures|png|jpg|jpeg|webp|svg|video|videos|mp4|mov)\b|"
+    r"(?:self[- ]?dev|git\s+(?:branch|status)|prepare\s+(?:a\s+)?branch|apply\s+patch)\b|"
     r"battery\s+(?:status|level|percentage)|(?:turn\s+(?:up|down)|adjust|set|check)\s+(?:the\s+)?(?:volume|sound|brightness)|"
     r"set\s+(?:an?\s+)?(?:alarm|timer)|"
     r"lock\s+(?:workstation|screen|pc)|screen\s+ready|"

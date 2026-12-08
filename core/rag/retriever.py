@@ -8,7 +8,7 @@ import sqlite3
 from typing import Any
 
 from core.policy import PolicyEngine
-from core.rag.indexer import DEFAULT_RAG_DB_PATH, LocalRAGIndexer
+from core.rag.indexer import DEFAULT_RAG_DB_PATH, LocalRAGIndexer, is_credential_filename
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _QUERY_STOPWORDS = frozenset(
@@ -99,6 +99,8 @@ class LocalRAGRetriever:
         results: list[dict[str, Any]] = []
         for row in rows:
             doc_path = str(row["path"])
+            if is_credential_filename(doc_path):
+                continue
             ok_p, _res, _err = self.policy_engine.evaluate_path(doc_path)
             if not ok_p:
                 continue

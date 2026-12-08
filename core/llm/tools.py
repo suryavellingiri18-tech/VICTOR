@@ -393,6 +393,69 @@ ALLOWLISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "self_dev_status",
+            "description": "Read-only check of current git branch, dirty state, and self-dev branch isolation status.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "self_dev_prepare_branch",
+            "description": "Create or switch cleanly to an isolated self-dev/<slug> git branch (requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "description": "Lowercase [a-z0-9-]+ branch suffix (for example 'sample-fix').",
+                    }
+                },
+                "required": ["slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "self_dev_apply_patch",
+            "description": "Atomically write a repo-relative file only on an active self-dev/* branch and outside immutable guardrails (requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rel_path": {
+                        "type": "string",
+                        "description": "Repository-relative target file path outside protected guardrails.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete UTF-8 file contents to write atomically.",
+                    },
+                },
+                "required": ["rel_path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "self_dev_run_tests",
+            "description": "Run local stdlib unittest suite (or one dotted test module) with -s -P and scrubbed env (requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "test_module": {
+                        "type": "string",
+                        "description": "Optional dotted unittest module (empty runs discover -s tests).",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
 )
 
 ALLOWLISTED_TOOL_NAMES: frozenset[str] = frozenset(
@@ -429,6 +492,7 @@ class AllowlistedToolExecutor:
         on_confirm_required: Callable[[dict[str, Any]], None] | None = None,
         source: str = "llm_tool",
         file_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
+        self_dev_workspace: Any | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator
         self.system_handler = system_handler
@@ -445,6 +509,7 @@ class AllowlistedToolExecutor:
         self.on_confirm_required = on_confirm_required
         self.source = str(source or "llm_tool").strip() or "llm_tool"
         self._file_handlers = dict(file_handlers or {})
+        self.self_dev_workspace = self_dev_workspace
 
     @staticmethod
     def _from_reflex(tool_name: str, res: ReflexResult) -> dict[str, Any]:
@@ -730,6 +795,9 @@ class AllowlistedToolExecutor:
 
         if name in {"media_inspect", "image_edit", "image_vectorize", "video_edit", "video_transcribe"}:
             return self._execute_media_tool(name, args)
+
+        if name in {"self_dev_status", "self_dev_prepare_branch", "self_dev_apply_patch", "self_dev_run_tests"}:
+            return self._execute_self_dev_tool(name, args)
 
         if name == "lock_workstation":
             return self._from_reflex(name, self.system_handler.handle("system.lock", {"confirmed": True}))
@@ -1122,3 +1190,20 @@ class AllowlistedToolExecutor:
             return {"ok": False, "tool": name, "error": str(exc)}
 
         return {"ok": False, "tool": name, "error": f"Unsupported media tool '{name}'."}
+
+    def _execute_self_dev_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        from core.self_dev import SelfDevWorkspace
+
+        ws = self.self_dev_workspace or SelfDevWorkspace(repo_root=self.policy_engine.profile.repo_root)
+        if name == "self_dev_status":
+            return {"tool": name, **ws.get_status()}
+        if name == "self_dev_prepare_branch":
+            out = ws.prepare_branch(str(args.get("slug", "")))
+            return {"tool": name, **out}
+        if name == "self_dev_apply_patch":
+            out = ws.apply_patch(str(args.get("rel_path", "")), str(args.get("content", "")))
+            return {"tool": name, **out}
+        if name == "self_dev_run_tests":
+            out = ws.run_tests(str(args.get("test_module", "") or ""))
+            return {"tool": name, **out}
+        return {"ok": False, "tool": name, "error": f"Unsupported self-dev tool '{name}'."}

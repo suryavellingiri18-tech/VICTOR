@@ -11,9 +11,20 @@ import subprocess
 import tempfile
 from typing import Any, Callable
 
-from core.media._io import atomic_write_bytes, ensure_safe_existing_input, ensure_safe_output_target
+from core.media._io import (
+    atomic_write_bytes,
+    ensure_safe_existing_input,
+    ensure_safe_output_target,
+    resolve_safe_executable,
+)
 
 VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"})
+ALLOWED_VIDEO_OUTPUT_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS
+ALLOWED_AUDIO_OUTPUT_EXTENSIONS: frozenset[str] = frozenset({".wav", ".mp3", ".aac", ".flac", ".ogg", ".m4a"})
+ALLOWED_SUBTITLE_OUTPUT_EXTENSIONS: frozenset[str] = frozenset({".srt"})
+_BLOCKED_PLAYLIST_EXTENSIONS: frozenset[str] = frozenset(
+    {".m3u", ".m3u8", ".pls", ".ffconcat", ".concat", ".mpd"}
+)
 
 
 def _validate_non_negative_float(value: Any, name: str) -> float:
@@ -35,11 +46,35 @@ def _validate_positive_int(value: Any, name: str, *, min_val: int = 1, max_val: 
 
 
 def _resolve_ffmpeg(override: str | Path | None = None) -> str | None:
-    return str(override) if override else shutil.which("ffmpeg")
+    return resolve_safe_executable("ffmpeg", override=override)
 
 
 def _resolve_ffprobe(override: str | Path | None = None) -> str | None:
-    return str(override) if override else shutil.which("ffprobe")
+    return resolve_safe_executable("ffprobe", override=override)
+
+
+def _validate_safe_video_input(input_path: str | Path) -> Path:
+    src = ensure_safe_existing_input(input_path)
+    if src.suffix.lower() in _BLOCKED_PLAYLIST_EXTENSIONS:
+        raise ValueError(f"Playlist/concat input extension '{src.suffix}' is blocked by policy.")
+    with src.open("rb") as fh:
+        head = fh.read(64)
+    head_text = head.decode("utf-8", errors="ignore").lstrip("\ufeff \t\r\n").upper()
+    if head_text.startswith("#EXTM3U") or head_text.startswith("FFCONCAT"):
+        raise ValueError("Playlist/concat inputs (#EXTM3U / ffconcat) are blocked by policy.")
+    return src
+
+
+def _validate_safe_output_extension(output_path: str | Path, allowed_exts: frozenset[str]) -> Path:
+    out = Path(output_path)
+    if "%" in out.name:
+        raise ValueError("Format/pattern output filenames are blocked by policy.")
+    ext = out.suffix.lower()
+    if ext not in allowed_exts:
+        raise ValueError(
+            f"Unsupported or blocked media output extension '{ext or '<none>'}'."
+        )
+    return out
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -103,7 +138,7 @@ def inspect_video(
     run_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Read-only inspection of video dimensions, codec, and duration via ffprobe (shell=False)."""
-    src = ensure_safe_existing_input(input_path)
+    src = _validate_safe_video_input(input_path)
     size_bytes = src.stat().st_size
     ffprobe_bin = _resolve_ffprobe(ffprobe_path)
     if not ffprobe_bin:
@@ -123,6 +158,8 @@ def inspect_video(
             ffprobe_bin,
             "-v",
             "quiet",
+            "-protocol_whitelist",
+            "file",
             "-print_format",
             "json",
             "-show_format",
@@ -175,7 +212,8 @@ def trim_video(
     run_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Trim video to [start_s, end_s] cleanly via ffmpeg (shell=False)."""
-    src = ensure_safe_existing_input(input_path)
+    src = _validate_safe_video_input(input_path)
+    _validate_safe_output_extension(output_path, ALLOWED_VIDEO_OUTPUT_EXTENSIONS)
     start_val = _validate_non_negative_float(start_s, "start_s")
     end_val = _validate_non_negative_float(end_s, "end_s")
     if end_val <= start_val:
@@ -196,6 +234,8 @@ def trim_video(
         lambda tmp_out: [
             ffmpeg_bin,
             "-y",
+            "-protocol_whitelist",
+            "file",
             "-ss",
             f"{start_val:.3f}",
             "-to",
@@ -231,7 +271,8 @@ def extract_audio(
     run_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Extract audio track from video via ffmpeg (shell=False)."""
-    src = ensure_safe_existing_input(input_path)
+    src = _validate_safe_video_input(input_path)
+    _validate_safe_output_extension(output_path, ALLOWED_AUDIO_OUTPUT_EXTENSIONS)
     sr = _validate_positive_int(sample_rate, "sample_rate", min_val=8000, max_val=96000)
     ffmpeg_bin = _resolve_ffmpeg(ffmpeg_path)
     if not ffmpeg_bin:
@@ -248,6 +289,8 @@ def extract_audio(
         lambda tmp_out: [
             ffmpeg_bin,
             "-y",
+            "-protocol_whitelist",
+            "file",
             "-i",
             str(src),
             "-vn",
@@ -282,7 +325,8 @@ def reframe_video(
     run_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Reframe a video to exact width x height via deterministic scale+crop (shell=False)."""
-    src = ensure_safe_existing_input(input_path)
+    src = _validate_safe_video_input(input_path)
+    _validate_safe_output_extension(output_path, ALLOWED_VIDEO_OUTPUT_EXTENSIONS)
     w = _validate_positive_int(width, "width", min_val=16, max_val=7680)
     h = _validate_positive_int(height, "height", min_val=16, max_val=7680)
     ffmpeg_bin = _resolve_ffmpeg(ffmpeg_path)
@@ -301,6 +345,8 @@ def reframe_video(
         lambda tmp_out: [
             ffmpeg_bin,
             "-y",
+            "-protocol_whitelist",
+            "file",
             "-i",
             str(src),
             "-vf",
@@ -334,7 +380,8 @@ def transcribe_video_to_srt(
     whisper_model_cls: Any | None = None,
 ) -> dict[str, Any]:
     """Extract WAV via ffmpeg (shell=False) and transcribe on CPU INT8 with faster-whisper into atomic .srt."""
-    src = ensure_safe_existing_input(input_path)
+    src = _validate_safe_video_input(input_path)
+    _validate_safe_output_extension(output_path, ALLOWED_SUBTITLE_OUTPUT_EXTENSIONS)
     clean_model = (model_size or "tiny").strip()
     if clean_model not in {"tiny", "tiny.en", "base", "base.en", "small", "small.en"}:
         raise ValueError("Unsupported local whisper model size.")
@@ -371,6 +418,8 @@ def transcribe_video_to_srt(
             [
                 ffmpeg_bin,
                 "-y",
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 str(src),
                 "-vn",

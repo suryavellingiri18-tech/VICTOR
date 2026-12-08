@@ -78,7 +78,10 @@ def sanitize_args_summary(
     if isinstance(value, Path):
         return scrub_secret_text(str(value), max_chars=240)
     if isinstance(value, dict):
-        is_file_write = depth == 0 and (tool_name or "").strip().lower() == "file_write"
+        is_file_write = depth == 0 and (tool_name or "").strip().lower() in {
+            "file_write",
+            "self_dev_apply_patch",
+        }
         out: dict[str, Any] = {}
         for idx, (k, v) in enumerate(value.items()):
             if idx >= 20:

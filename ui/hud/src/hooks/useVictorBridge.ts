@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { isDemoQueryParamEnabled, VictorMockBridge } from "../demo/mockBridge";
 import {
   AssistantState,
@@ -21,13 +21,15 @@ const INITIAL_VISION_STATE: VisionState = {
   active: false,
   camera_ok: false,
   fps: 0,
-  show_feed: true,
+  show_feed: false,
   error: null,
 };
 
 const INITIAL_HAND_LANDMARKS: HandLandmarksState = {
   detected: false,
   landmarks: [],
+  handedness: "Unknown",
+  pinch_distance: null,
   gesture: "none",
   confidence: 0,
   pinch_pct: null,
@@ -69,8 +71,13 @@ function asNullableString(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v : null;
 }
 
+export type BridgeConnectionMode = "demo" | "ws" | "offline";
+
 export interface VictorBridgeHook {
   connected: boolean;
+  wsConnected: boolean;
+  isInteractive: boolean;
+  connectionMode: BridgeConnectionMode;
   assistantState: AssistantState;
   stateReason: string;
   telemetry: TelemetrySnapshot;
@@ -86,6 +93,7 @@ export interface VictorBridgeHook {
   lastSignalKind: "tool" | "cloud" | null;
   visionState: VisionState;
   handLandmarks: HandLandmarksState;
+  handLandmarksRef: RefObject<HandLandmarksState>;
   micLevel: number;
   voiceOutputEnabled: boolean;
   memoryFacts: MemoryFact[];
@@ -163,9 +171,11 @@ export function useVictorBridge(): VictorBridgeHook {
   const tokenRef = useRef<string>(extractAndStripHashToken());
 
   const [isDemoMode, setIsDemoMode] = useState<boolean>(isDemoQueryParamEnabled);
-  const [connected, setConnected] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
   const [assistantState, setAssistantState] = useState<AssistantState>("IDLE");
-  const [stateReason, setStateReason] = useState("Connecting...");
+  const [stateReason, setStateReason] = useState(() =>
+    isDemoQueryParamEnabled() ? "Demo Bridge (?demo=1)" : "Connecting...",
+  );
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(INITIAL_TELEMETRY);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [ramHistory, setRamHistory] = useState<number[]>([]);
@@ -178,6 +188,12 @@ export function useVictorBridge(): VictorBridgeHook {
   const [lastSignalKind, setLastSignalKind] = useState<"tool" | "cloud" | null>(null);
   const [visionState, setVisionState] = useState<VisionState>(INITIAL_VISION_STATE);
   const [handLandmarks, setHandLandmarks] = useState<HandLandmarksState>(INITIAL_HAND_LANDMARKS);
+  const handLandmarksRef = useRef<HandLandmarksState>(INITIAL_HAND_LANDMARKS);
+  const lastHandDiscreteRef = useRef<{ detected: boolean; gesture: string; handedness: string }>({
+    detected: false,
+    gesture: "none",
+    handedness: "Unknown",
+  });
   const [micLevel, setMicLevel] = useState(0);
   const [voiceOutputEnabled, setVoiceOutputEnabled] = useState(true);
   const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>([]);
@@ -192,7 +208,9 @@ export function useVictorBridge(): VictorBridgeHook {
   const reconnectTimerRef = useRef<number | null>(null);
   const taskClearTimerRef = useRef<number | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
-  const unmountedRef = useRef(false);
+  const demoModeRef = useRef<boolean>(isDemoMode);
+  const wsGenRef = useRef<number>(0);
+  demoModeRef.current = isDemoMode;
 
   const clearTaskTimer = useCallback(() => {
     if (taskClearTimerRef.current !== null) {
@@ -231,6 +249,8 @@ export function useVictorBridge(): VictorBridgeHook {
       setLastSignalPulseAt(null);
       setLastSignalKind(null);
       setVisionState(INITIAL_VISION_STATE);
+      handLandmarksRef.current = INITIAL_HAND_LANDMARKS;
+      lastHandDiscreteRef.current = { detected: false, gesture: "none", handedness: "Unknown" };
       setHandLandmarks(INITIAL_HAND_LANDMARKS);
       setMicLevel(0);
       for (const item of buffered) {
@@ -540,7 +560,7 @@ export function useVictorBridge(): VictorBridgeHook {
 
     if (ev.type === "VISION_STATE") {
       const active = Boolean(p.active);
-      const showFeed = typeof p.show_feed === "boolean" ? p.show_feed : true;
+      const showFeed = typeof p.show_feed === "boolean" ? p.show_feed : false;
       setVisionState({
         active,
         camera_ok: Boolean(p.camera_ok),
@@ -549,9 +569,11 @@ export function useVictorBridge(): VictorBridgeHook {
         error: asNullableString(p.error),
       });
       if (!active) {
+        handLandmarksRef.current = INITIAL_HAND_LANDMARKS;
+        lastHandDiscreteRef.current = { detected: false, gesture: "none", handedness: "Unknown" };
         setHandLandmarks(INITIAL_HAND_LANDMARKS);
-      } else if (!showFeed) {
-        setHandLandmarks((prev) => ({ ...prev, frame_b64: null }));
+      } else if (!showFeed && handLandmarksRef.current.frame_b64 !== null) {
+        handLandmarksRef.current = { ...handLandmarksRef.current, frame_b64: null };
       }
       return;
     }
@@ -569,14 +591,32 @@ export function useVictorBridge(): VictorBridgeHook {
           landmarks.push([pt[0], pt[1]]);
         }
       }
-      setHandLandmarks({
+      const nextHand: HandLandmarksState = {
         detected: Boolean(p.detected) && landmarks.length >= 21,
         landmarks,
+        handedness: asNullableString(p.handedness) ?? "Unknown",
+        pinch_distance: asNullableNumber(p.pinch_distance),
         gesture: typeof p.gesture === "string" ? p.gesture : "none",
         confidence: asNullableNumber(p.confidence) ?? 0,
         pinch_pct: asNullableNumber(p.pinch_pct),
         frame_b64: asNullableString(p.frame_b64),
-      });
+      };
+      // Store high-frequency coordinates strictly in ref so 15-20Hz packets cause zero React re-renders
+      handLandmarksRef.current = nextHand;
+      const prev = lastHandDiscreteRef.current;
+      const nextHandedness = nextHand.handedness ?? "Unknown";
+      if (
+        prev.detected !== nextHand.detected ||
+        prev.gesture !== nextHand.gesture ||
+        prev.handedness !== nextHandedness
+      ) {
+        lastHandDiscreteRef.current = {
+          detected: nextHand.detected,
+          gesture: nextHand.gesture,
+          handedness: nextHandedness,
+        };
+        setHandLandmarks(nextHand);
+      }
       return;
     }
 
@@ -717,45 +757,81 @@ export function useVictorBridge(): VictorBridgeHook {
     return () => clearTaskTimer();
   }, [clearTaskTimer]);
 
+  const closeActiveWebSocket = useCallback(() => {
+    wsGenRef.current += 1;
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+  }, []);
+
+  const stopMockBridge = useCallback(() => {
+    const existing = mockBridgeRef.current;
+    mockBridgeRef.current = null;
+    if (existing) {
+      existing.stop();
+    }
+  }, []);
+
+  const ensureMockBridgeRunning = useCallback((): VictorMockBridge => {
+    if (mockBridgeRef.current && mockBridgeRef.current.active) {
+      return mockBridgeRef.current;
+    }
+    if (mockBridgeRef.current) {
+      mockBridgeRef.current.stop();
+    }
+    const mock = new VictorMockBridge((ev) => {
+      if (demoModeRef.current) {
+        applyEvent(ev, false);
+      }
+    });
+    mockBridgeRef.current = mock;
+    mock.start();
+    return mock;
+  }, [applyEvent]);
+
   useEffect(() => {
-    unmountedRef.current = false;
+    let disposed = false;
 
     if (isDemoMode) {
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {
-          // Ignore close error
-        }
-        wsRef.current = null;
-      }
-      const mock = new VictorMockBridge((ev) => {
-        if (!unmountedRef.current) {
-          applyEvent(ev, false);
-        }
-      });
-      mockBridgeRef.current = mock;
-      mock.start();
-      setConnected(true);
+      demoModeRef.current = true;
+      closeActiveWebSocket();
+      setWsConnected(false);
+      ensureMockBridgeRunning();
       setStateReason("Demo Bridge (?demo=1)");
       return () => {
-        unmountedRef.current = true;
-        mock.stop();
-        mockBridgeRef.current = null;
+        disposed = true;
+        stopMockBridge();
       };
     }
 
+    demoModeRef.current = false;
+    stopMockBridge();
+
     const connect = () => {
-      if (unmountedRef.current) return;
+      if (disposed || demoModeRef.current) return;
+      closeActiveWebSocket();
+      const gen = wsGenRef.current;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
+      const isCurrentSocket = () =>
+        !disposed &&
+        !demoModeRef.current &&
+        gen === wsGenRef.current &&
+        wsRef.current === ws;
+
       ws.addEventListener("open", () => {
-        if (unmountedRef.current) return;
+        if (!isCurrentSocket()) return;
         const authToken = tokenRef.current || extractAndStripHashToken();
         if (authToken) {
           try {
@@ -764,7 +840,7 @@ export function useVictorBridge(): VictorBridgeHook {
             // Ignore auth send failure if socket closed immediately
           }
         }
-        setConnected(true);
+        setWsConnected(true);
         setStateReason("Bridge online");
         try {
           ws.send(JSON.stringify({ cmd: "sync_archive" }));
@@ -774,6 +850,7 @@ export function useVictorBridge(): VictorBridgeHook {
       });
 
       ws.addEventListener("message", (msg) => {
+        if (!isCurrentSocket()) return;
         try {
           const parsed = JSON.parse(String(msg.data)) as VictorEvent;
           applyEvent(parsed, false);
@@ -783,8 +860,9 @@ export function useVictorBridge(): VictorBridgeHook {
       });
 
       ws.addEventListener("close", () => {
-        if (unmountedRef.current) return;
-        setConnected(false);
+        if (!isCurrentSocket()) return;
+        wsRef.current = null;
+        setWsConnected(false);
         setAssistantState("IDLE");
         setStateReason("Reconnecting...");
         setVisionState(INITIAL_VISION_STATE);
@@ -795,6 +873,7 @@ export function useVictorBridge(): VictorBridgeHook {
       });
 
       ws.addEventListener("error", () => {
+        if (!isCurrentSocket()) return;
         try {
           ws.close();
         } catch {
@@ -805,35 +884,73 @@ export function useVictorBridge(): VictorBridgeHook {
 
     connect();
     return () => {
-      unmountedRef.current = true;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-      }
+      disposed = true;
       if (confirmTimerRef.current !== null) {
         window.clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
       }
-      if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {
-          // Ignore close error
-        }
-      }
+      closeActiveWebSocket();
     };
-  }, [applyEvent, isDemoMode, wsUrl]);
+  }, [
+    applyEvent,
+    closeActiveWebSocket,
+    ensureMockBridgeRunning,
+    isDemoMode,
+    stopMockBridge,
+    wsUrl,
+  ]);
 
-  const setDemoMode = useCallback((enabled: boolean) => {
-    setIsDemoMode(Boolean(enabled));
-  }, []);
+  const enterDemoMode = useCallback(() => {
+    demoModeRef.current = true;
+    closeActiveWebSocket();
+    setWsConnected(false);
+    setAssistantState("IDLE");
+    setStateReason("Demo Bridge (?demo=1)");
+    setPendingConfirmation(null);
+    setMicLevel(0);
+    setIsDemoMode(true);
+  }, [closeActiveWebSocket]);
+
+  const exitDemoMode = useCallback(() => {
+    stopMockBridge();
+    demoModeRef.current = false;
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setWsConnected(false);
+    setAssistantState("IDLE");
+    setStateReason("Connecting...");
+    setVisionState(INITIAL_VISION_STATE);
+    setHandLandmarks(INITIAL_HAND_LANDMARKS);
+    setPendingConfirmation(null);
+    setMicLevel(0);
+    setIsDemoMode(false);
+  }, [stopMockBridge]);
+
+  const setDemoMode = useCallback(
+    (enabled: boolean) => {
+      if (enabled) {
+        enterDemoMode();
+      } else {
+        exitDemoMode();
+      }
+    },
+    [enterDemoMode, exitDemoMode],
+  );
 
   const toggleDemoMode = useCallback(() => {
-    setIsDemoMode((prev) => !prev);
-  }, []);
+    if (demoModeRef.current) {
+      exitDemoMode();
+    } else {
+      enterDemoMode();
+    }
+  }, [enterDemoMode, exitDemoMode]);
 
   const sendPayload = useCallback(
     (payload: Record<string, unknown>): boolean => {
-      if (isDemoMode && mockBridgeRef.current) {
-        return mockBridgeRef.current.handleCommand(payload);
+      if (demoModeRef.current || isDemoMode) {
+        return ensureMockBridgeRunning().handleCommand(payload);
       }
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -842,7 +959,7 @@ export function useVictorBridge(): VictorBridgeHook {
       ws.send(JSON.stringify(payload));
       return true;
     },
-    [isDemoMode],
+    [ensureMockBridgeRunning, isDemoMode],
   );
 
   const dismissNotice = useCallback((id: string) => {
@@ -955,11 +1072,26 @@ export function useVictorBridge(): VictorBridgeHook {
   );
 
   const sendSetVision = useCallback(
-    (enabled: boolean, showFeed?: boolean): boolean => {
-      const payload: Record<string, unknown> = { cmd: "set_vision", enabled: Boolean(enabled) };
-      if (typeof showFeed === "boolean") {
-        payload.show_feed = showFeed;
+    (enabled: boolean, showFeed = false): boolean => {
+      const target = Boolean(enabled);
+      if (!target) {
+        // Optimistic instant close so Vision tile & camera canvas vanish cleanly before worker releases hardware
+        setVisionState({
+          active: false,
+          camera_ok: false,
+          fps: 0,
+          show_feed: false,
+          error: null,
+        });
+        handLandmarksRef.current = INITIAL_HAND_LANDMARKS;
+        lastHandDiscreteRef.current = { detected: false, gesture: "none", handedness: "Unknown" };
+        setHandLandmarks(INITIAL_HAND_LANDMARKS);
       }
+      const payload: Record<string, unknown> = {
+        cmd: "set_vision",
+        enabled: target,
+        show_feed: Boolean(showFeed),
+      };
       return sendPayload(payload);
     },
     [sendPayload],
@@ -1017,8 +1149,18 @@ export function useVictorBridge(): VictorBridgeHook {
   const latestResponse =
     [...feed].reverse().find((item) => item.kind === "assistant" || item.kind === "error") ?? null;
 
+  const isInteractive = wsConnected || isDemoMode;
+  const connectionMode: BridgeConnectionMode = isDemoMode
+    ? "demo"
+    : wsConnected
+      ? "ws"
+      : "offline";
+
   return {
-    connected,
+    connected: isInteractive,
+    wsConnected,
+    isInteractive,
+    connectionMode,
     assistantState,
     stateReason,
     telemetry,
@@ -1034,6 +1176,7 @@ export function useVictorBridge(): VictorBridgeHook {
     lastSignalKind,
     visionState,
     handLandmarks,
+    handLandmarksRef,
     micLevel,
     voiceOutputEnabled,
     memoryFacts,

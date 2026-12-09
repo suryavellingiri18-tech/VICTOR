@@ -180,9 +180,20 @@ class _HudBridgeController:
         self.audit_logger = audit_logger or AuditLogger(self.policy_engine.profile.audit_log_path)
         self.tool_executor = tool_executor
         self.sampler = telemetry_sampler or SystemTelemetrySampler(bus)
-        self.vision = vision_engine or VisionGestureEngine(bus, on_action=self._handle_gesture_action)
+        self.vision = vision_engine or VisionGestureEngine(
+            bus,
+            on_action=self._handle_gesture_action,
+            on_has_pending_confirm=self._has_pending_confirmation,
+            show_feed=False,
+        )
         self.bridge = WebSocketEventBridge(bus, port=ws_port, on_command=self.handle_command)
         self._event_type = EventType
+
+    def _has_pending_confirmation(self) -> bool:
+        try:
+            return bool(self.confirmation_store.has_pending())
+        except Exception:
+            return False
 
     def start(self) -> None:
         self.bridge.start()
@@ -303,10 +314,18 @@ class _HudBridgeController:
             enabled = bool(cmd.get("enabled", False))
             show_feed = cmd.get("show_feed")
             show_feed_arg = bool(show_feed) if show_feed is not None else None
-            try:
-                self._executor.submit(self._run_set_vision_safe, enabled, show_feed_arg)
-            except RuntimeError:
-                pass
+            if not enabled:
+                try:
+                    self.vision.stop(wait=False)
+                except Exception as exc:
+                    self.bus.emit(self._event_type.ERROR, {"source": "vision", "message": str(exc)})
+                return
+            threading.Thread(
+                target=self._run_set_vision_safe,
+                args=(True, show_feed_arg),
+                name="VictorVisionStart",
+                daemon=True,
+            ).start()
             return
 
         if name == "set_vision_feed":
@@ -537,7 +556,10 @@ class _HudBridgeController:
         if self._closing:
             return
         try:
-            self.vision.set_enabled(enabled, show_feed=show_feed)
+            if enabled:
+                self.vision.set_enabled(True, show_feed=show_feed)
+            else:
+                self.vision.stop(wait=False)
         except Exception as exc:
             self.bus.emit(self._event_type.ERROR, {"source": "vision", "message": str(exc)})
 
@@ -561,6 +583,23 @@ class _HudBridgeController:
             self.bus.emit(
                 self._event_type.TOOL_CALLED,
                 {"tool_name": "gesture_stop_tts", "ok": True, "summary": "Stopped speech playback.", "intent": "tts.stop"},
+            )
+            return
+        if intent == "listen.cancel":
+            if self._on_cancel_listen is not None:
+                self._on_cancel_listen()
+            elif self._on_stop_tts is not None:
+                self._on_stop_tts()
+            self.bus.emit(
+                self._event_type.TOOL_CALLED,
+                {"tool_name": "gesture_cancel_listen", "ok": True, "summary": "Aborted active listening.", "intent": "listen.cancel"},
+            )
+            return
+        if intent == "action.cancel":
+            self.handle_command({"cmd": "cancel_action"})
+            self.bus.emit(
+                self._event_type.TOOL_CALLED,
+                {"tool_name": "gesture_cancel_action", "ok": True, "summary": "Cancelled pending confirmation.", "intent": "action.cancel"},
             )
             return
         if intent == "audio.volume":

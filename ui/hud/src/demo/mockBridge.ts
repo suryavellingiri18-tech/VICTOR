@@ -6,10 +6,24 @@ import {
   VictorEvent,
 } from "../types/events";
 
+function parseDemoFlag(raw: string | null): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().replace(/\/+$/, "").toLowerCase();
+  return normalized === "1" || normalized === "true";
+}
+
 export function isDemoQueryParamEnabled(): boolean {
   if (typeof window === "undefined") return false;
   try {
-    return new URLSearchParams(window.location.search).get("demo") === "1";
+    const searchParams = new URLSearchParams(window.location.search);
+    if (parseDemoFlag(searchParams.get("demo"))) {
+      return true;
+    }
+    const rawHash = (window.location.hash || "").replace(/^#/, "");
+    if (!rawHash) return false;
+    const hashQuery = rawHash.includes("?") ? rawHash.slice(rawHash.indexOf("?") + 1) : rawHash;
+    const hashParams = new URLSearchParams(hashQuery);
+    return parseDemoFlag(hashParams.get("demo"));
   } catch {
     return false;
   }
@@ -151,7 +165,9 @@ export class VictorMockBridge {
       window.clearInterval(this.waveInterval);
       this.waveInterval = null;
     }
-    this.emit(this.nextEvent("audio_level", { rms: 0 }));
+    if (this.running) {
+      this.emit(this.nextEvent("audio_level", { rms: 0 }));
+    }
   }
 
   private emitTelemetry(): void {
@@ -202,8 +218,13 @@ export class VictorMockBridge {
     );
   }
 
+  get active(): boolean {
+    return this.running;
+  }
+
   start(): void {
     if (this.running) return;
+    this.pendingConfirm = null;
     this.running = true;
     this.emit(
       this.nextEvent("SNAPSHOT", {
@@ -230,6 +251,7 @@ export class VictorMockBridge {
 
   stop(): void {
     this.running = false;
+    this.pendingConfirm = null;
     this.stopAudioWave();
     for (const id of this.timers) {
       window.clearTimeout(id);
@@ -369,6 +391,19 @@ export class VictorMockBridge {
           source: "policy_gate",
           cancelled: true,
           message: "Pending confirm-tier action cancelled; fail-closed gate held.",
+        }),
+      );
+      return true;
+    }
+
+    if (cmd === "set_vision" || cmd === "set_vision_feed") {
+      this.emit(
+        this.nextEvent("VISION_STATE", {
+          active: false,
+          camera_ok: false,
+          fps: 0,
+          show_feed: false,
+          error: "Hand vision camera requires live local bridge (unavailable in Demo Mode).",
         }),
       );
       return true;

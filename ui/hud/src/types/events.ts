@@ -131,6 +131,8 @@ export interface VisionState {
 export interface HandLandmarksState {
   detected: boolean;
   landmarks: Array<[number, number]>;
+  handedness?: string;
+  pinch_distance?: number | null;
   gesture: string;
   confidence: number;
   pinch_pct: number | null;

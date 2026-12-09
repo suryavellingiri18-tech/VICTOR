@@ -16,7 +16,6 @@ interface CommandCapsuleProps {
   onSubmitAsk: (text: string, anchorRect?: DOMRect) => boolean;
   onFocusChange?: (focused: boolean) => void;
   onOpenPalette?: () => void;
-  onEnableDemo?: () => void;
   onStopTts: () => void;
   voiceOutputEnabled: boolean;
   onListenOnce: () => boolean;
@@ -40,7 +39,6 @@ export const CommandCapsule = memo(function CommandCapsule({
   onSubmitAsk,
   onFocusChange,
   onOpenPalette,
-  onEnableDemo,
   onStopTts,
   voiceOutputEnabled,
   onListenOnce,
@@ -53,16 +51,18 @@ export const CommandCapsule = memo(function CommandCapsule({
   onDrawerOpenChange,
 }: CommandCapsuleProps) {
   const [offlineError, setOfflineError] = useState(false);
+  const effectiveConnected = connected || isDemoMode;
 
   useEffect(() => {
-    if (connected) {
+    if (effectiveConnected) {
       setOfflineError(false);
     }
-  }, [connected]);
+  }, [effectiveConnected]);
 
+  const showOfflineBanner = offlineError && !effectiveConnected;
   const showDrawer =
     responseOpen &&
-    (offlineError || turns.length > 0 || state === "THINKING" || state === "SPEAKING");
+    (showOfflineBanner || turns.length > 0 || state === "THINKING" || state === "SPEAKING");
 
   useEffect(() => {
     onDrawerOpenChange?.(showDrawer);
@@ -70,32 +70,13 @@ export const CommandCapsule = memo(function CommandCapsule({
 
   return (
     <div className="capsule-wrap">
-      <PromptBar
-        connected={connected}
-        isDemoMode={isDemoMode}
-        state={state}
-        theme={theme}
-        voiceOutputEnabled={voiceOutputEnabled}
-        inputRef={inputRef}
-        onSubmitAsk={onSubmitAsk}
-        onOfflineSubmit={setOfflineError}
-        onFocusChange={onFocusChange}
-        onOpenPalette={onOpenPalette}
-        onEnableDemo={onEnableDemo}
-        onStopTts={onStopTts}
-        onListenOnce={onListenOnce}
-        onCancelListen={onCancelListen}
-        onToggleVoiceOutput={onToggleVoiceOutput}
-        onSfx={onSfx}
-      />
-
       {showDrawer && (
         <VictorGlass theme={theme} variant="elevated" cornerRadius={16} className="response-drawer">
           <div className="response-header">
             <span className="response-title">
-              {state === "THINKING" && !offlineError && <span className="pending-dot" aria-hidden="true" />}
+              {state === "THINKING" && !showOfflineBanner && <span className="pending-dot" aria-hidden="true" />}
               <span>
-                {offlineError
+                {showOfflineBanner
                   ? "Bridge offline"
                   : state === "THINKING"
                     ? "Thinking"
@@ -118,31 +99,39 @@ export const CommandCapsule = memo(function CommandCapsule({
             </button>
           </div>
 
-          {!offlineError && (
+          {!showOfflineBanner && (
             <TaskStageBar flow={taskFlow} onDismiss={onDismissTaskFlow} compact />
           )}
 
-          {offlineError ? (
+          {showOfflineBanner ? (
             <div className="response-text error-text" role="alert">
               <span>
-                Bridge disconnected ({connected ? "" : "ws://127.0.0.1:8765"}). Start VICTOR with --hud or launch Demo Mode.
+                Bridge disconnected (ws://127.0.0.1:8765). Start VICTOR with --hud.
               </span>
-              {!isDemoMode && onEnableDemo && (
-                <button
-                  type="button"
-                  className="micro-action-btn specular-rim"
-                  style={{ marginLeft: "8px" }}
-                  onClick={onEnableDemo}
-                >
-                  Try Demo Mode
-                </button>
-              )}
             </div>
           ) : (
             <Carousel turns={turns} pendingThinking={state === "THINKING"} />
           )}
         </VictorGlass>
       )}
+
+      <PromptBar
+        connected={connected}
+        isDemoMode={isDemoMode}
+        state={state}
+        theme={theme}
+        voiceOutputEnabled={voiceOutputEnabled}
+        inputRef={inputRef}
+        onSubmitAsk={onSubmitAsk}
+        onOfflineSubmit={setOfflineError}
+        onFocusChange={onFocusChange}
+        onOpenPalette={onOpenPalette}
+        onStopTts={onStopTts}
+        onListenOnce={onListenOnce}
+        onCancelListen={onCancelListen}
+        onToggleVoiceOutput={onToggleVoiceOutput}
+        onSfx={onSfx}
+      />
     </div>
   );
 });

@@ -28,7 +28,9 @@ from core.events.contracts import AssistantState, EventType
 logger = logging.getLogger("victor.vision.gesture_engine")
 
 DEFAULT_MODEL_PATH = os.path.join("models", "hand_landmarker.task")
-ALLOWED_GESTURE_INTENTS = frozenset({"audio.volume", "audio.mute", "audio.media", "tts.stop"})
+ALLOWED_GESTURE_INTENTS = frozenset(
+    {"audio.volume", "audio.mute", "audio.media", "tts.stop", "listen.cancel", "action.cancel"}
+)
 
 # Normalized Euclidean helpers on MediaPipe 21-point hand topology:
 # 0: WRIST, 4: THUMB_TIP, 5: INDEX_MCP, 6: INDEX_PIP, 8: INDEX_TIP,
@@ -48,17 +50,23 @@ class GestureClassification:
     confidence: float
     pinch_pct: int | None = None
     action: tuple[str, dict[str, Any]] | None = None
+    pinch_distance: float | None = None
+    handedness: str = "Unknown"
 
 
 class GestureClassifier:
-    """Deterministic stateful 21-landmark classifier with debounces and cooldowns."""
+    """Deterministic stateful 21-landmark classifier with debounces, hysteresis, and cooldowns."""
 
     def __init__(
         self,
         *,
+        pinch_engage_threshold: float = 0.36,
+        pinch_release_threshold: float = 0.54,
         pinch_engage_s: float = 0.18,
         pinch_throttle_s: float = 0.10,
         pinch_deadzone_pct: int = 2,
+        pinch_smoothing_alpha: float = 0.45,
+        media_cooldown_s: float = 0.95,
         palm_hold_s: float = 0.60,
         palm_cooldown_s: float = 1.50,
         fist_hold_s: float = 0.70,
@@ -68,9 +76,16 @@ class GestureClassifier:
         swipe_cooldown_s: float = 1.20,
         initial_muted: bool = False,
     ) -> None:
+        self.pinch_engage_threshold = max(0.10, float(pinch_engage_threshold))
+        self.pinch_release_threshold = max(
+            self.pinch_engage_threshold + 0.08,
+            float(pinch_release_threshold),
+        )
         self.pinch_engage_s = max(0.05, float(pinch_engage_s))
         self.pinch_throttle_s = max(0.02, float(pinch_throttle_s))
         self.pinch_deadzone_pct = max(1, int(pinch_deadzone_pct))
+        self.pinch_smoothing_alpha = max(0.1, min(1.0, float(pinch_smoothing_alpha)))
+        self.media_cooldown_s = max(0.90, float(media_cooldown_s))
         self.palm_hold_s = max(0.2, float(palm_hold_s))
         self.palm_cooldown_s = max(0.2, float(palm_cooldown_s))
         self.fist_hold_s = max(0.2, float(fist_hold_s))
@@ -83,6 +98,8 @@ class GestureClassifier:
         self._pinch_engaged: bool = False
         self._last_pinch_sent_ts: float = 0.0
         self._last_pinch_pct: int | None = None
+        self._smoothed_pinch_y: float | None = None
+        self._media_cooldown_until: float = 0.0
 
         self._palm_start_ts: float | None = None
         self._palm_cooldown_until: float = 0.0
@@ -98,6 +115,7 @@ class GestureClassifier:
         """Clear transient holds when hand disappears or vision stops."""
         self._pinch_start_ts = None
         self._pinch_engaged = False
+        self._smoothed_pinch_y = None
         self._palm_start_ts = None
         self._fist_start_ts = None
         self._index_trail.clear()
@@ -143,12 +161,15 @@ class GestureClassifier:
         *,
         now: float,
         is_speaking: bool = False,
+        is_listening: bool = False,
+        has_pending_confirm: bool = False,
         confidence: float = 0.9,
+        handedness: str = "Unknown",
     ) -> GestureClassification:
         """Inspect 21 normalized [x, y] landmarks and return gesture + debounced action."""
         if not landmarks or len(landmarks) < 21:
             self.reset()
-            return GestureClassification(gesture="none", confidence=0.0)
+            return GestureClassification(gesture="none", confidence=0.0, handedness=handedness)
 
         pts: list[tuple[float, float]] = [
             (float(p[0]), float(p[1])) for p in landmarks[:21]
@@ -165,23 +186,31 @@ class GestureClassifier:
         ring_curled = self._finger_curled(pts, 14, 16, palm_len)
         pinky_curled = self._finger_curled(pts, 18, 20, palm_len)
 
-        pinch_dist = _dist(pts[4], pts[8]) / palm_len
+        pinch_dist = round(_dist(pts[4], pts[8]) / palm_len, 4)
         thumb_spread = _dist(pts[4], pts[17]) / palm_len
         thumb_tucked = _dist(pts[4], pts[5]) <= palm_len * 0.85 or thumb_spread <= 0.78
         is_closed_fist = (
             idx_curled and mid_curled and ring_curled and pinky_curled and thumb_tucked
         )
 
-        # 1. Pinch -> Live master volume control (never triggered by a balled closed fist)
-        pinch_threshold = 0.52 if self._pinch_engaged else 0.36
+        # 1. Dual-threshold pinch hysteresis (engage < release) -> Smooth continuous volume control
+        pinch_threshold = (
+            self.pinch_release_threshold if self._pinch_engaged else self.pinch_engage_threshold
+        )
         if not is_closed_fist and pinch_dist <= pinch_threshold:
             self._palm_start_ts = None
             self._fist_start_ts = None
             self._index_trail.clear()
             if self._pinch_start_ts is None:
                 self._pinch_start_ts = now
-            mid_y = (pts[4][1] + pts[8][1]) * 0.5
-            pct = self._map_vertical_to_pct(mid_y)
+            raw_mid_y = (pts[4][1] + pts[8][1]) * 0.5
+            if self._smoothed_pinch_y is None:
+                self._smoothed_pinch_y = raw_mid_y
+            else:
+                self._smoothed_pinch_y += self.pinch_smoothing_alpha * (
+                    raw_mid_y - self._smoothed_pinch_y
+                )
+            pct = self._map_vertical_to_pct(self._smoothed_pinch_y)
             action: tuple[str, dict[str, Any]] | None = None
             if (now - self._pinch_start_ts) >= self.pinch_engage_s:
                 self._pinch_engaged = True
@@ -198,13 +227,23 @@ class GestureClassifier:
                 confidence=float(confidence),
                 pinch_pct=pct,
                 action=action,
+                pinch_distance=pinch_dist,
+                handedness=handedness,
             )
+
+        was_pinch_engaged = self._pinch_engaged
         self._pinch_start_ts = None
         self._pinch_engaged = False
+        self._smoothed_pinch_y = None
+        if was_pinch_engaged:
+            self._media_cooldown_until = max(
+                self._media_cooldown_until,
+                now + self.media_cooldown_s,
+            )
 
-        # 2. Quick Index Swipe Left / Right (index extended alone) -> Media prev/next
+        # 2. Quick Index Swipe Left / Right -> Media prev/next (>= 900ms shared cooldown)
         index_pointing_only = idx_ext and mid_curled and ring_curled and pinky_curled
-        if index_pointing_only and now >= self._swipe_cooldown_until:
+        if index_pointing_only and now >= self._swipe_cooldown_until and now >= self._media_cooldown_until:
             self._palm_start_ts = None
             self._fist_start_ts = None
             tip_x, tip_y = pts[8]
@@ -217,40 +256,83 @@ class GestureClassifier:
                 dy = tip_y - y0
                 if abs(dx) >= self.swipe_min_dx and abs(dx) > 2.0 * abs(dy):
                     self._swipe_cooldown_until = now + self.swipe_cooldown_s
+                    self._media_cooldown_until = max(
+                        self._media_cooldown_until,
+                        now + self.media_cooldown_s,
+                    )
                     self._index_trail.clear()
                     media_act = "next" if dx > 0 else "prev"
                     return GestureClassification(
                         gesture=f"swipe_{media_act}",
                         confidence=float(confidence),
                         action=("audio.media", {"action": media_act}),
+                        pinch_distance=pinch_dist,
+                        handedness=handedness,
                     )
-            return GestureClassification(gesture="point", confidence=float(confidence))
+            return GestureClassification(
+                gesture="point",
+                confidence=float(confidence),
+                pinch_distance=pinch_dist,
+                handedness=handedness,
+            )
         self._index_trail.clear()
 
-        # 3. Open Palm Hold (~600ms) -> Stop TTS if speaking, else toggle media play/pause
+        # 3. Open Palm Hold (~600ms) -> Stop TTS / Abort Listening / Cancel Confirmation / Play-Pause
         if idx_ext and mid_ext and ring_ext and pinky_ext and thumb_spread > 0.68:
             self._fist_start_ts = None
             if now < self._palm_cooldown_until:
-                return GestureClassification(gesture="open_palm", confidence=float(confidence))
+                return GestureClassification(
+                    gesture="open_palm",
+                    confidence=float(confidence),
+                    pinch_distance=pinch_dist,
+                    handedness=handedness,
+                )
             if self._palm_start_ts is None:
                 self._palm_start_ts = now
             held_for = now - self._palm_start_ts
             if held_for >= self.palm_hold_s:
                 self._palm_start_ts = None
                 self._palm_cooldown_until = now + self.palm_cooldown_s
-                act = ("tts.stop", {}) if is_speaking else ("audio.media", {"action": "play_pause"})
+                if is_speaking:
+                    act: tuple[str, dict[str, Any]] | None = ("tts.stop", {})
+                elif is_listening:
+                    act = ("listen.cancel", {})
+                elif has_pending_confirm:
+                    act = ("action.cancel", {})
+                elif now >= self._media_cooldown_until:
+                    self._media_cooldown_until = now + self.media_cooldown_s
+                    act = ("audio.media", {"action": "play_pause"})
+                else:
+                    return GestureClassification(
+                        gesture="open_palm",
+                        confidence=float(confidence),
+                        pinch_distance=pinch_dist,
+                        handedness=handedness,
+                    )
                 return GestureClassification(
                     gesture="palm_hold",
                     confidence=float(confidence),
                     action=act,
+                    pinch_distance=pinch_dist,
+                    handedness=handedness,
                 )
-            return GestureClassification(gesture="open_palm", confidence=float(confidence))
+            return GestureClassification(
+                gesture="open_palm",
+                confidence=float(confidence),
+                pinch_distance=pinch_dist,
+                handedness=handedness,
+            )
         self._palm_start_ts = None
 
         # 4. Closed Fist Hold (~700ms) -> Toggle mute/unmute
         if is_closed_fist:
             if now < self._fist_cooldown_until:
-                return GestureClassification(gesture="closed_fist", confidence=float(confidence))
+                return GestureClassification(
+                    gesture="closed_fist",
+                    confidence=float(confidence),
+                    pinch_distance=pinch_dist,
+                    handedness=handedness,
+                )
             if self._fist_start_ts is None:
                 self._fist_start_ts = now
             held_for = now - self._fist_start_ts
@@ -262,11 +344,23 @@ class GestureClassifier:
                     gesture="fist_hold",
                     confidence=float(confidence),
                     action=("audio.mute", {"mute": self._muted}),
+                    pinch_distance=pinch_dist,
+                    handedness=handedness,
                 )
-            return GestureClassification(gesture="closed_fist", confidence=float(confidence))
+            return GestureClassification(
+                gesture="closed_fist",
+                confidence=float(confidence),
+                pinch_distance=pinch_dist,
+                handedness=handedness,
+            )
         self._fist_start_ts = None
 
-        return GestureClassification(gesture="hand", confidence=float(confidence))
+        return GestureClassification(
+            gesture="hand",
+            confidence=float(confidence),
+            pinch_distance=pinch_dist,
+            handedness=handedness,
+        )
 
 
 class _MediaPipeHandDetector:
@@ -315,19 +409,26 @@ class _MediaPipeHandDetector:
 
         raise RuntimeError("Installed mediapipe package provides neither solutions.hands nor tasks.HandLandmarker.")
 
-    def detect_rgb(self, rgb_frame: Any, timestamp_ms: int) -> tuple[list[list[float]] | None, float]:
+    def detect_rgb(
+        self, rgb_frame: Any, timestamp_ms: int
+    ) -> tuple[list[list[float]] | None, float, str]:
         if self._mode == "solutions":
             res = self._detector.process(rgb_frame)
             multi = getattr(res, "multi_hand_landmarks", None)
             if not multi:
-                return None, 0.0
+                return None, 0.0, "Unknown"
             hand = multi[0]
             pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in hand.landmark]
             conf = 0.9
+            handed_label = "Unknown"
             handed = getattr(res, "multi_handedness", None)
             if handed and handed[0].classification:
-                conf = float(handed[0].classification[0].score)
-            return pts, round(conf, 3)
+                cls0 = handed[0].classification[0]
+                conf = float(getattr(cls0, "score", 0.9))
+                raw_lbl = str(getattr(cls0, "label", "") or "").strip()
+                if raw_lbl:
+                    handed_label = raw_lbl
+            return pts, round(conf, 3), handed_label
 
         ts_ms = max(self._last_ts_ms + 1, int(timestamp_ms))
         self._last_ts_ms = ts_ms
@@ -335,13 +436,18 @@ class _MediaPipeHandDetector:
         res = self._detector.detect_for_video(mp_img, ts_ms)
         hands = getattr(res, "hand_landmarks", None)
         if not hands:
-            return None, 0.0
+            return None, 0.0, "Unknown"
         pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in hands[0]]
         conf = 0.9
+        handed_label = "Unknown"
         handed = getattr(res, "handedness", None)
         if handed and handed[0]:
-            conf = float(getattr(handed[0][0], "score", 0.9))
-        return pts, round(conf, 3)
+            cat0 = handed[0][0]
+            conf = float(getattr(cat0, "score", 0.9))
+            raw_lbl = str(getattr(cat0, "category_name", "") or getattr(cat0, "display_name", "") or "").strip()
+            if raw_lbl:
+                handed_label = raw_lbl
+        return pts, round(conf, 3), handed_label
 
     def close(self) -> None:
         if self._detector is not None:
@@ -360,20 +466,22 @@ class VisionGestureEngine:
         bus: EventBus,
         *,
         on_action: Callable[[str, dict[str, Any]], None] | None = None,
+        on_has_pending_confirm: Callable[[], bool] | None = None,
         classifier: GestureClassifier | None = None,
         camera_index: int = 0,
         frame_width: int = 320,
         frame_height: int = 240,
         target_fps: float = 18.0,
-        emit_hz: float = 15.0,
+        emit_hz: float = 18.0,
         model_path: str = DEFAULT_MODEL_PATH,
-        show_feed: bool = True,
+        show_feed: bool = False,
         capture_factory: Callable[[int], Any] | None = None,
         detector_factory: Callable[[], Any] | None = None,
         cv2_module: Any | None = None,
     ) -> None:
         self.bus = bus
         self._on_action = on_action
+        self._on_has_pending_confirm = on_has_pending_confirm
         self.classifier = classifier or GestureClassifier()
         self.camera_index = int(camera_index)
         self.frame_width = max(160, int(frame_width))
@@ -386,7 +494,7 @@ class VisionGestureEngine:
         self._cv2_override = cv2_module
 
         self._lock = threading.Lock()
-        self._stop_event = threading.Event()
+        self._session_stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._active = False
         self._camera_ok = False
@@ -430,8 +538,12 @@ class VisionGestureEngine:
         with self._lock:
             if self._active and self._thread is not None and self._thread.is_alive():
                 return self.get_state_payload()
+            old_thread = self._thread
 
-        self._stop_event.clear()
+        if old_thread is not None and old_thread.is_alive() and threading.current_thread() is not old_thread:
+            old_thread.join(timeout=0.5)
+
+        session_stop = threading.Event()
         self.classifier.reset()
 
         cv2_mod = self._cv2_override
@@ -478,13 +590,14 @@ class VisionGestureEngine:
                 pass
 
         with self._lock:
+            self._session_stop_event = session_stop
             self._active = True
             self._camera_ok = True
             self._fps = 0.0
             self._last_error = None
             th = threading.Thread(
                 target=self._worker_loop,
-                args=(cap, detector, cv2_mod),
+                args=(cap, detector, cv2_mod, session_stop),
                 name="VictorVision",
                 daemon=True,
             )
@@ -494,29 +607,27 @@ class VisionGestureEngine:
         th.start()
         return self.get_state_payload()
 
-    def stop(self) -> dict[str, Any]:
-        """Stop capture thread and release webcam immediately."""
-        self._stop_event.set()
+    def stop(self, *, wait: bool = True, join_timeout_s: float = 0.5) -> dict[str, Any]:
+        """Signal stop and emit VISION_STATE immediately; release webcam inside worker thread."""
         with self._lock:
+            stop_ev = self._session_stop_event
+            stop_ev.set()
             th = self._thread
             self._thread = None
-
-        if th is not None and th.is_alive() and threading.current_thread() is not th:
-            th.join(timeout=2.0)
-
-        self.classifier.reset()
-        with self._lock:
             self._active = False
             self._camera_ok = False
             self._fps = 0.0
             self._last_error = None
 
+        self.classifier.reset()
         self._emit_vision_state()
         self.bus.emit(
             EventType.HAND_LANDMARKS,
             {
                 "detected": False,
                 "landmarks": [],
+                "handedness": "Unknown",
+                "pinch_distance": None,
                 "gesture": "none",
                 "confidence": 0.0,
                 "pinch_pct": None,
@@ -524,6 +635,10 @@ class VisionGestureEngine:
             },
             record_history=False,
         )
+
+        if wait and th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=max(0.05, float(join_timeout_s)))
+
         return self.get_state_payload()
 
     @staticmethod
@@ -583,7 +698,9 @@ class VisionGestureEngine:
             except Exception:
                 pass
 
-    def _worker_loop(self, cap: Any, detector: Any, cv2_mod: Any) -> None:
+    def _worker_loop(
+        self, cap: Any, detector: Any, cv2_mod: Any, stop_event: threading.Event
+    ) -> None:
         frame_period = 1.0 / self.target_fps
         last_emit = 0.0
         last_fps_emit = time.monotonic()
@@ -591,9 +708,11 @@ class VisionGestureEngine:
         t0_ms = int(time.monotonic() * 1000)
 
         try:
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 loop_start = time.monotonic()
                 ok, frame = cap.read()
+                if stop_event.is_set():
+                    break
                 if not ok or frame is None:
                     with self._lock:
                         self._active = False
@@ -619,17 +738,32 @@ class VisionGestureEngine:
 
                 now = time.monotonic()
                 ts_ms = max(1, int(now * 1000) - t0_ms)
-                landmarks, confidence = detector.detect_rgb(rgb, ts_ms)
+                raw_det = detector.detect_rgb(rgb, ts_ms)
+                if len(raw_det) >= 3:
+                    landmarks, confidence, handedness = raw_det[0], raw_det[1], str(raw_det[2])
+                else:
+                    landmarks, confidence = raw_det[0], raw_det[1]
+                    handedness = "Unknown"
 
-                speaking = self.bus.current_state == AssistantState.SPEAKING
+                cur_state = self.bus.current_state
+                speaking = cur_state == AssistantState.SPEAKING
+                listening = cur_state == AssistantState.LISTENING
+                pending_confirm = (
+                    bool(self._on_has_pending_confirm())
+                    if self._on_has_pending_confirm is not None
+                    else False
+                )
                 result = self.classifier.update(
                     landmarks,
                     now=now,
                     is_speaking=speaking,
+                    is_listening=listening,
+                    has_pending_confirm=pending_confirm,
                     confidence=confidence,
+                    handedness=handedness,
                 )
 
-                if result.action is not None:
+                if result.action is not None and not stop_event.is_set():
                     intent, args = result.action
                     if intent in ALLOWED_GESTURE_INTENTS:
                         self.bus.emit(
@@ -639,6 +773,8 @@ class VisionGestureEngine:
                                 "confidence": result.confidence,
                                 "intent": intent,
                                 "pinch_pct": result.pinch_pct,
+                                "pinch_distance": result.pinch_distance,
+                                "handedness": result.handedness,
                             },
                         )
                         if self._on_action is not None:
@@ -649,14 +785,14 @@ class VisionGestureEngine:
 
                 frame_count += 1
                 fps_elapsed = now - last_fps_emit
-                if fps_elapsed >= 1.0:
+                if fps_elapsed >= 1.0 and not stop_event.is_set():
                     with self._lock:
                         self._fps = frame_count / fps_elapsed
                     frame_count = 0
                     last_fps_emit = now
                     self._emit_vision_state()
 
-                if (now - last_emit) >= self.emit_interval_s:
+                if (now - last_emit) >= self.emit_interval_s and not stop_event.is_set():
                     last_emit = now
                     with self._lock:
                         send_feed = self._show_feed
@@ -668,6 +804,8 @@ class VisionGestureEngine:
                         {
                             "detected": bool(landmarks),
                             "landmarks": landmarks or [],
+                            "handedness": result.handedness,
+                            "pinch_distance": result.pinch_distance,
                             "gesture": result.gesture,
                             "confidence": result.confidence,
                             "pinch_pct": result.pinch_pct,
@@ -679,10 +817,13 @@ class VisionGestureEngine:
                 spent = time.monotonic() - loop_start
                 sleep_for = frame_period - spent
                 if sleep_for > 0:
-                    self._stop_event.wait(sleep_for)
+                    stop_event.wait(sleep_for)
         finally:
             self._release_capture(cap)
             self._close_detector(detector)
             with self._lock:
-                self._active = False
-                self._camera_ok = False
+                if self._session_stop_event is stop_event:
+                    self._active = False
+                    self._camera_ok = False
+                    if self._thread is threading.current_thread():
+                        self._thread = None

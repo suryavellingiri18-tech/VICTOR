@@ -132,14 +132,18 @@ export const CommandPalette = memo(function CommandPalette({
         keywords: "waveform matrix led needle audio visualizer",
         run: () => onToggleWaveformMode(),
       },
-      {
-        id: "toggle-demo",
-        label: isDemoMode ? "Exit Demo Mode (Reconnect Live Bridge)" : "Enable Zero-Install Demo Mode",
-        category: "Bridge",
-        hint: isDemoMode ? "ON" : "?demo=1",
-        keywords: "demo mock offline preview linkedin",
-        run: () => onToggleDemoMode(),
-      },
+      ...(isDemoMode
+        ? [
+            {
+              id: "exit-demo",
+              label: "Exit Demo Mode (Reconnect Live Bridge)",
+              category: "Bridge",
+              hint: "ON",
+              keywords: "demo exit mock live bridge reconnect",
+              run: () => onToggleDemoMode(),
+            },
+          ]
+        : []),
       {
         id: "toggle-theme",
         label: `Switch Theme (${theme === "obsidian" ? "Obsidian -> Porcelain" : "Porcelain -> Obsidian"})`,

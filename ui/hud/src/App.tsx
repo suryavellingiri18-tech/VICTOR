@@ -154,7 +154,19 @@ export function App() {
     }
   }, [bridge.recentTools]);
 
-  // Global keyboard shortcuts: '/' or Ctrl/Cmd+K focuses CommandCapsule; Esc closes drawers/stops TTS
+  const showGestureWindow =
+    bridge.visionState.active || (visionRequested && Boolean(bridge.visionState.error));
+
+  const handleToggleVision = useCallback(
+    (nextEnabled?: boolean) => {
+      const target = typeof nextEnabled === "boolean" ? nextEnabled : !showGestureWindow;
+      setVisionRequested(target);
+      bridge.sendSetVision(target, false);
+    },
+    [bridge.sendSetVision, showGestureWindow],
+  );
+
+  // Global keyboard shortcuts: '/' opens PromptBar, 'Ctrl+K' Palette, 'G' toggles Vision, 'Esc' closes/stops
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -171,6 +183,19 @@ export function App() {
       if (e.key === "/" && !inEditable && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         commandInputRef.current?.focus();
+        return;
+      }
+
+      if (
+        e.key.toLowerCase() === "g" &&
+        !inEditable &&
+        !paletteOpen &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        handleToggleVision();
         return;
       }
 
@@ -203,15 +228,16 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, radialOpen, responseOpen, archiveTab, bridge]);
+  }, [paletteOpen, radialOpen, responseOpen, archiveTab, bridge, handleToggleVision]);
 
   useEffect(() => {
-    if (!bridge.connected) {
+    if (!bridge.isInteractive) {
       setVisionRequested(false);
     }
-  }, [bridge.connected]);
+  }, [bridge.isInteractive]);
 
-  const orbState: OrbVisualState = bridge.connected
+  const isInteractive = bridge.isInteractive;
+  const orbState: OrbVisualState = isInteractive
     ? bridge.assistantState
     : "OFFLINE";
 
@@ -307,7 +333,6 @@ export function App() {
   const handleFocusChange = useCallback((focused: boolean) => setPromptFocused(focused), []);
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
-  const handleEnableDemo = useCallback(() => bridge.setDemoMode(true), [bridge.setDemoMode]);
 
   const handleSubmitAsk = useCallback(
     (text: string, anchorRect?: DOMRect) => {
@@ -338,12 +363,6 @@ export function App() {
     setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
     setArchiveTab(tab);
   }, []);
-
-  const handleToggleVision = (nextEnabled?: boolean) => {
-    const target = typeof nextEnabled === "boolean" ? nextEnabled : !bridge.visionState.active;
-    setVisionRequested(target);
-    bridge.sendSetVision(target);
-  };
 
   const handleDockSelect = (section: DockSection) => {
     setDockSection(section);
@@ -388,8 +407,6 @@ export function App() {
     else if (action === "toggle_mute") handleToggleMute();
   };
 
-  const showGestureWindow =
-    bridge.visionState.active || (visionRequested && Boolean(bridge.visionState.error));
   const backdropActive =
     orbState === "LISTENING" || orbState === "THINKING" || orbState === "SPEAKING";
 
@@ -405,7 +422,7 @@ export function App() {
 
   const handleOrbClick = () => {
     setOrbImpulseSeq((s) => s + 1);
-    if (!bridge.connected) return;
+    if (!isInteractive) return;
     if (bridge.assistantState === "LISTENING") {
       triggerSfx("tap");
       bridge.sendCancelListen();
@@ -443,7 +460,8 @@ export function App() {
         />
 
         <TopHeader
-          connected={bridge.connected}
+          connected={isInteractive}
+          connectionMode={bridge.connectionMode}
           preset={hudPreset}
           onChangePreset={handleChangePreset}
           archiveOpen={archiveTab !== null}
@@ -466,8 +484,11 @@ export function App() {
 
         <main className="hud-main">
           <div className="hud-bento-grid">
-            {/* LEFT COLUMN: Top telemetry group + optional Gesture Window + Bottom Media Deck */}
-            <div className="bento-col col-left">
+            {/* LEFT COLUMN: Top telemetry group + smooth Vision slot + Bottom Media/Barcode dock */}
+            <div
+              className="bento-col col-left"
+              data-vision-open={showGestureWindow ? "true" : "false"}
+            >
               <div className="bento-group">
                 <DualClock
                   use24h={use24h}
@@ -484,50 +505,66 @@ export function App() {
               </div>
 
               {showGestureWindow && (
-                <GestureWindow
-                  theme={theme}
-                  visionState={bridge.visionState}
-                  handLandmarks={bridge.handLandmarks}
-                  onToggleFeed={() => bridge.sendSetVisionFeed(!bridge.visionState.show_feed)}
-                  onTurnOff={() => handleToggleVision(false)}
-                />
+                <div className="gesture-slot">
+                  <GestureWindow
+                    theme={theme}
+                    visionState={bridge.visionState}
+                    handLandmarks={bridge.handLandmarks}
+                    handLandmarksRef={bridge.handLandmarksRef}
+                    onToggleFeed={() => bridge.sendSetVisionFeed(!bridge.visionState.show_feed)}
+                    onTurnOff={() => handleToggleVision(false)}
+                  />
+                </div>
               )}
 
               {!isCompactPreset && (
-                <MediaTile
-                  connected={bridge.connected}
-                  theme={theme}
-                  volumePct={bridge.telemetry.volume_pct}
-                  media={bridge.telemetry.media}
-                  onMediaControl={bridge.sendMediaControl}
-                  onSetVolume={bridge.sendSetVolume}
-                  onSfx={() => triggerSfx("tap")}
-                />
-              )}
+                <div className="left-bottom-dock">
+                  <MediaTile
+                    connected={isInteractive}
+                    theme={theme}
+                    volumePct={bridge.telemetry.volume_pct}
+                    media={bridge.telemetry.media}
+                    onMediaControl={bridge.sendMediaControl}
+                    onSetVolume={bridge.sendSetVolume}
+                    onSfx={() => triggerSfx("tap")}
+                  />
 
-              {!isCompactPreset && !isCompactViewport && (
-                <HudBarcodeBadge theme={theme} isDemoMode={bridge.isDemoMode} />
+                  {!isCompactViewport && (
+                    <div
+                      className="barcode-slot"
+                      data-collapsed={showGestureWindow ? "true" : "false"}
+                    >
+                      <HudBarcodeBadge
+                        theme={theme}
+                        isDemoMode={bridge.isDemoMode}
+                        collapsed={showGestureWindow}
+                      />
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 
-            {/* CENTER COLUMN: Monumental Dead-Center ParticlesOrb + Command Capsule */}
-            <div className="bento-col col-center">
+            {/* CENTER COLUMN: Monumental Orb + Persistent VoiceWaveform + Stacked Command Capsule */}
+            <div
+              className="bento-col col-center"
+              data-center-compact={drawerActive ? "true" : "false"}
+            >
               <div className="center-hero-stage">
                 <Orb
                   state={orbState}
-                  connected={bridge.connected}
+                  connected={isInteractive}
                   theme={theme}
                   impulseSeq={orbImpulseSeq}
-                  throttled={promptFocused}
+                  throttled={promptFocused || drawerActive}
                   onClickOrb={handleOrbClick}
                 />
                 <VoiceWaveform
                   state={bridge.assistantState}
-                  connected={bridge.connected}
+                  connected={isInteractive}
                   micLevel={bridge.micLevel}
                   mode={effectiveWaveformMode}
                   onToggleMode={handleToggleWaveformMode}
-                  hidden={drawerActive}
                   paused={promptFocused}
                 />
               </div>
@@ -540,7 +577,7 @@ export function App() {
                   />
                 )}
                 <CommandCapsule
-                  connected={bridge.connected}
+                  connected={isInteractive}
                   isDemoMode={bridge.isDemoMode}
                   state={bridge.assistantState}
                   theme={theme}
@@ -550,7 +587,6 @@ export function App() {
                   onSubmitAsk={handleSubmitAsk}
                   onFocusChange={handleFocusChange}
                   onOpenPalette={handleOpenPalette}
-                  onEnableDemo={handleEnableDemo}
                   onStopTts={handleStopTts}
                   voiceOutputEnabled={bridge.voiceOutputEnabled}
                   onListenOnce={bridge.sendListenOnce}
@@ -574,7 +610,7 @@ export function App() {
                       <button
                         type="button"
                         className="quick-pill danger specular-rim accent-spark"
-                        disabled={!bridge.connected}
+                        disabled={!isInteractive}
                         onClick={() => {
                           triggerSfx("submit");
                           bridge.sendConfirmAction(bridge.pendingConfirmation!.action_id);
@@ -610,10 +646,13 @@ export function App() {
 
             {/* RIGHT COLUMN: Compact top stack + On-Demand Archive + Quick Actions anchored at bottom */}
             {!isCompactPreset ? (
-              <div className="bento-col col-right">
+              <div
+                className="bento-col col-right"
+                data-archive-open={archiveTab !== null ? "true" : "false"}
+              >
                 <div className="bento-group">
                   <NotificationsTile
-                    connected={bridge.connected}
+                    connected={isInteractive}
                     theme={theme}
                     notices={bridge.notices}
                     onDismiss={bridge.dismissNotice}
@@ -635,7 +674,7 @@ export function App() {
                   <ArchiveDrawer
                     activeTab={archiveTab}
                     onClose={() => setArchiveTab(null)}
-                    connected={bridge.connected}
+                    connected={isInteractive}
                     theme={theme}
                     assistantState={bridge.assistantState}
                     stateReason={bridge.stateReason}
@@ -657,7 +696,7 @@ export function App() {
                 )}
 
                 <QuickActionsDock
-                  connected={bridge.connected}
+                  connected={isInteractive}
                   theme={theme}
                   isMuted={isMuted}
                   radialOpen={radialOpen}

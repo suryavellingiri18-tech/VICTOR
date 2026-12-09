@@ -14,7 +14,6 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
   mode,
   assistantState,
   lastSignalPulseAt,
-  paused = false,
 }: WorldMapBackdropProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -22,9 +21,8 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
   const pulseStartRef = useRef<number | null>(null);
   const lastSeenPulsePropRef = useRef<number | null>(null);
   const warpRef = useRef<number>(0);
-  const resumeRef = useRef<(() => void) | null>(null);
-  const stateRef = useRef({ theme, mode, assistantState, paused });
-  stateRef.current = { theme, mode, assistantState, paused };
+  const stateRef = useRef({ theme, mode, assistantState });
+  stateRef.current = { theme, mode, assistantState };
 
   useEffect(() => {
     const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -50,8 +48,6 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
 
     let vw = window.innerWidth;
     let vh = window.innerHeight;
-    let rafId = 0;
-    let lastTs = performance.now();
 
     const syncViewportSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -147,9 +143,7 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
       ctx.restore();
     };
 
-    const drawBackdrop = (ts: number) => {
-      const dt = Math.min(0.05, Math.max(0.004, (ts - lastTs) / 1000));
-      lastTs = ts;
+    const drawBackdrop = () => {
       const cur = stateRef.current;
       const isObsidian = cur.theme === "obsidian";
       const inkRgb = isObsidian ? "236, 240, 246" : "22, 24, 29";
@@ -159,7 +153,8 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
       const cx = vw * 0.5;
       const cy = vh * 0.45;
 
-      drawAmbientContours(ts / 1000, isObsidian);
+      // Static architectural backdrop contours (0 FPS idle loop)
+      drawAmbientContours(0, isObsidian);
 
       if (cur.mode === "clean") {
         // Architectural meridian hairlines passing behind left/right glass rails & center stage
@@ -202,35 +197,26 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
           ctx.stroke();
         }
 
-        // Restrained crimson harmonic ripple along reticle strictly on live TOOL/cloud event
+        // Restrained static reticle pulse ring strictly on live TOOL/cloud event
         if (!reducedMotion && pulseStartRef.current !== null) {
-          const elapsed = ts - pulseStartRef.current;
-          const duration = 900;
-          if (elapsed < duration) {
-            const p = elapsed / duration;
-            const rippleR = 168 + p * 145;
-            ctx.beginPath();
-            ctx.arc(cx, cy, rippleR, 0, Math.PI * 2);
-            ctx.strokeStyle = `rgba(225, 29, 72, ${(0.28 * (1 - p)).toFixed(3)})`;
-            ctx.lineWidth = 1.25;
-            ctx.stroke();
-          } else {
-            pulseStartRef.current = null;
-          }
+          ctx.beginPath();
+          ctx.arc(cx, cy, 240, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(225, 29, 72, 0.16)";
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
         }
       } else {
-        // Precision hairline warped grid (5-6% opacity)
-        const activeGravity =
-          !reducedMotion && (cur.assistantState === "THINKING" || cur.assistantState === "SPEAKING");
-        const targetWarp = activeGravity ? 1 : 0;
-        warpRef.current += (targetWarp - warpRef.current) * (1 - Math.exp(-dt * 4.5));
-        const warp = reducedMotion ? 0 : warpRef.current;
+        // Static precision hairline grid (0 FPS idle)
+        const warp =
+          !reducedMotion && (cur.assistantState === "THINKING" || cur.assistantState === "SPEAKING")
+            ? 0.65
+            : 0;
+        warpRef.current = warp;
 
         const cols = 30;
         const rows = 18;
         const stepX = vw / cols;
         const stepY = vh / rows;
-        const phase = ts * 0.002;
 
         const projectGrid = (gx: number, gy: number): [number, number] => {
           const baseX = gx * stepX;
@@ -239,7 +225,7 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
           const dx = cx - baseX;
           const dy = cy - baseY;
           const dist = Math.hypot(dx, dy);
-          const pull = warp * 22 * Math.exp(-(dist * dist) / (250 * 250)) * (0.92 + 0.08 * Math.sin(phase));
+          const pull = warp * 22 * Math.exp(-(dist * dist) / (250 * 250));
           const invDist = dist > 1 ? 1 / dist : 0;
           return [baseX + dx * invDist * pull, baseY + dy * invDist * pull];
         };
@@ -269,50 +255,19 @@ export const WorldMapBackdrop = memo(function WorldMapBackdrop({
           ctx.stroke();
         }
       }
-
-      if (!reducedMotion && !document.hidden && !stateRef.current.paused) {
-        rafId = window.requestAnimationFrame(drawBackdrop);
-      } else {
-        rafId = 0;
-      }
     };
 
     const onResize = () => {
       syncViewportSize();
-      window.cancelAnimationFrame(rafId);
-      drawBackdrop(performance.now());
-    };
-
-    const onVisibility = () => {
-      if (!document.hidden && !reducedMotion && !stateRef.current.paused && rafId === 0) {
-        lastTs = performance.now();
-        drawBackdrop(lastTs);
-      }
-    };
-
-    resumeRef.current = () => {
-      if (!stateRef.current.paused && !document.hidden && !reducedMotion && rafId === 0) {
-        lastTs = performance.now();
-        drawBackdrop(lastTs);
-      }
+      drawBackdrop();
     };
 
     window.addEventListener("resize", onResize);
-    document.addEventListener("visibilitychange", onVisibility);
-    drawBackdrop(performance.now());
+    drawBackdrop();
     return () => {
-      resumeRef.current = null;
       window.removeEventListener("resize", onResize);
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.cancelAnimationFrame(rafId);
     };
   }, [theme, mode, assistantState, lastSignalPulseAt, reducedMotion]);
-
-  useEffect(() => {
-    if (!paused) {
-      resumeRef.current?.();
-    }
-  }, [paused]);
 
   return (
     <div className="world-map-backdrop" aria-hidden="true">

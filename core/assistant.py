@@ -123,6 +123,7 @@ def bind_dispatcher_live_context(dispatcher: Any, bus: EventBus | None) -> Calla
     """Attach EventBus telemetry caching and live_context_fn cleanly to a dispatcher."""
     lock = threading.Lock()
     latest: dict[str, Any] = {}
+    updated_mono = 0.0
 
     if bus is not None:
         try:
@@ -133,16 +134,19 @@ def bind_dispatcher_live_context(dispatcher: Any, bus: EventBus | None) -> Calla
                     if isinstance(payload, dict):
                         with lock:
                             latest.update(payload)
+                            updated_mono = time.monotonic()
         except Exception:
             pass
 
         def _on_telemetry(ev: object) -> None:
+            nonlocal updated_mono
             if getattr(ev, "type", None) == EventType.TELEMETRY_UPDATED:
                 payload = getattr(ev, "payload", None)
                 if isinstance(payload, dict):
                     with lock:
                         latest.clear()
                         latest.update(payload)
+                        updated_mono = time.monotonic()
 
         bus.subscribe(_on_telemetry)
 
@@ -151,11 +155,22 @@ def bind_dispatcher_live_context(dispatcher: Any, bus: EventBus | None) -> Calla
             snap = dict(latest)
         return build_live_context_snapshot(snap)
 
+    def _read_cached_media(max_age_s: float = 5.0) -> tuple[bool, dict[str, Any] | None]:
+        with lock:
+            if updated_mono <= 0.0 or (time.monotonic() - updated_mono) > max_age_s:
+                return False, None
+            media = latest.get("media")
+            return True, (dict(media) if isinstance(media, Mapping) else None)
+
     if getattr(dispatcher, "live_context_fn", None) is None:
         try:
             dispatcher.live_context_fn = _build
         except Exception:
             pass
+    try:
+        dispatcher.cached_media_fn = _read_cached_media
+    except Exception:
+        pass
     return _build
 
 

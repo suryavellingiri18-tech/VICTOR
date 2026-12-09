@@ -220,26 +220,20 @@ input:focus-visible,
   overflow: hidden;
   pointer-events: none;
   z-index: 0;
-  background: var(--glass-tint);
-  backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  background: rgba(14, 15, 20, 0.86);
 }
 
 [data-theme="porcelain"] .victor-glass-optic,
 [data-theme="porcelain"] .hud-glass {
-  background: var(--glass-tint);
-  backdrop-filter: blur(10px) saturate(155%);
-  -webkit-backdrop-filter: blur(10px) saturate(155%);
-}
-
-[data-theme="porcelain"] .victor-glass-optic .glass__warp {
-  filter: none !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: rgba(255, 255, 255, 0.88);
 }
 
 .victor-glass-optic.variant-elevated {
-  background: var(--glass-tint-elevated);
+  background: rgba(16, 17, 23, 0.94);
+}
+
+[data-theme="porcelain"] .victor-glass-optic.variant-elevated {
+  background: rgba(250, 251, 253, 0.96);
 }
 
 .victor-glass-elevated > .victor-glass-optic > span,
@@ -555,7 +549,6 @@ input:focus-visible,
   font-weight: 500;
   letter-spacing: 0;
   cursor: pointer;
-  backdrop-filter: blur(14px);
 }
 
 .mode-switcher {
@@ -834,6 +827,8 @@ input:focus-visible,
 .hud-bento-grid {
   width: 100%;
   max-width: 1420px;
+  height: 100%;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(335px, 1.08fr) minmax(360px, 1.24fr) minmax(335px, 1.08fr);
   gap: 16px;
@@ -850,7 +845,10 @@ input:focus-visible,
   transition: opacity 280ms var(--ease-out), transform 280ms var(--ease-out);
 }
 
-.col-left,
+.col-left {
+  justify-content: flex-start;
+}
+
 .col-right {
   justify-content: space-between;
 }
@@ -860,11 +858,18 @@ input:focus-visible,
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  min-height: 0;
+}
+
+.col-right > .bento-group {
+  flex: 0 1 auto;
 }
 
 .col-center {
   justify-content: space-between;
   align-items: center;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .tile,
@@ -874,6 +879,7 @@ input:focus-visible,
   border-radius: 16px;
   padding: 14px 18px;
   box-shadow: var(--shadow-card), var(--surface-highlight);
+  contain: layout style paint;
 }
 
 .tile-head-row {
@@ -1462,15 +1468,16 @@ input:focus-visible,
 /* ---------------- Center Hero Stage (Monumental Dead-Center Orb) ---------------- */
 .center-hero-stage {
   position: relative;
-  flex: 1;
+  flex: 1 1 auto;
   width: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 14px;
+  gap: 12px;
   overflow: visible;
+  transition: flex 240ms var(--ease-out), gap 240ms var(--ease-out);
 }
 
 /* Deployable 32-Bar Audio Waveform (hidden completely at IDLE/OFFLINE) */
@@ -1663,13 +1670,14 @@ input:focus-visible,
 .orb-stage {
   position: relative;
   z-index: 1;
-  width: clamp(276px, 46vh, 384px);
-  height: clamp(276px, 46vh, 384px);
+  width: clamp(248px, 40vh, 368px);
+  height: clamp(248px, 40vh, 368px);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   overflow: visible;
+  transition: width 260ms var(--ease-out), height 260ms var(--ease-out), transform 260ms var(--ease-out);
 }
 
 .orb-webgl-canvas {
@@ -1802,6 +1810,8 @@ input:focus-visible,
 .center-controls-stack {
   width: 100%;
   max-width: 500px;
+  flex: 0 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1812,6 +1822,10 @@ input:focus-visible,
 .capsule-wrap {
   position: relative;
   width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
 }
 
 .command-capsule {
@@ -1960,16 +1974,26 @@ input:focus-visible,
 }
 
 .response-drawer {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 12px);
-  z-index: 35;
+  position: relative;
+  width: 100%;
+  max-height: clamp(148px, 31vh, 265px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  z-index: 15;
   background: transparent;
   border: 1px solid var(--border-strong);
   border-radius: 16px;
   padding: 12px 16px;
   box-shadow: var(--shadow-popover);
+}
+
+.response-drawer > .victor-glass-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
 }
 
 .center-archive-inline {
@@ -2183,9 +2207,19 @@ input:focus-visible,
 }
 
 /* ---------------- Compact Notifications & Weather (36px Scale) ---------------- */
+.notifications-tile {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .notifications-tile > .victor-glass-content {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .notice-count-meta {
@@ -2204,9 +2238,12 @@ input:focus-visible,
 .notice-list {
   display: flex;
   flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
   gap: 8px;
-  max-height: 120px;
+  max-height: clamp(68px, 13vh, 128px);
   overflow-y: auto;
+  padding-right: 2px;
 }
 
 .notice-row {
@@ -2488,6 +2525,9 @@ input:focus-visible,
 /* ---------------- GlassIcons Quick Actions & CometDial ---------------- */
 .quick-actions-tile {
   position: relative;
+  flex-shrink: 0;
+  margin-top: auto;
+  contain: layout style;
 }
 
 .quick-actions-row {
@@ -3095,6 +3135,7 @@ input:focus-visible,
   .hud-shell[data-hud-preset="stealth"] .hud-bento-grid,
   .hud-shell[data-hud-preset="minimal"] .hud-bento-grid,
   .hud-shell[data-hud-preset="focus"] .hud-bento-grid {
+    height: auto;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
     align-items: start;
@@ -3306,30 +3347,28 @@ input:focus-visible,
   background: rgba(227, 41, 63, 0.1);
 }
 
-/* PromptBar CSS-frost isolation (zero SVG refraction lag while typing) */
+/* PromptBar crisp translucent surface + full compositor containment */
 .prompt-bar-form.command-capsule {
   display: flex;
   align-items: center;
   gap: 8px;
-  background: var(--surface-solid);
-  backdrop-filter: blur(12px);
-  contain: layout style;
+  background: rgba(14, 15, 20, 0.90);
+  border: 1px solid var(--border-strong);
+  contain: layout style paint;
 }
 
 [data-theme="porcelain"] .prompt-bar-form.command-capsule {
-  background: rgba(255, 255, 255, 0.78);
+  background: rgba(255, 255, 255, 0.90);
   border-color: rgba(15, 23, 42, 0.16);
 }
 
 .hud-shell[data-prompt-focused="true"] .prompt-bar-form.command-capsule {
-  backdrop-filter: none;
-  background: rgba(14, 15, 19, 0.95);
+  background: rgba(14, 15, 19, 0.96);
   border-color: rgba(255, 42, 42, 0.55);
 }
 
 [data-theme="porcelain"] .hud-shell[data-prompt-focused="true"] .prompt-bar-form.command-capsule {
-  backdrop-filter: none;
-  background: rgba(255, 255, 255, 0.96);
+  background: rgba(255, 255, 255, 0.97);
   border-color: rgba(227, 41, 63, 0.55);
 }
 
@@ -3429,8 +3468,7 @@ body:has([data-prompt-focused="true"]) .hud-image-backdrop::after {
   position: fixed;
   inset: 0;
   z-index: 120;
-  background: rgba(5, 6, 9, 0.62);
-  backdrop-filter: blur(8px);
+  background: rgba(5, 6, 9, 0.72);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -3556,15 +3594,17 @@ body:has([data-prompt-focused="true"]) .hud-image-backdrop::after {
   align-self: flex-start;
   padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(11, 12, 16, 0.72);
+  background: rgba(11, 12, 16, 0.88);
   border: 1px solid rgba(255, 42, 42, 0.28);
+  contain: layout style paint;
   text-decoration: none;
   color: var(--text-primary);
   transition: border-color 160ms var(--ease-out), transform 160ms var(--ease-out), background-color 160ms var(--ease-out);
 }
 
+[data-theme="porcelain"] .hud-barcode-badge,
 .hud-barcode-badge[data-theme="porcelain"] {
-  background: rgba(255, 255, 255, 0.8);
+  background: rgba(255, 255, 255, 0.90);
   border-color: rgba(227, 41, 63, 0.34);
   color: #0f172a;
 }
@@ -3666,8 +3706,123 @@ body:has([data-prompt-focused="true"]) .hud-image-backdrop::after {
   object-fit: contain;
 }
 
-@media (max-height: 760px) {
+@media (max-height: 680px) {
+  .barcode-slot,
   .hud-barcode-badge {
     display: none;
+  }
+}
+
+/* ==================== Stage 8A.1: Spatial Choreography ==================== */
+
+/* Center column compact framing when conversation drawer opens — Orb scales upward, VoiceWaveform stays pinned */
+.col-center[data-center-compact="true"] .center-hero-stage {
+  flex: 0 0 auto;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.col-center[data-center-compact="true"] .orb-stage {
+  width: clamp(134px, 21vh, 192px);
+  height: clamp(134px, 21vh, 192px);
+}
+
+.col-center[data-center-compact="true"] .orb-crest-emblem {
+  width: clamp(46px, 7.5vh, 68px);
+}
+
+.col-center[data-center-compact="true"] .center-controls-stack {
+  flex: 1 1 auto;
+  min-height: 0;
+  justify-content: flex-end;
+}
+
+.col-center[data-center-compact="true"] .turn-carousel {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.col-center[data-center-compact="true"] .carousel-viewport {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.col-center[data-center-compact="true"] .response-text {
+  max-height: clamp(86px, 18vh, 180px);
+}
+
+/* Left column Vision -> Media -> Barcode smooth choreography */
+.gesture-slot {
+  flex: 1 1 0;
+  min-height: 132px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: gesture-slot-enter 220ms var(--ease-out);
+}
+
+@keyframes gesture-slot-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.left-bottom-dock {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.barcode-slot {
+  margin-top: 10px;
+  max-height: 102px;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transform-origin: bottom left;
+  overflow: hidden;
+  transition:
+    max-height 240ms var(--ease-out),
+    margin-top 240ms var(--ease-out),
+    opacity 200ms var(--ease-out),
+    transform 240ms var(--ease-out);
+}
+
+.barcode-slot[data-collapsed="true"] {
+  max-height: 0;
+  margin-top: 0;
+  opacity: 0;
+  transform: translateY(8px) scale(0.95);
+  pointer-events: none;
+}
+
+/* Right column archive-open vertical balance across 768p-1080p viewports */
+.col-right[data-archive-open="true"] {
+  gap: 8px;
+}
+
+.col-right[data-archive-open="true"] > .bento-group {
+  gap: 8px;
+}
+
+.col-right[data-archive-open="true"] .notice-list {
+  max-height: clamp(54px, 9vh, 88px);
+}
+
+@media (max-width: 1139px) {
+  .col-center[data-center-compact="true"] .center-controls-stack {
+    flex: 0 0 auto;
+    justify-content: flex-start;
+  }
+
+  .col-center[data-center-compact="true"] .response-drawer {
+    max-height: 260px;
   }
 }

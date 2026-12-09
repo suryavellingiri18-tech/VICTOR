@@ -135,6 +135,7 @@ class ReflexDispatcher:
         self.rag_retriever = rag_retriever
         self.mail_store = mail_store
         self.mail_client = mail_client
+        self.cached_media_fn: Callable[[], tuple[bool, dict[str, Any] | None]] | None = None
         self._default_media_reader: Any | None = None
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
@@ -546,12 +547,29 @@ class ReflexDispatcher:
             store = MailStore()
             self.mail_store = store
 
-        if self.mail_client is not None:
+        from core.mail.client import ReadOnlyGmailClient
+
+        client = self.mail_client
+        if client is None:
+            client = ReadOnlyGmailClient(store=store)
+
+        oauth_configured = False
+        sync_error: str | None = None
+        try:
+            oauth_configured = bool(hasattr(client, "is_configured") and client.is_configured())
+        except Exception:
+            oauth_configured = False
+
+        should_auto_sync = oauth_configured and (
+            self.mail_client is not None or store.count_messages() == 0
+        )
+        if should_auto_sync:
             try:
-                if hasattr(self.mail_client, "is_configured") and self.mail_client.is_configured():
-                    self.mail_client.sync_recent(max_results=max(10, limit))
-            except Exception:
-                pass
+                sync_res = client.sync_recent(max_results=max(10, limit))
+                if isinstance(sync_res, dict) and not sync_res.get("ok") and sync_res.get("error"):
+                    sync_error = str(sync_res.get("error"))
+            except Exception as exc:
+                sync_error = str(exc)
 
         if intent == "mail.summary" and not query:
             results = store.list_recent(limit=limit, sender=sender or None)
@@ -560,11 +578,27 @@ class ReflexDispatcher:
 
         if not results:
             target = sender or query
-            msg = (
-                f"I couldn't find any cached emails matching '{target}'."
-                if target
-                else "Your local mail cache doesn't have any emails yet."
-            )
+            if not oauth_configured:
+                creds_path = getattr(client, "credentials_path", "~/.victor/mail/credentials.json")
+                token_path = getattr(client, "token_path", "~/.victor/mail/token.json")
+                prefix = (
+                    f"No cached emails matched '{target}', and read-only Gmail OAuth is not configured yet (oauth=UNCONFIGURED)."
+                    if target
+                    else "Gmail read-only OAuth is not configured yet (oauth=UNCONFIGURED), and your local mail cache is empty."
+                )
+                msg = (
+                    f"{prefix} Place OAuth credentials/token JSON with `https://www.googleapis.com/auth/gmail.readonly` scope at "
+                    f"`{creds_path}` and `{token_path}` (or set `VICTOR_MAIL_CREDENTIALS_PATH` / `VICTOR_MAIL_TOKEN_PATH`), "
+                    "then run `python -m core.main --doctor` to verify `[Mail]` status."
+                )
+            elif sync_error:
+                msg = f"Local mail cache is empty and read-only Gmail sync could not reach Gmail: {sync_error}"
+            else:
+                msg = (
+                    f"I couldn't find any emails matching '{target}'."
+                    if target
+                    else "Your synced read-only mailbox has no recent emails matching this view."
+                )
             return ReflexResult(
                 handled=True,
                 intent=intent,
@@ -577,6 +611,8 @@ class ReflexDispatcher:
                     "local_only": True,
                     "mail_tainted": True,
                     "web_tainted": False,
+                    "oauth_configured": oauth_configured,
+                    "sync_error": sync_error,
                 },
             )
 
@@ -958,17 +994,29 @@ class ReflexDispatcher:
 
     def _read_media_session(self) -> dict[str, Any] | None:
         reader = self.media_reader
-        if reader is None:
-            if self._default_media_reader is None:
-                from core.events.media_session import MediaSessionReader
+        if reader is not None:
+            if callable(reader):
+                return reader()
+            if hasattr(reader, "read"):
+                return reader.read()
+            return None
 
-                self._default_media_reader = MediaSessionReader()
-            reader = self._default_media_reader
-        if callable(reader):
-            return reader()
-        if hasattr(reader, "read"):
-            return reader.read()
-        return None
+        if callable(self.cached_media_fn):
+            try:
+                has_cached, cached = self.cached_media_fn()
+                if has_cached:
+                    return cached
+            except Exception:
+                pass
+
+        if self._default_media_reader is None:
+            from core.events.media_session import MediaSessionReader
+
+            self._default_media_reader = MediaSessionReader(
+                timeout_s=0.35,
+                include_thumbnail=False,
+            )
+        return self._default_media_reader.read()
 
     def _handle_media_now_playing(self) -> ReflexResult:
         try:

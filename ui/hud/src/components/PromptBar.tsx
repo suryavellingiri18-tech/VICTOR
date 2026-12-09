@@ -13,7 +13,6 @@ interface PromptBarProps {
   onOfflineSubmit?: (offline: boolean) => void;
   onFocusChange?: (focused: boolean) => void;
   onOpenPalette?: () => void;
-  onEnableDemo?: () => void;
   onStopTts: () => void;
   onListenOnce: () => boolean;
   onCancelListen: () => boolean;
@@ -32,7 +31,6 @@ export const PromptBar = memo(function PromptBar({
   onOfflineSubmit,
   onFocusChange,
   onOpenPalette,
-  onEnableDemo,
   onStopTts,
   onListenOnce,
   onCancelListen,
@@ -42,13 +40,14 @@ export const PromptBar = memo(function PromptBar({
   const [draft, setDraft] = useState("");
   const [offlineError, setOfflineError] = useState(false);
   const submitWrapRef = useRef<HTMLDivElement>(null);
+  const effectiveConnected = connected || isDemoMode;
 
   useEffect(() => {
-    if (connected) {
+    if (effectiveConnected) {
       setOfflineError(false);
       onOfflineSubmit?.(false);
     }
-  }, [connected, onOfflineSubmit]);
+  }, [effectiveConnected, onOfflineSubmit]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -87,15 +86,7 @@ export const PromptBar = memo(function PromptBar({
         ref={inputRef}
         type="text"
         className="command-input"
-        placeholder={
-          !connected
-            ? "Bridge offline · Try Demo Mode or start --hud"
-            : isDemoMode
-              ? "Ask VICTOR (Demo Mode · Ctrl+K for commands)"
-              : state === "LISTENING"
-                ? "Listening... speak now"
-                : "Ask VICTOR (Ctrl+K for commands)"
-        }
+        placeholder={!effectiveConnected ? "Bridge offline..." : "Ask VICTOR..."}
         value={draft}
         onFocus={() => onFocusChange?.(true)}
         onBlur={() => onFocusChange?.(false)}
@@ -107,20 +98,6 @@ export const PromptBar = memo(function PromptBar({
           }
         }}
       />
-
-      {!connected && !isDemoMode && onEnableDemo && (
-        <button
-          type="button"
-          className="demo-launch-pill specular-rim"
-          onClick={() => {
-            onSfx?.("tap");
-            onEnableDemo();
-          }}
-          title="Launch zero-install interactive Demo Mode (?demo=1)"
-        >
-          Try Demo Mode
-        </button>
-      )}
 
       {state === "LISTENING" && (
         <button
@@ -174,11 +151,11 @@ export const PromptBar = memo(function PromptBar({
       <button
         type="button"
         className={`capsule-icon-btn specular-rim ${!voiceOutputEnabled ? "is-muted" : ""}`}
-        disabled={!connected}
+        disabled={!effectiveConnected}
         aria-pressed={!voiceOutputEnabled}
         aria-label={voiceOutputEnabled ? "Mute voice replies" : "Enable voice replies"}
         title={
-          !connected
+          !effectiveConnected
             ? "Bridge offline"
             : voiceOutputEnabled
               ? "Voice replies: On (click to mute)"
@@ -206,11 +183,11 @@ export const PromptBar = memo(function PromptBar({
       <button
         type="button"
         className={`capsule-icon-btn capsule-mic-btn specular-rim accent-spark ${state === "LISTENING" ? "is-listening" : ""}`}
-        disabled={!connected || state === "THINKING"}
+        disabled={!effectiveConnected || state === "THINKING"}
         aria-pressed={state === "LISTENING"}
         aria-label={state === "LISTENING" ? "Cancel listening" : "Click to talk"}
         title={
-          !connected
+          !effectiveConnected
             ? "Bridge offline"
             : state === "LISTENING"
               ? "Cancel listening (Esc)"
@@ -236,9 +213,9 @@ export const PromptBar = memo(function PromptBar({
           type="submit"
           theme={theme}
           cta
-          variant={state === "SPEAKING" || offlineError ? "crimson" : "default"}
+          variant={state === "SPEAKING" || (!effectiveConnected && offlineError) ? "crimson" : "default"}
           className="capsule-submit accent-spark"
-          title={connected ? "Send command (Enter)" : "Bridge offline — click Try Demo Mode or start bridge"}
+          title={effectiveConnected ? "Send command (Enter)" : "Bridge offline — start VICTOR with --hud"}
           aria-label="Send command"
         >
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7">

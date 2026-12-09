@@ -258,6 +258,8 @@ export const Orb = memo(function Orb({
     }
   }
 
+  const stopOrbRef = useRef<(() => void) | null>(null);
+  const resumeOrbRef = useRef<(() => void) | null>(null);
   const liveRef = useRef({
     state,
     connected,
@@ -404,7 +406,6 @@ export const Orb = memo(function Orb({
     ro?.observe(canvas);
 
     let rafId = 0;
-    let throttleTimer = 0;
     let disposed = false;
     let lastTs = performance.now();
     const introStartTs = lastTs;
@@ -556,27 +557,17 @@ export const Orb = memo(function Orb({
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      if (!cur.reducedMotion && !document.hidden && !disposed) {
-        if (cur.throttled) {
-          throttleTimer = window.setTimeout(() => {
-            throttleTimer = 0;
-            if (!disposed && !liveRef.current.reducedMotion && !document.hidden) {
-              rafId = window.requestAnimationFrame(render);
-            }
-          }, 160);
-        } else {
-          rafId = window.requestAnimationFrame(render);
-        }
+      if (!cur.reducedMotion && !document.hidden && !cur.throttled && !disposed) {
+        rafId = window.requestAnimationFrame(render);
+      } else {
+        rafId = 0;
       }
     };
 
     const onVisibility = () => {
       window.cancelAnimationFrame(rafId);
-      if (throttleTimer) {
-        window.clearTimeout(throttleTimer);
-        throttleTimer = 0;
-      }
-      if (!liveRef.current.reducedMotion && !document.hidden) {
+      rafId = 0;
+      if (!liveRef.current.reducedMotion && !document.hidden && !liveRef.current.throttled) {
         lastTs = performance.now();
         rafId = window.requestAnimationFrame(render);
       } else {
@@ -584,10 +575,30 @@ export const Orb = memo(function Orb({
       }
     };
 
+    stopOrbRef.current = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    resumeOrbRef.current = () => {
+      if (
+        !disposed &&
+        !liveRef.current.reducedMotion &&
+        !document.hidden &&
+        !liveRef.current.throttled &&
+        rafId === 0
+      ) {
+        lastTs = performance.now();
+        rafId = window.requestAnimationFrame(render);
+      }
+    };
+
     window.addEventListener("resize", resize);
     document.addEventListener("visibilitychange", onVisibility);
 
-    if (liveRef.current.reducedMotion) {
+    if (liveRef.current.reducedMotion || liveRef.current.throttled) {
       render(performance.now());
     } else {
       rafId = window.requestAnimationFrame(render);
@@ -596,11 +607,9 @@ export const Orb = memo(function Orb({
     // Do NOT call WEBGL_lose_context.loseContext() here so React StrictMode remount re-acquires WebGL2 cleanly
     return () => {
       disposed = true;
+      stopOrbRef.current = null;
+      resumeOrbRef.current = null;
       window.cancelAnimationFrame(rafId);
-      if (throttleTimer) {
-        window.clearTimeout(throttleTimer);
-        throttleTimer = 0;
-      }
       window.removeEventListener("resize", resize);
       document.removeEventListener("visibilitychange", onVisibility);
       ro?.disconnect();
@@ -610,8 +619,16 @@ export const Orb = memo(function Orb({
     };
   }, []);
 
+  useEffect(() => {
+    if (throttled) {
+      stopOrbRef.current?.();
+    } else {
+      resumeOrbRef.current?.();
+    }
+  }, [throttled]);
+
   const handlePointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
-    if (reducedMotion || !followCursor) return;
+    if (reducedMotion || throttled || !followCursor) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const rx = ((e.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2;
     const ry = ((e.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * 2;

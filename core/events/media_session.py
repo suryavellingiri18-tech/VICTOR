@@ -149,9 +149,16 @@ def _normalize_playback_status(raw_status: Any) -> str:
 class MediaSessionReader:
     """Lightweight Windows SMTC reader with per-track thumbnail cache & timeout guard."""
 
-    def __init__(self, *, timeout_s: float = 0.9, failure_backoff_s: float = 15.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_s: float = 0.9,
+        failure_backoff_s: float = 15.0,
+        include_thumbnail: bool = True,
+    ) -> None:
         self.timeout_s = max(0.2, float(timeout_s))
         self.failure_backoff_s = max(1.0, float(failure_backoff_s))
+        self.include_thumbnail = bool(include_thumbnail)
         self._lock = threading.Lock()
         self._cached_track_key: tuple[str, str, str] | None = None
         self._cached_thumb_b64: str | None = None
@@ -219,7 +226,9 @@ class MediaSessionReader:
             return None
 
         track_key = (source_app, title, artist)
-        if track_key == self._cached_track_key:
+        if not self.include_thumbnail:
+            thumb_b64 = None
+        elif track_key == self._cached_track_key:
             thumb_b64 = self._cached_thumb_b64
         else:
             thumb_b64 = None

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { memo, RefObject, useCallback, useEffect, useRef } from "react";
 import { HandLandmarksState, ThemeMode, VisionState } from "../types/events";
 import { VictorGlass } from "./VictorGlass";
 
@@ -6,6 +6,7 @@ interface GestureWindowProps {
   theme: ThemeMode;
   visionState: VisionState;
   handLandmarks: HandLandmarksState;
+  handLandmarksRef?: RefObject<HandLandmarksState>;
   onToggleFeed: () => void;
   onTurnOff: () => void;
 }
@@ -32,18 +33,31 @@ const GESTURE_LABELS: Record<string, string> = {
   swipe_next: "Swipe next",
 };
 
-export function GestureWindow({
+export const GestureWindow = memo(function GestureWindow({
   theme,
   visionState,
   handLandmarks,
+  handLandmarksRef,
   onToggleFeed,
   onTurnOff,
 }: GestureWindowProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const feedImgRef = useRef<HTMLImageElement | null>(null);
+  const lastFrameB64Ref = useRef<string | null>(null);
   const hasDecodedFrameRef = useRef(false);
-  const latestRef = useRef({ theme, visionState, handLandmarks });
-  latestRef.current = { theme, visionState, handLandmarks };
+  const latestRef = useRef({ theme, visionState, handLandmarks, handLandmarksRef });
+  latestRef.current = { theme, visionState, handLandmarks, handLandmarksRef };
+
+  const clearCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    lastFrameB64Ref.current = null;
+    hasDecodedFrameRef.current = false;
+  }, []);
 
   const drawFrame = useCallback(() => {
     const canvas = canvasRef.current;
@@ -51,7 +65,10 @@ export function GestureWindow({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const { theme: curTheme, visionState: curVis, handLandmarks: curHand } = latestRef.current;
+    const { theme: curTheme, visionState: curVis, handLandmarks: discreteHand, handLandmarksRef: liveRef } =
+      latestRef.current;
+    const curHand = liveRef?.current ?? discreteHand;
+
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(160, Math.round(rect.width));
     const h = Math.max(76, Math.round(rect.height));
@@ -66,13 +83,28 @@ export function GestureWindow({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
+    const nextB64 = curVis.show_feed ? curHand.frame_b64 : null;
+    if (!nextB64) {
+      lastFrameB64Ref.current = null;
+      hasDecodedFrameRef.current = false;
+    } else if (nextB64 !== lastFrameB64Ref.current) {
+      lastFrameB64Ref.current = nextB64;
+      if (!feedImgRef.current) {
+        feedImgRef.current = new Image();
+      }
+      const img = feedImgRef.current;
+      img.onload = () => {
+        hasDecodedFrameRef.current = true;
+      };
+      img.src = `data:image/jpeg;base64,${nextB64}`;
+    }
+
     const isObsidian = curTheme === "obsidian";
-    const ink = isObsidian ? "243, 244, 246" : "22, 24, 29";
-    const showVideo = curVis.show_feed && Boolean(curHand.frame_b64) && hasDecodedFrameRef.current;
+    const ink = isObsidian ? "243, 244, 246" : "15, 23, 42";
+    const showVideo = Boolean(curVis.show_feed && nextB64 && hasDecodedFrameRef.current);
     const img = feedImgRef.current;
 
     if (showVideo && img && img.complete && img.naturalWidth > 0) {
-      // Aspect-fit cover crop onto rounded viewport + subtle contrast veil for landmarks
       const imgAspect = img.naturalWidth / img.naturalHeight;
       const boxAspect = w / h;
       let drawW = w;
@@ -91,14 +123,14 @@ export function GestureWindow({
       ctx.save();
       ctx.globalAlpha = isObsidian ? 0.88 : 0.94;
       ctx.drawImage(img, dx, dy, drawW, drawH);
-      ctx.fillStyle = isObsidian ? "rgba(7, 8, 12, 0.28)" : "rgba(255, 255, 255, 0.12)";
+      ctx.fillStyle = isObsidian ? "rgba(7, 8, 12, 0.32)" : "rgba(255, 255, 255, 0.14)";
       ctx.fillRect(0, 0, w, h);
       ctx.restore();
     } else {
-      // Calibration dot-matrix backdrop in skeleton-only ("Dots") mode
+      // Monochrome calibration dot-matrix backdrop (default lightweight 2D mode)
       const cols = 14;
       const rows = 7;
-      ctx.fillStyle = `rgba(${ink}, ${isObsidian ? 0.14 : 0.11})`;
+      ctx.fillStyle = `rgba(${ink}, ${isObsidian ? 0.14 : 0.12})`;
       for (let r = 0; r <= rows; r += 1) {
         for (let c = 0; c <= cols; c += 1) {
           const gx = 10 + (c / cols) * (w - 20);
@@ -131,13 +163,13 @@ export function GestureWindow({
       curHand.gesture === "swipe_prev" ||
       curHand.gesture === "swipe_next";
 
-    // Skeletal connections
+    // Monochrome skeletal connections, shifting to crimson on active trigger
     ctx.strokeStyle = activeTrigger
-      ? "rgba(225, 29, 72, 0.85)"
+      ? "rgba(255, 42, 42, 0.88)"
       : showVideo
         ? "rgba(255, 255, 255, 0.72)"
-        : `rgba(${ink}, ${isObsidian ? 0.36 : 0.3})`;
-    ctx.lineWidth = showVideo ? 1.5 : 1.25;
+        : `rgba(${ink}, ${isObsidian ? 0.42 : 0.34})`;
+    ctx.lineWidth = showVideo ? 1.5 : 1.35;
     for (const [a, b] of HAND_CONNECTIONS) {
       ctx.beginPath();
       ctx.moveTo(pts[a][0], pts[a][1]);
@@ -145,49 +177,65 @@ export function GestureWindow({
       ctx.stroke();
     }
 
-    // 21 landmark dots (crimson reserved for active pinch tips or triggered gesture)
+    // Pinch tether line between thumb #4 and index #8
+    const isPinching = curHand.gesture === "pinch" || curHand.gesture === "pinch_hold";
+    if (isPinching) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 42, 42, 0.92)";
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(pts[4][0], pts[4][1]);
+      ctx.lineTo(pts[8][0], pts[8][1]);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 21 landmark dots (crimson reserved for fingertips/pinch or triggered gesture)
     for (let i = 0; i < 21; i += 1) {
-      const isPinchTip =
-        (curHand.gesture === "pinch" || curHand.gesture === "pinch_hold") &&
-        (i === 4 || i === 8);
-      const isCrimson = activeTrigger || isPinchTip;
-      const radius = isPinchTip ? 3.4 : i % 4 === 0 && i > 0 ? 2.5 : 2.0;
+      const isPinchTip = isPinching && (i === 4 || i === 8);
+      const isTip = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
+      const isCrimson = activeTrigger || isPinchTip || (isTip && curHand.gesture !== "none");
+      const radius = isPinchTip ? 3.5 : isTip ? 2.6 : 1.9;
       ctx.beginPath();
       ctx.arc(pts[i][0], pts[i][1], radius, 0, Math.PI * 2);
-      ctx.fillStyle = isCrimson ? "#E11D48" : showVideo ? "#F8FAFC" : `rgb(${ink})`;
+      ctx.fillStyle = isCrimson ? "#FF2A2A" : showVideo ? "#F8FAFC" : `rgb(${ink})`;
       ctx.fill();
     }
+
+    // Live canvas-drawn pinch/handedness HUD readout (zero React re-render)
+    ctx.save();
+    ctx.font = "500 10px monospace";
+    ctx.fillStyle = `rgba(${ink}, 0.72)`;
+    const handedTag =
+      curHand.handedness && curHand.handedness !== "Unknown" ? curHand.handedness.toUpperCase() : "";
+    if (handedTag) {
+      ctx.fillText(handedTag, 8, 14);
+    }
+    if (curHand.pinch_pct !== null) {
+      const volText = `VOL ${curHand.pinch_pct}%`;
+      const tw = ctx.measureText(volText).width;
+      ctx.fillStyle = "#FF2A2A";
+      ctx.fillText(volText, w - tw - 8, 14);
+    }
+    ctx.restore();
   }, []);
 
-  // Decode incoming base64 JPEG frames smoothly without flicker
+  // Continuous ref-driven requestAnimationFrame loop (zero 20Hz React re-renders)
   useEffect(() => {
-    if (!visionState.show_feed || !handLandmarks.frame_b64) {
-      hasDecodedFrameRef.current = false;
-      drawFrame();
-      return;
-    }
-    if (!feedImgRef.current) {
-      feedImgRef.current = new Image();
-    }
-    const img = feedImgRef.current;
-    img.onload = () => {
-      hasDecodedFrameRef.current = true;
-      drawFrame();
+    let rafId = 0;
+    const tick = () => {
+      if (!document.hidden) {
+        drawFrame();
+      }
+      rafId = window.requestAnimationFrame(tick);
     };
-    img.src = `data:image/jpeg;base64,${handLandmarks.frame_b64}`;
-  }, [visionState.show_feed, handLandmarks.frame_b64, drawFrame]);
-
-  useEffect(() => {
-    drawFrame();
-  }, [theme, visionState.show_feed, handLandmarks, drawFrame]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || typeof ResizeObserver === "undefined") return undefined;
-    const ro = new ResizeObserver(() => drawFrame());
-    ro.observe(canvas);
-    return () => ro.disconnect();
-  }, [drawFrame]);
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      clearCanvas();
+    };
+  }, [drawFrame, clearCanvas]);
 
   const gestureLabel = GESTURE_LABELS[handLandmarks.gesture] || handLandmarks.gesture;
 
@@ -200,7 +248,7 @@ export function GestureWindow({
       ariaLabel="Vision hand gesture tracker"
     >
       <div className="tile-head-row">
-        <span className="tile-kicker">Vision</span>
+        <span className="tile-kicker">Vision · 2D</span>
         <div className="tile-head-actions">
           <span className="notice-count-meta">
             {visionState.camera_ok ? (
@@ -221,18 +269,21 @@ export function GestureWindow({
               aria-pressed={visionState.show_feed}
               title={
                 visionState.show_feed
-                  ? "Switch to landmark dots only"
-                  : "Show live camera feed"
+                  ? "Switch to lightweight 21-point canvas only"
+                  : "Enable camera video underlay"
               }
             >
-              {visionState.show_feed ? "Feed" : "Dots"}
+              {visionState.show_feed ? "Feed" : "2D"}
             </button>
           )}
           <button
             type="button"
             className="micro-action-btn specular-rim"
-            onClick={onTurnOff}
-            title="Turn off camera vision"
+            onClick={() => {
+              clearCanvas();
+              onTurnOff();
+            }}
+            title="Turn off hand vision (G)"
           >
             Off
           </button>
@@ -252,16 +303,12 @@ export function GestureWindow({
             <span className="compact-sub">
               {handLandmarks.detected ? gestureLabel : "No hand detected"}
             </span>
-            {handLandmarks.pinch_pct !== null ? (
-              <span className="compact-sub mono">{handLandmarks.pinch_pct}%</span>
-            ) : handLandmarks.detected ? (
-              <span className="compact-sub mono">
-                {Math.round(handLandmarks.confidence * 100)}%
-              </span>
-            ) : null}
+            <span className="compact-sub mono">
+              {handLandmarks.detected ? `${Math.round(handLandmarks.confidence * 100)}%` : "G"}
+            </span>
           </div>
         </>
       )}
     </VictorGlass>
   );
-}
+});

@@ -274,11 +274,13 @@ function buildQrMatrix(text: string): boolean[][] {
 interface HudBarcodeBadgeProps {
   theme: ThemeMode;
   isDemoMode: boolean;
+  collapsed?: boolean;
 }
 
 export const HudBarcodeBadge = memo(function HudBarcodeBadge({
   theme,
   isDemoMode,
+  collapsed = false,
 }: HudBarcodeBadgeProps) {
   const qrPath = useMemo(() => {
     const matrix = buildQrMatrix(REPO_URL);
@@ -303,6 +305,9 @@ export const HudBarcodeBadge = memo(function HudBarcodeBadge({
       rel="noopener noreferrer"
       className="hud-barcode-badge"
       data-theme={theme}
+      data-collapsed={collapsed ? "true" : "false"}
+      aria-hidden={collapsed || undefined}
+      tabIndex={collapsed ? -1 : undefined}
       title="Scan or click to open VICTOR on GitHub"
       aria-label={`GitHub QR badge (${caption})`}
     >

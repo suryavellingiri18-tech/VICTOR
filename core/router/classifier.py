@@ -279,7 +279,7 @@ _SYMBOLIC_OR_SPOKEN_MATH_RE = re.compile(
 
 def normalize_utterance(raw_text: str) -> str:
     """Clean STT wake prefixes, fillers, polite wrappers, and trailing punctuation."""
-    text = re.sub(r"\s+", " ", raw_text).strip()
+    text = re.sub(r"\s+", " ", raw_text).replace("\u2019", "'").replace("\u2018", "'").strip()
     text = _WAKE_PREFIX_RE.sub("", text).strip()
     text = _LEADING_FILLER_RE.sub("", text).strip()
     text = _POLITE_PREFIX_RE.sub("", text).strip()
@@ -519,21 +519,41 @@ class IntentRouter:
             "what's playing",
             "whats playing",
             "what is playing",
+            "what's playing right now",
+            "whats playing right now",
+            "what is playing right now",
             "what's currently playing",
             "whats currently playing",
             "what is currently playing",
             "what song is playing",
+            "what song is currently playing",
             "what song is this",
             "what track is playing",
             "what track is this",
             "what music is playing",
             "what audio is playing",
+            "what artist is this",
+            "who sings this",
+            "who sings this song",
+            "who's singing this",
+            "who is singing this",
+            "who performs this",
+            "who sang this",
+            "who's the artist",
+            "who is the artist",
+            "tell me what's playing",
+            "tell me whats playing",
             "now playing",
             "current song",
             "current track",
             "currently playing",
             "what am i listening to",
-        }:
+        } or re.fullmatch(
+            r"(?:what(?:'s|s|\s+is)\s+(?:currently\s+)?playing(?:\s+right\s+now)?|"
+            r"who(?:'s|s|\s+is)?\s+(?:singing|playing|performing)(?:\s+this(?:\s+(?:song|track))?)?|"
+            r"who\s+(?:sings|sang)\s+(?:this(?:\s+(?:song|track))?|it))",
+            lowered,
+        ):
             return RouteResult(
                 route=RouteType.REFLEX,
                 intent="media.now_playing",

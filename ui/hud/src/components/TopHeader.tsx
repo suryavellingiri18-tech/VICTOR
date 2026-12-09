@@ -1,8 +1,10 @@
 import { memo, useState } from "react";
+import { BridgeConnectionMode } from "../hooks/useVictorBridge";
 import { HudPreset } from "../types/events";
 
 interface TopHeaderProps {
   connected: boolean;
+  connectionMode?: BridgeConnectionMode;
   preset: HudPreset;
   onChangePreset: (preset: HudPreset) => void;
   archiveOpen: boolean;
@@ -21,6 +23,7 @@ const PRESET_OPTIONS: ReadonlyArray<{ id: HudPreset; label: string; title: strin
 
 export const TopHeader = memo(function TopHeader({
   connected,
+  connectionMode,
   preset,
   onChangePreset,
   archiveOpen,
@@ -30,6 +33,16 @@ export const TopHeader = memo(function TopHeader({
   onOpenPalette,
 }: TopHeaderProps) {
   const [logoFallback, setLogoFallback] = useState(false);
+  const resolvedMode: BridgeConnectionMode =
+    connectionMode ?? (isDemoMode ? "demo" : connected ? "ws" : "offline");
+  const statusDotClass =
+    resolvedMode === "demo" ? "demo" : resolvedMode === "ws" ? "online" : "offline";
+  const statusLabel =
+    resolvedMode === "demo"
+      ? "Demo // 616"
+      : resolvedMode === "ws"
+        ? "Online"
+        : "Reconnecting";
 
   return (
     <header className="top-header">
@@ -52,8 +65,8 @@ export const TopHeader = memo(function TopHeader({
         <span className="brand-name">VICTOR</span>
         <span className="header-divider" aria-hidden="true" />
         <span className="status-pill">
-          <span className={`status-dot ${isDemoMode ? "demo" : connected ? "online" : "offline"}`} />
-          <span>{isDemoMode ? "Demo // 616" : connected ? "Online" : "Reconnecting"}</span>
+          <span className={`status-dot ${statusDotClass}`} />
+          <span>{statusLabel}</span>
         </span>
       </div>
 
@@ -73,15 +86,15 @@ export const TopHeader = memo(function TopHeader({
           ))}
         </div>
 
-        {onToggleDemoMode && (
+        {isDemoMode && onToggleDemoMode && (
           <button
             type="button"
-            className={`icon-pill specular-rim ${isDemoMode ? "active demo-active" : ""}`}
+            className="icon-pill specular-rim active demo-active"
             onClick={onToggleDemoMode}
-            title={isDemoMode ? "Exit zero-install Demo Mode" : "Try zero-install Demo Mode"}
-            aria-pressed={isDemoMode}
+            title="Exit zero-install Demo Mode"
+            aria-pressed="true"
           >
-            {isDemoMode ? "Exit Demo" : "Demo"}
+            Exit Demo
           </button>
         )}
 

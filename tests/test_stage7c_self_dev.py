@@ -60,7 +60,7 @@ def _init_temp_git_repo(repo_root: Path) -> None:
 
 class Stage7CSelfDevTests(unittest.TestCase):
     def test_phase_metadata_and_policy_floor(self) -> None:
-        self.assertIn("7C", __phase__)
+        self.assertTrue(__phase__.startswith(("7C", "8")))
         for tname in ("self_dev_status", "self_dev_prepare_branch", "self_dev_apply_patch", "self_dev_run_tests"):
             self.assertIn(tname, ALLOWLISTED_TOOL_NAMES)
 

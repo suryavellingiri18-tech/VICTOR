@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArchiveDrawer, ArchiveStrip, ArchiveTab } from "./components/ArchiveStrip";
-import { AudioWaveform } from "./components/AudioWaveform";
 import { ClickSpark, ClickSparkHandle } from "./components/ClickSpark";
 import { CommandCapsule } from "./components/CommandCapsule";
+import { CommandPalette } from "./components/CommandPalette";
 import { DualClock } from "./components/DualClock";
 import { GestureWindow } from "./components/GestureWindow";
+import { HudBarcodeBadge } from "./components/HudBarcodeBadge";
 import { DockSection, LeftDock } from "./components/LeftDock";
 import { MediaTile } from "./components/MediaTile";
 import { NotificationsTile } from "./components/NotificationsTile";
@@ -17,6 +18,7 @@ import {
   SystemTelemetryTile,
 } from "./components/TelemetryTiles";
 import { TopHeader } from "./components/TopHeader";
+import { VoiceWaveform, WaveformMode } from "./components/VoiceWaveform";
 import { WeatherTile } from "./components/WeatherTile";
 import { WorldMapBackdrop } from "./components/WorldMapBackdrop";
 import { useVictorBridge } from "./hooks/useVictorBridge";
@@ -28,6 +30,7 @@ const LEGACY_THEME_KEY = "victor.hud.theme";
 const LEGACY_LAYOUT_KEY = "victor.hud.layout_mode";
 const BACKDROP_STORAGE_KEY = "victor.hud.backdrop";
 const UI_SOUND_STORAGE_KEY = "victor.hud.ui_sound";
+const WAVEFORM_STORAGE_KEY = "victor.hud.waveform_mode";
 
 function loadInitialPreset(): HudPreset {
   try {
@@ -73,6 +76,17 @@ export function App() {
   );
   const [archiveTab, setArchiveTab] = useState<ArchiveTab | null>(null);
   const [radialOpen, setRadialOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [promptFocused, setPromptFocused] = useState(false);
+  const [waveformModeOverride, setWaveformModeOverride] = useState<WaveformMode | null>(() => {
+    try {
+      const saved = window.localStorage.getItem(WAVEFORM_STORAGE_KEY);
+      if (saved === "matrix" || saved === "needle") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
   const [visionRequested, setVisionRequested] = useState(false);
   const [orbImpulseSeq, setOrbImpulseSeq] = useState(0);
   const [uiSoundEnabled, setUiSoundEnabled] = useState<boolean>(() => {
@@ -150,7 +164,7 @@ export function App() {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        commandInputRef.current?.focus();
+        setPaletteOpen((v) => !v);
         return;
       }
 
@@ -161,6 +175,10 @@ export function App() {
       }
 
       if (e.key !== "Escape") return;
+      if (paletteOpen) {
+        setPaletteOpen(false);
+        return;
+      }
       if (radialOpen) {
         setRadialOpen(false);
         return;
@@ -185,7 +203,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [radialOpen, responseOpen, archiveTab, bridge]);
+  }, [paletteOpen, radialOpen, responseOpen, archiveTab, bridge]);
 
   useEffect(() => {
     if (!bridge.connected) {
@@ -199,14 +217,32 @@ export function App() {
 
   const isMuted = bridge.telemetry.volume_pct === 0;
 
-  const toggleThemePair = () => {
+  const effectiveWaveformMode: WaveformMode =
+    waveformModeOverride ?? (isCompactPreset || paletteOpen ? "needle" : "matrix");
+
+  const handleToggleWaveformMode = useCallback(() => {
+    setWaveformModeOverride((prev) => {
+      const baseline: WaveformMode =
+        hudPreset === "stealth" || hudPreset === "minimal" ? "needle" : "matrix";
+      const current = prev ?? baseline;
+      const next: WaveformMode = current === "matrix" ? "needle" : "matrix";
+      try {
+        window.localStorage.setItem(WAVEFORM_STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, [hudPreset]);
+
+  const toggleThemePair = useCallback(() => {
     setHudPreset((prev) => {
       if (prev === "stealth") return "minimal";
       if (prev === "minimal") return "stealth";
       if (prev === "focus") return "studio";
       return "focus";
     });
-  };
+  }, []);
 
   const cycleBackdropMode = () => {
     setBackdropMode((prev) => {
@@ -220,12 +256,15 @@ export function App() {
     });
   };
 
-  const triggerSfx = (kind: FeltSfxKind = "tap") => {
-    if (!uiSoundEnabled) return;
-    // Echo-guard safe: stay completely silent while microphone is listening or TTS is speaking
-    if (bridge.assistantState === "LISTENING" || bridge.assistantState === "SPEAKING") return;
-    playFeltSfx(kind);
-  };
+  const triggerSfx = useCallback(
+    (kind: FeltSfxKind = "tap") => {
+      if (!uiSoundEnabled) return;
+      // Echo-guard safe: stay completely silent while microphone is listening or TTS is speaking
+      if (bridge.assistantState === "LISTENING" || bridge.assistantState === "SPEAKING") return;
+      playFeltSfx(kind);
+    },
+    [uiSoundEnabled, bridge.assistantState],
+  );
 
   const toggleUiSound = () => {
     setUiSoundEnabled((prev) => {
@@ -242,19 +281,63 @@ export function App() {
     });
   };
 
-  const handleChangePreset = (nextPreset: HudPreset) => {
-    triggerSfx("tap");
-    setHudPreset(nextPreset);
-  };
+  const handleChangePreset = useCallback(
+    (nextPreset: HudPreset) => {
+      triggerSfx("tap");
+      setHudPreset(nextPreset);
+    },
+    [triggerSfx],
+  );
 
   const handleToggleMute = () => {
     bridge.sendSetMute(!isMuted);
   };
 
-  const handleStopTts = () => {
+  const handleStopTts = useCallback(() => {
     setOrbImpulseSeq((s) => s + 1);
     bridge.sendStopTts();
-  };
+  }, [bridge.sendStopTts]);
+
+  const handleToggleVoiceOutput = useCallback(
+    () => bridge.sendSetVoiceOutput(!bridge.voiceOutputEnabled),
+    [bridge.sendSetVoiceOutput, bridge.voiceOutputEnabled],
+  );
+
+  const handleCloseResponse = useCallback(() => setResponseOpen(false), []);
+  const handleFocusChange = useCallback((focused: boolean) => setPromptFocused(focused), []);
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
+  const handleEnableDemo = useCallback(() => bridge.setDemoMode(true), [bridge.setDemoMode]);
+
+  const handleSubmitAsk = useCallback(
+    (text: string, anchorRect?: DOMRect) => {
+      const sent = bridge.sendAsk(text);
+      if (anchorRect) {
+        sparkRef.current?.spark(
+          anchorRect.left + anchorRect.width / 2,
+          anchorRect.top + anchorRect.height / 2,
+          true,
+        );
+      }
+      setResponseOpen(true);
+      return sent;
+    },
+    [bridge.sendAsk],
+  );
+
+  const handlePaletteRunPrompt = useCallback(
+    (promptText: string) => {
+      const sent = bridge.sendAsk(promptText);
+      setResponseOpen(true);
+      if (sent) triggerSfx("submit");
+    },
+    [bridge.sendAsk, triggerSfx],
+  );
+
+  const handleOpenArchiveTab = useCallback((tab: ArchiveTab) => {
+    setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
+    setArchiveTab(tab);
+  }, []);
 
   const handleToggleVision = (nextEnabled?: boolean) => {
     const target = typeof nextEnabled === "boolean" ? nextEnabled : !bridge.visionState.active;
@@ -280,6 +363,8 @@ export function App() {
     } else if (section === "archive") {
       setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
       setArchiveTab((prev) => (prev ? null : "history"));
+    } else if (section === "palette") {
+      setPaletteOpen((v) => !v);
     } else if (section === "settings") {
       cycleBackdropMode();
     }
@@ -296,7 +381,7 @@ export function App() {
     } else if (action === "archive") {
       setHudPreset((p) => (p === "stealth" ? "focus" : p === "minimal" ? "studio" : p));
       setArchiveTab("history");
-    }
+    } else if (action === "palette") setPaletteOpen(true);
     else if (action === "settings") toggleThemePair();
     else if (action === "cycle_backdrop") cycleBackdropMode();
     else if (action === "toggle_sound") toggleUiSound();
@@ -343,12 +428,18 @@ export function App() {
         className={`hud-image-backdrop ${backdropActive ? "is-active" : ""}`}
         aria-hidden="true"
       />
-      <div className="hud-shell" data-hud-preset={hudPreset}>
+      <div
+        className="hud-shell"
+        data-hud-preset={hudPreset}
+        data-prompt-focused={promptFocused ? "true" : "false"}
+        data-demo-mode={bridge.isDemoMode ? "true" : "false"}
+      >
         <WorldMapBackdrop
           theme={theme}
           mode={backdropMode}
           assistantState={orbState}
           lastSignalPulseAt={bridge.lastSignalPulseAt}
+          paused={promptFocused}
         />
 
         <TopHeader
@@ -357,6 +448,9 @@ export function App() {
           onChangePreset={handleChangePreset}
           archiveOpen={archiveTab !== null}
           onToggleArchive={handleToggleArchiveFromHeader}
+          isDemoMode={bridge.isDemoMode}
+          onToggleDemoMode={bridge.toggleDemoMode}
+          onOpenPalette={handleOpenPalette}
         />
 
         <LeftDock
@@ -410,6 +504,10 @@ export function App() {
                   onSfx={() => triggerSfx("tap")}
                 />
               )}
+
+              {!isCompactPreset && !isCompactViewport && (
+                <HudBarcodeBadge theme={theme} isDemoMode={bridge.isDemoMode} />
+              )}
             </div>
 
             {/* CENTER COLUMN: Monumental Dead-Center ParticlesOrb + Command Capsule */}
@@ -420,13 +518,17 @@ export function App() {
                   connected={bridge.connected}
                   theme={theme}
                   impulseSeq={orbImpulseSeq}
+                  throttled={promptFocused}
                   onClickOrb={handleOrbClick}
                 />
-                <AudioWaveform
+                <VoiceWaveform
                   state={bridge.assistantState}
                   connected={bridge.connected}
                   micLevel={bridge.micLevel}
+                  mode={effectiveWaveformMode}
+                  onToggleMode={handleToggleWaveformMode}
                   hidden={drawerActive}
+                  paused={promptFocused}
                 />
               </div>
 
@@ -439,28 +541,21 @@ export function App() {
                 )}
                 <CommandCapsule
                   connected={bridge.connected}
+                  isDemoMode={bridge.isDemoMode}
                   state={bridge.assistantState}
                   theme={theme}
                   turns={bridge.turns}
                   responseOpen={responseOpen}
-                  onCloseResponse={() => setResponseOpen(false)}
-                  onSubmitAsk={(text, anchorRect) => {
-                    const sent = bridge.sendAsk(text);
-                    if (anchorRect) {
-                      sparkRef.current?.spark(
-                        anchorRect.left + anchorRect.width / 2,
-                        anchorRect.top + anchorRect.height / 2,
-                        true,
-                      );
-                    }
-                    setResponseOpen(true);
-                    return sent;
-                  }}
+                  onCloseResponse={handleCloseResponse}
+                  onSubmitAsk={handleSubmitAsk}
+                  onFocusChange={handleFocusChange}
+                  onOpenPalette={handleOpenPalette}
+                  onEnableDemo={handleEnableDemo}
                   onStopTts={handleStopTts}
                   voiceOutputEnabled={bridge.voiceOutputEnabled}
                   onListenOnce={bridge.sendListenOnce}
                   onCancelListen={bridge.sendCancelListen}
-                  onToggleVoiceOutput={() => bridge.sendSetVoiceOutput(!bridge.voiceOutputEnabled)}
+                  onToggleVoiceOutput={handleToggleVoiceOutput}
                   onSfx={triggerSfx}
                   inputRef={commandInputRef}
                   taskFlow={bridge.taskFlow}
@@ -592,6 +687,23 @@ export function App() {
             />
           </footer>
         )}
+
+        <CommandPalette
+          open={paletteOpen}
+          theme={theme}
+          preset={hudPreset}
+          waveformMode={effectiveWaveformMode}
+          isDemoMode={bridge.isDemoMode}
+          onClose={handleClosePalette}
+          onRunPrompt={handlePaletteRunPrompt}
+          onQuickLock={bridge.sendQuickLock}
+          onChangePreset={handleChangePreset}
+          onToggleTheme={toggleThemePair}
+          onToggleWaveformMode={handleToggleWaveformMode}
+          onToggleDemoMode={bridge.toggleDemoMode}
+          onClearMemory={bridge.sendMemoryClear}
+          onOpenArchiveTab={handleOpenArchiveTab}
+        />
       </div>
     </ClickSpark>
   );

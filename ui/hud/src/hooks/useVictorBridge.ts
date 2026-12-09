@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isDemoQueryParamEnabled, VictorMockBridge } from "../demo/mockBridge";
 import {
   AssistantState,
   FeedEntry,
@@ -94,6 +95,9 @@ export interface VictorBridgeHook {
   pendingConfirmation: PendingConfirmationState | null;
   seq: number;
   wsUrl: string;
+  isDemoMode: boolean;
+  setDemoMode: (enabled: boolean) => void;
+  toggleDemoMode: () => void;
   dismissNotice: (id: string) => void;
   clearNotices: () => void;
   dismissTaskFlow: () => void;
@@ -158,6 +162,7 @@ export function useVictorBridge(): VictorBridgeHook {
   const wsUrl = `ws://127.0.0.1:${port}`;
   const tokenRef = useRef<string>(extractAndStripHashToken());
 
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(isDemoQueryParamEnabled);
   const [connected, setConnected] = useState(false);
   const [assistantState, setAssistantState] = useState<AssistantState>("IDLE");
   const [stateReason, setStateReason] = useState("Connecting...");
@@ -183,6 +188,7 @@ export function useVictorBridge(): VictorBridgeHook {
   const [seq, setSeq] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const mockBridgeRef = useRef<VictorMockBridge | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const taskClearTimerRef = useRef<number | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
@@ -238,7 +244,7 @@ export function useVictorBridge(): VictorBridgeHook {
       const reasonStr = typeof p.reason === "string" ? p.reason : "";
       setAssistantState(nextState);
       setStateReason(reasonStr);
-      if (nextState !== "LISTENING") {
+      if (nextState === "IDLE" || nextState === "ERROR") {
         setMicLevel(0);
       }
       if (!fromSnapshot) {
@@ -714,6 +720,35 @@ export function useVictorBridge(): VictorBridgeHook {
   useEffect(() => {
     unmountedRef.current = false;
 
+    if (isDemoMode) {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // Ignore close error
+        }
+        wsRef.current = null;
+      }
+      const mock = new VictorMockBridge((ev) => {
+        if (!unmountedRef.current) {
+          applyEvent(ev, false);
+        }
+      });
+      mockBridgeRef.current = mock;
+      mock.start();
+      setConnected(true);
+      setStateReason("Demo Bridge (?demo=1)");
+      return () => {
+        unmountedRef.current = true;
+        mock.stop();
+        mockBridgeRef.current = null;
+      };
+    }
+
     const connect = () => {
       if (unmountedRef.current) return;
       const ws = new WebSocket(wsUrl);
@@ -785,16 +820,30 @@ export function useVictorBridge(): VictorBridgeHook {
         }
       }
     };
-  }, [applyEvent, wsUrl]);
+  }, [applyEvent, isDemoMode, wsUrl]);
 
-  const sendPayload = useCallback((payload: Record<string, unknown>): boolean => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      return false;
-    }
-    ws.send(JSON.stringify(payload));
-    return true;
+  const setDemoMode = useCallback((enabled: boolean) => {
+    setIsDemoMode(Boolean(enabled));
   }, []);
+
+  const toggleDemoMode = useCallback(() => {
+    setIsDemoMode((prev) => !prev);
+  }, []);
+
+  const sendPayload = useCallback(
+    (payload: Record<string, unknown>): boolean => {
+      if (isDemoMode && mockBridgeRef.current) {
+        return mockBridgeRef.current.handleCommand(payload);
+      }
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      ws.send(JSON.stringify(payload));
+      return true;
+    },
+    [isDemoMode],
+  );
 
   const dismissNotice = useCallback((id: string) => {
     setNotices((prev) => prev.filter((n) => n.id !== id));
@@ -994,6 +1043,9 @@ export function useVictorBridge(): VictorBridgeHook {
     pendingConfirmation,
     seq,
     wsUrl,
+    isDemoMode,
+    setDemoMode,
+    toggleDemoMode,
     dismissNotice,
     clearNotices,
     dismissTaskFlow,

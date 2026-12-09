@@ -1,4 +1,4 @@
-import { PointerEvent, useEffect, useRef, useState } from "react";
+import { memo, PointerEvent, useEffect, useRef, useState } from "react";
 import { OrbVisualState, ThemeMode } from "../types/events";
 
 interface OrbProps {
@@ -14,6 +14,7 @@ interface OrbProps {
   highlight?: number;
   clickPulse?: boolean;
   intro?: boolean;
+  throttled?: boolean;
   onClickOrb?: () => void;
 }
 
@@ -226,7 +227,7 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
-export function Orb({
+export const Orb = memo(function Orb({
   state,
   connected,
   theme,
@@ -239,6 +240,7 @@ export function Orb({
   highlight = 1.2,
   clickPulse = true,
   intro = true,
+  throttled = false,
   onClickOrb,
 }: OrbProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -268,6 +270,7 @@ export function Orb({
     followCursor,
     highlight,
     intro,
+    throttled,
   });
   liveRef.current = {
     state,
@@ -281,6 +284,7 @@ export function Orb({
     followCursor,
     highlight,
     intro,
+    throttled,
   };
 
   useEffect(() => {
@@ -400,6 +404,8 @@ export function Orb({
     ro?.observe(canvas);
 
     let rafId = 0;
+    let throttleTimer = 0;
+    let disposed = false;
     let lastTs = performance.now();
     const introStartTs = lastTs;
     let curTime = 0;
@@ -550,13 +556,26 @@ export function Orb({
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      if (!cur.reducedMotion && !document.hidden) {
-        rafId = window.requestAnimationFrame(render);
+      if (!cur.reducedMotion && !document.hidden && !disposed) {
+        if (cur.throttled) {
+          throttleTimer = window.setTimeout(() => {
+            throttleTimer = 0;
+            if (!disposed && !liveRef.current.reducedMotion && !document.hidden) {
+              rafId = window.requestAnimationFrame(render);
+            }
+          }, 160);
+        } else {
+          rafId = window.requestAnimationFrame(render);
+        }
       }
     };
 
     const onVisibility = () => {
       window.cancelAnimationFrame(rafId);
+      if (throttleTimer) {
+        window.clearTimeout(throttleTimer);
+        throttleTimer = 0;
+      }
       if (!liveRef.current.reducedMotion && !document.hidden) {
         lastTs = performance.now();
         rafId = window.requestAnimationFrame(render);
@@ -576,7 +595,12 @@ export function Orb({
 
     // Do NOT call WEBGL_lose_context.loseContext() here so React StrictMode remount re-acquires WebGL2 cleanly
     return () => {
+      disposed = true;
       window.cancelAnimationFrame(rafId);
+      if (throttleTimer) {
+        window.clearTimeout(throttleTimer);
+        throttleTimer = 0;
+      }
       window.removeEventListener("resize", resize);
       document.removeEventListener("visibilitychange", onVisibility);
       ro?.disconnect();
@@ -635,4 +659,4 @@ export function Orb({
       )}
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { BackdropMode, OrbVisualState, ThemeMode } from "../types/events";
 
 interface WorldMapBackdropProps {
@@ -6,13 +6,15 @@ interface WorldMapBackdropProps {
   mode: BackdropMode;
   assistantState: OrbVisualState;
   lastSignalPulseAt: number | null;
+  paused?: boolean;
 }
 
-export function WorldMapBackdrop({
+export const WorldMapBackdrop = memo(function WorldMapBackdrop({
   theme,
   mode,
   assistantState,
   lastSignalPulseAt,
+  paused = false,
 }: WorldMapBackdropProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -20,8 +22,9 @@ export function WorldMapBackdrop({
   const pulseStartRef = useRef<number | null>(null);
   const lastSeenPulsePropRef = useRef<number | null>(null);
   const warpRef = useRef<number>(0);
-  const stateRef = useRef({ theme, mode, assistantState });
-  stateRef.current = { theme, mode, assistantState };
+  const resumeRef = useRef<(() => void) | null>(null);
+  const stateRef = useRef({ theme, mode, assistantState, paused });
+  stateRef.current = { theme, mode, assistantState, paused };
 
   useEffect(() => {
     const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -267,7 +270,7 @@ export function WorldMapBackdrop({
         }
       }
 
-      if (!reducedMotion && !document.hidden) {
+      if (!reducedMotion && !document.hidden && !stateRef.current.paused) {
         rafId = window.requestAnimationFrame(drawBackdrop);
       } else {
         rafId = 0;
@@ -281,7 +284,14 @@ export function WorldMapBackdrop({
     };
 
     const onVisibility = () => {
-      if (!document.hidden && !reducedMotion && rafId === 0) {
+      if (!document.hidden && !reducedMotion && !stateRef.current.paused && rafId === 0) {
+        lastTs = performance.now();
+        drawBackdrop(lastTs);
+      }
+    };
+
+    resumeRef.current = () => {
+      if (!stateRef.current.paused && !document.hidden && !reducedMotion && rafId === 0) {
         lastTs = performance.now();
         drawBackdrop(lastTs);
       }
@@ -291,15 +301,22 @@ export function WorldMapBackdrop({
     document.addEventListener("visibilitychange", onVisibility);
     drawBackdrop(performance.now());
     return () => {
+      resumeRef.current = null;
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibility);
       window.cancelAnimationFrame(rafId);
     };
   }, [theme, mode, assistantState, lastSignalPulseAt, reducedMotion]);
 
+  useEffect(() => {
+    if (!paused) {
+      resumeRef.current?.();
+    }
+  }, [paused]);
+
   return (
     <div className="world-map-backdrop" aria-hidden="true">
       <canvas ref={canvasRef} className="world-map-canvas" />
     </div>
   );
-}
+});

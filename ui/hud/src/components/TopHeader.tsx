@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { HudPreset } from "../types/events";
 
 interface TopHeaderProps {
@@ -7,6 +7,9 @@ interface TopHeaderProps {
   onChangePreset: (preset: HudPreset) => void;
   archiveOpen: boolean;
   onToggleArchive: () => void;
+  isDemoMode?: boolean;
+  onToggleDemoMode?: () => void;
+  onOpenPalette?: () => void;
 }
 
 const PRESET_OPTIONS: ReadonlyArray<{ id: HudPreset; label: string; title: string }> = [
@@ -16,12 +19,15 @@ const PRESET_OPTIONS: ReadonlyArray<{ id: HudPreset; label: string; title: strin
   { id: "studio", label: "Studio", title: "Studio: Porcelain + Standard bento" },
 ];
 
-export function TopHeader({
+export const TopHeader = memo(function TopHeader({
   connected,
   preset,
   onChangePreset,
   archiveOpen,
   onToggleArchive,
+  isDemoMode = false,
+  onToggleDemoMode,
+  onOpenPalette,
 }: TopHeaderProps) {
   const [logoFallback, setLogoFallback] = useState(false);
 
@@ -46,8 +52,8 @@ export function TopHeader({
         <span className="brand-name">VICTOR</span>
         <span className="header-divider" aria-hidden="true" />
         <span className="status-pill">
-          <span className={`status-dot ${connected ? "online" : "offline"}`} />
-          <span>{connected ? "Online" : "Reconnecting"}</span>
+          <span className={`status-dot ${isDemoMode ? "demo" : connected ? "online" : "offline"}`} />
+          <span>{isDemoMode ? "Demo // 616" : connected ? "Online" : "Reconnecting"}</span>
         </span>
       </div>
 
@@ -67,6 +73,30 @@ export function TopHeader({
           ))}
         </div>
 
+        {onToggleDemoMode && (
+          <button
+            type="button"
+            className={`icon-pill specular-rim ${isDemoMode ? "active demo-active" : ""}`}
+            onClick={onToggleDemoMode}
+            title={isDemoMode ? "Exit zero-install Demo Mode" : "Try zero-install Demo Mode"}
+            aria-pressed={isDemoMode}
+          >
+            {isDemoMode ? "Exit Demo" : "Demo"}
+          </button>
+        )}
+
+        {onOpenPalette && (
+          <button
+            type="button"
+            className="icon-pill specular-rim"
+            onClick={onOpenPalette}
+            title="Open Command Palette (Ctrl+K)"
+            aria-label="Open Command Palette"
+          >
+            Ctrl+K
+          </button>
+        )}
+
         <button
           type="button"
           className={`icon-btn specular-rim ${archiveOpen ? "active" : ""}`}
@@ -85,4 +115,4 @@ export function TopHeader({
       </div>
     </header>
   );
-}
+});

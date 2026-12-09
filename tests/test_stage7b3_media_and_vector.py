@@ -40,7 +40,7 @@ from core.reflex.window_control import MockWindowBackend, WindowControlHandler
 
 class Stage7B3MediaAndVectorTests(unittest.TestCase):
     def test_phase_metadata_updated_to_7b3(self) -> None:
-        self.assertTrue(__phase__.startswith("7"))
+        self.assertTrue(__phase__.startswith(("7", "8")))
 
     def test_dot_victor_credentials_hard_blocked_even_with_policy_config_override(self) -> None:
         home_dir = Path.home()

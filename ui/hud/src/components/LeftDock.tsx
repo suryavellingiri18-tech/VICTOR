@@ -1,8 +1,16 @@
-import { MouseEvent, useEffect, useRef, useState } from "react";
+import { memo, MouseEvent, useEffect, useRef, useState } from "react";
 import { BackdropMode, ThemeMode } from "../types/events";
 import { VictorGlass } from "./VictorGlass";
 
-export type DockSection = "home" | "search" | "media" | "vision" | "system" | "archive" | "settings";
+export type DockSection =
+  | "home"
+  | "search"
+  | "media"
+  | "vision"
+  | "system"
+  | "archive"
+  | "palette"
+  | "settings";
 
 interface LeftDockProps {
   active: DockSection;
@@ -98,6 +106,18 @@ const ITEMS: Array<{
     ),
   },
   {
+    id: "palette",
+    label: "Commands (Ctrl+K)",
+    contextLabel: "Open Command Palette",
+    contextAction: "palette",
+    icon: (
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <rect x="3" y="5" width="18" height="14" rx="2" />
+        <path d="M7.5 10.5l2.5 2-2.5 2M12.5 14.5h4" />
+      </svg>
+    ),
+  },
+  {
     id: "settings",
     label: "Settings",
     contextLabel: "Switch Obsidian / Porcelain",
@@ -111,7 +131,7 @@ const ITEMS: Array<{
   },
 ];
 
-export function LeftDock({
+export const LeftDock = memo(function LeftDock({
   active,
   theme,
   backdropMode,
@@ -359,4 +379,4 @@ export function LeftDock({
       )}
     </div>
   );
-}
+});

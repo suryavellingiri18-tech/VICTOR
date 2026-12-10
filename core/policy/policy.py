@@ -53,6 +53,7 @@ DEFAULT_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "media_control",
         "file_read",
         "file_list",
+        "search_local_docs",
         "inspect_path",
         "media_inspect",
         "self_dev_status",
@@ -453,6 +454,10 @@ class PolicyEngine:
         if name == "open_app":
             raw_app = str(clean_args.get("app", "")).strip()
             canonical = _canonical_app_name(raw_app)
+            allowed_list = ", ".join(
+                sorted(self.profile.safe_apps | self.profile.confirm_apps)
+                or sorted(set(_APP_ALIASES.values()))
+            )
             if canonical is None:
                 return PolicyDecision(
                     allowed=False,
@@ -460,7 +465,10 @@ class PolicyEngine:
                     decision="denied",
                     action="tool:open_app",
                     target_key=f"app:{raw_app.lower()}",
-                    reason=f"Application '{raw_app or '<empty>'}' is not allowlisted.",
+                    reason=(
+                        f"Application '{raw_app or '<empty>'}' is not allowlisted. "
+                        f"Allowed apps: {allowed_list}."
+                    ),
                 )
             if canonical in self.profile.confirm_apps:
                 return PolicyDecision(
@@ -489,7 +497,10 @@ class PolicyEngine:
                 decision="denied",
                 action="tool:open_app",
                 target_key=f"app:{canonical}",
-                reason=f"Application '{canonical}' is not enabled in the current policy profile.",
+                reason=(
+                    f"Application '{canonical}' is not enabled in the current policy profile. "
+                    f"Allowed apps: {allowed_list}."
+                ),
             )
 
         # 3. File / folder path inspection or mutation

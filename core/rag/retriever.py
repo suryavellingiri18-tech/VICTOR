@@ -66,6 +66,35 @@ class LocalRAGRetriever:
         self.db_path = indexer.db_path if indexer is not None else Path(db_path)
         self.policy_engine = policy_engine or (indexer.policy_engine if indexer is not None else PolicyEngine())
 
+    def count_documents(self) -> int:
+        """Return total indexed documents in victor_rag.db without mutating the DB."""
+        if self._indexer is not None:
+            try:
+                return int(self._indexer.get_stats().get("documents", 0))
+            except Exception:
+                return 0
+        if not self.db_path.is_file():
+            return 0
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                f"file:{self.db_path.resolve().as_posix()}?mode=ro",
+                uri=True,
+                timeout=5.0,
+            )
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            row = conn.execute("SELECT COUNT(*) FROM documents;").fetchone()
+            return int(row[0]) if row else 0
+        except sqlite3.Error:
+            return 0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def has_documents(self) -> bool:
+        """Return True when at least one document is indexed."""
+        return self.count_documents() > 0
+
     def search(self, query: str, *, top_k: int = 5) -> list[dict[str, Any]]:
         """Return ranked FTS5 matches strictly inside PolicyEngine-allowed paths."""
         terms = _build_fts_terms(query)

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Any, Sequence
 
 from core.policy import PolicyEngine
@@ -133,16 +134,60 @@ class LocalRAGIndexer:
                 "documents": int(row[0]) if row else 0,
             }
 
+    def _flush_batch(
+        self,
+        batch: list[tuple[str, str, int, int, str, str, str]],
+    ) -> int:
+        if not batch:
+            return 0
+        written = 0
+        with self._lock:
+            conn = self._require_conn()
+            for canon_str, title, mtime_ns, size_bytes, content_hash, now_iso, text in batch:
+                conn.execute(
+                    """
+                    INSERT INTO documents(path, title, mtime_ns, size_bytes, content_hash, indexed_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET
+                        title = excluded.title,
+                        mtime_ns = excluded.mtime_ns,
+                        size_bytes = excluded.size_bytes,
+                        content_hash = excluded.content_hash,
+                        indexed_at = excluded.indexed_at;
+                    """,
+                    (canon_str, title, mtime_ns, size_bytes, content_hash, now_iso),
+                )
+                conn.execute("DELETE FROM docs_fts WHERE path = ?;", (canon_str,))
+                conn.execute(
+                    "INSERT INTO docs_fts(path, title, content) VALUES (?, ?, ?);",
+                    (canon_str, title, text),
+                )
+                written += 1
+            conn.commit()
+        batch.clear()
+        return written
+
     def index_directories(
         self,
         directories: Sequence[str | Path] | None = None,
+        *,
+        max_files: int | None = None,
+        max_seconds: float | None = None,
+        batch_size: int = 200,
     ) -> dict[str, int]:
-        """Incrementally index readable text/code files inside PolicyProfile.allowed_dirs."""
+        """Incrementally index readable text/code files in batches, releasing lock between commits."""
         roots = (
             tuple(Path(d) for d in directories)
             if directories is not None
             else self.policy_engine.profile.allowed_dirs
         )
+        effective_batch = max(1, int(batch_size))
+        deadline_mono = (
+            time.monotonic() + max(0.05, float(max_seconds))
+            if max_seconds is not None
+            else None
+        )
+        file_cap = max(1, int(max_files)) if max_files is not None else None
         stats = {
             "indexed": 0,
             "skipped_unchanged": 0,
@@ -153,6 +198,9 @@ class LocalRAGIndexer:
 
         scanned_roots: list[Path] = []
         seen_paths: set[str] = set()
+        pending_batch: list[tuple[str, str, int, int, str, str, str]] = []
+        completed_full_scan = True
+        examined_candidates = 0
 
         with self._lock:
             conn = self._require_conn()
@@ -161,115 +209,135 @@ class LocalRAGIndexer:
                 for r in conn.execute("SELECT path, mtime_ns, size_bytes FROM documents;").fetchall()
             }
 
-            for raw_root in roots:
-                ok_root, resolved_root, _err = self.policy_engine.evaluate_path(str(raw_root))
-                if not ok_root or resolved_root is None or not resolved_root.is_dir() or resolved_root.is_symlink():
-                    stats["skipped_policy"] += 1
-                    continue
-                scanned_roots.append(resolved_root)
+        for raw_root in roots:
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                completed_full_scan = False
+                break
+            if file_cap is not None and examined_candidates >= file_cap:
+                completed_full_scan = False
+                break
 
-                for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-                    # Prune dev-noise folders and symlinks early
-                    kept_dirs: list[str] = []
-                    for dname in dirnames:
-                        if dname.lower() in SKIP_DIR_NAMES:
-                            continue
-                        dpath = Path(dirpath) / dname
-                        if dpath.is_symlink():
-                            continue
-                        ok_d, _res_d, _derr = self.policy_engine.evaluate_path(str(dpath))
-                        if ok_d:
-                            kept_dirs.append(dname)
-                    dirnames[:] = kept_dirs
+            ok_root, resolved_root, _err = self.policy_engine.evaluate_path(str(raw_root))
+            if not ok_root or resolved_root is None or not resolved_root.is_dir() or resolved_root.is_symlink():
+                stats["skipped_policy"] += 1
+                continue
+            scanned_roots.append(resolved_root)
 
-                    for fname in filenames:
-                        fpath = Path(dirpath) / fname
-                        if fpath.is_symlink():
+            for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+                if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                    completed_full_scan = False
+                    break
+                if file_cap is not None and examined_candidates >= file_cap:
+                    completed_full_scan = False
+                    break
+
+                # Prune dev-noise folders and symlinks early
+                kept_dirs: list[str] = []
+                for dname in dirnames:
+                    if dname.lower() in SKIP_DIR_NAMES:
+                        continue
+                    dpath = Path(dirpath) / dname
+                    if dpath.is_symlink():
+                        continue
+                    ok_d, _res_d, _derr = self.policy_engine.evaluate_path(str(dpath))
+                    if ok_d:
+                        kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+
+                for fname in filenames:
+                    if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                        completed_full_scan = False
+                        break
+                    if file_cap is not None and examined_candidates >= file_cap:
+                        completed_full_scan = False
+                        break
+                    examined_candidates += 1
+
+                    fpath = Path(dirpath) / fname
+                    if fpath.is_symlink():
+                        stats["skipped_policy"] += 1
+                        continue
+                    if is_credential_filename(fname):
+                        stats["skipped_policy"] += 1
+                        continue
+                    if fpath.suffix.lower() not in INDEXED_TEXT_EXTENSIONS:
+                        stats["skipped_other"] += 1
+                        continue
+
+                    ok_f, resolved_f, _ferr = self.policy_engine.evaluate_path(str(fpath))
+                    if not ok_f or resolved_f is None:
+                        stats["skipped_policy"] += 1
+                        continue
+
+                    try:
+                        # Re-check canonical target with strict=True right before reading (TOCTOU guard)
+                        canon_real = resolved_f.resolve(strict=True)
+                        ok_real, _, _ = self.policy_engine.evaluate_path(str(canon_real))
+                        if not ok_real or not canon_real.is_file() or is_credential_filename(canon_real.name):
                             stats["skipped_policy"] += 1
                             continue
-                        if is_credential_filename(fname):
-                            stats["skipped_policy"] += 1
-                            continue
-                        if fpath.suffix.lower() not in INDEXED_TEXT_EXTENSIONS:
-                            stats["skipped_other"] += 1
-                            continue
+                        st = canon_real.stat()
+                    except OSError:
+                        stats["skipped_other"] += 1
+                        continue
 
-                        ok_f, resolved_f, _ferr = self.policy_engine.evaluate_path(str(fpath))
-                        if not ok_f or resolved_f is None:
-                            stats["skipped_policy"] += 1
-                            continue
+                    if st.st_size > self.max_file_bytes:
+                        stats["skipped_other"] += 1
+                        continue
 
-                        try:
-                            # Re-check canonical target with strict=True right before reading (TOCTOU guard)
-                            canon_real = resolved_f.resolve(strict=True)
-                            ok_real, _, _ = self.policy_engine.evaluate_path(str(canon_real))
-                            if not ok_real or not canon_real.is_file() or is_credential_filename(canon_real.name):
-                                stats["skipped_policy"] += 1
-                                continue
-                            st = canon_real.stat()
-                        except OSError:
-                            stats["skipped_other"] += 1
-                            continue
+                    canon_str = str(canon_real)
+                    seen_paths.add(canon_str)
+                    prev_meta = existing_rows.get(canon_str)
+                    if prev_meta is not None and prev_meta == (st.st_mtime_ns, st.st_size):
+                        stats["skipped_unchanged"] += 1
+                        continue
 
-                        if st.st_size > self.max_file_bytes:
-                            stats["skipped_other"] += 1
-                            continue
+                    try:
+                        raw_bytes = canon_real.read_bytes()
+                    except OSError:
+                        stats["skipped_other"] += 1
+                        continue
 
-                        canon_str = str(canon_real)
-                        seen_paths.add(canon_str)
-                        prev_meta = existing_rows.get(canon_str)
-                        if prev_meta is not None and prev_meta == (st.st_mtime_ns, st.st_size):
-                            stats["skipped_unchanged"] += 1
-                            continue
+                    if len(raw_bytes) > self.max_file_bytes or b"\x00" in raw_bytes:
+                        stats["skipped_other"] += 1
+                        continue
+                    try:
+                        text = raw_bytes.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        stats["skipped_other"] += 1
+                        continue
 
-                        try:
-                            raw_bytes = canon_real.read_bytes()
-                        except OSError:
-                            stats["skipped_other"] += 1
-                            continue
+                    content_hash = hashlib.sha256(raw_bytes).hexdigest()
+                    now_iso = _utc_now_iso()
+                    title = canon_real.name
+                    pending_batch.append(
+                        (canon_str, title, st.st_mtime_ns, st.st_size, content_hash, now_iso, text)
+                    )
+                    if len(pending_batch) >= effective_batch:
+                        stats["indexed"] += self._flush_batch(pending_batch)
 
-                        if len(raw_bytes) > self.max_file_bytes or b"\x00" in raw_bytes:
-                            stats["skipped_other"] += 1
-                            continue
-                        try:
-                            text = raw_bytes.decode("utf-8-sig")
-                        except UnicodeDecodeError:
-                            stats["skipped_other"] += 1
-                            continue
+            if not completed_full_scan:
+                break
 
-                        content_hash = hashlib.sha256(raw_bytes).hexdigest()
-                        now_iso = _utc_now_iso()
-                        title = canon_real.name
+        if pending_batch:
+            stats["indexed"] += self._flush_batch(pending_batch)
 
-                        conn.execute(
-                            """
-                            INSERT INTO documents(path, title, mtime_ns, size_bytes, content_hash, indexed_at)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(path) DO UPDATE SET
-                                title = excluded.title,
-                                mtime_ns = excluded.mtime_ns,
-                                size_bytes = excluded.size_bytes,
-                                content_hash = excluded.content_hash,
-                                indexed_at = excluded.indexed_at;
-                            """,
-                            (canon_str, title, st.st_mtime_ns, st.st_size, content_hash, now_iso),
-                        )
-                        conn.execute("DELETE FROM docs_fts WHERE path = ?;", (canon_str,))
-                        conn.execute(
-                            "INSERT INTO docs_fts(path, title, content) VALUES (?, ?, ?);",
-                            (canon_str, title, text),
-                        )
-                        stats["indexed"] += 1
+        # Prune removed or no-longer-allowed documents only after a complete full scan
+        if completed_full_scan:
+            to_prune = [
+                old_path
+                for old_path in existing_rows.keys()
+                if old_path not in seen_paths
+                and any(_is_subpath(Path(old_path), root_p) for root_p in scanned_roots)
+            ]
+            for start_i in range(0, len(to_prune), effective_batch):
+                chunk = to_prune[start_i : start_i + effective_batch]
+                with self._lock:
+                    conn = self._require_conn()
+                    for old_path in chunk:
+                        conn.execute("DELETE FROM documents WHERE path = ?;", (old_path,))
+                        conn.execute("DELETE FROM docs_fts WHERE path = ?;", (old_path,))
+                        stats["pruned"] += 1
+                    conn.commit()
 
-            # Prune removed or no-longer-allowed documents under scanned roots
-            for old_path in list(existing_rows.keys()):
-                if old_path in seen_paths:
-                    continue
-                old_p = Path(old_path)
-                if any(_is_subpath(old_p, root_p) for root_p in scanned_roots):
-                    conn.execute("DELETE FROM documents WHERE path = ?;", (old_path,))
-                    conn.execute("DELETE FROM docs_fts WHERE path = ?;", (old_path,))
-                    stats["pruned"] += 1
-
-            conn.commit()
         return stats

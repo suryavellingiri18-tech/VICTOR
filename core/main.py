@@ -552,6 +552,29 @@ class _HudBridgeController:
         except Exception as exc:
             self.bus.emit(self._event_type.ERROR, {"source": tool_name, "message": str(exc)})
 
+    def control_vision(self, enabled: bool) -> tuple[bool, str]:
+        """Toggle webcam hand tracking from text/voice reflex intents."""
+        if self._closing:
+            return False, "HUD bridge is shutting down."
+        target = bool(enabled)
+        if target:
+            state = self.vision.set_enabled(True)
+            if state.get("active"):
+                return True, "Hand tracking enabled."
+            err = str(state.get("error") or "Camera unavailable.")
+            return True, f"Could not enable hand tracking: {err}"
+        self.vision.stop(wait=False)
+        return True, "Hand tracking turned off."
+
+    def control_vision_feed(self, show_feed: bool) -> tuple[bool, str]:
+        """Toggle raw camera feed underlay independently from hand tracking."""
+        if self._closing:
+            return False, "HUD bridge is shutting down."
+        target = bool(show_feed)
+        if hasattr(self.vision, "set_show_feed"):
+            self.vision.set_show_feed(target)
+        return True, "Camera feed shown." if target else "Camera feed hidden (2D landmarks only)."
+
     def _run_set_vision_safe(self, enabled: bool, show_feed: bool | None = None) -> None:
         if self._closing:
             return
@@ -1199,6 +1222,9 @@ def run_text_cli(
             )
             active_dispatcher.on_store_confirm = hud_ctrl.execute_confirmed_pending
             active_dispatcher.on_confirm_required = lambda payload: bus.emit(EventType.CONFIRM_REQUIRED, payload)
+            active_dispatcher.on_vision_control = hud_ctrl.control_vision
+            active_dispatcher.on_vision_feed = hud_ctrl.control_vision_feed
+            active_dispatcher.on_vision_status = hud_ctrl.vision.get_state_payload
             hud_ctrl.start()
         bus.emit(EventType.SYSTEM_NOTICE, {"source": "text_cli", "message": "Text mode ready."})
 
@@ -1595,6 +1621,9 @@ def run_hud_cli(
     )
     active_dispatcher.on_store_confirm = hud_ctrl.execute_confirmed_pending
     active_dispatcher.on_confirm_required = lambda payload: bus.emit(EventType.CONFIRM_REQUIRED, payload)
+    active_dispatcher.on_vision_control = hud_ctrl.control_vision
+    active_dispatcher.on_vision_feed = hud_ctrl.control_vision_feed
+    active_dispatcher.on_vision_status = hud_ctrl.vision.get_state_payload
     should_prewarm = (dispatcher is None) if prewarm is None else bool(prewarm)
     prewarm_stop = threading.Event()
 
@@ -2053,6 +2082,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run a read-only diagnostic check (.env, Ollama, Kokoro, sounddevice, memory DB, HUD).",
     )
+    mode_group.add_argument(
+        "--index-rag",
+        action="store_true",
+        help="Build or incrementally refresh the local SQLite FTS5 RAG document index.",
+    )
     wake_group = parser.add_mutually_exclusive_group()
     wake_group.add_argument(
         "--wake",
@@ -2147,6 +2181,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.doctor:
         print(format_doctor_report(run_doctor_check()))
+        return 0
+
+    if args.index_rag:
+        from core.rag import LocalRAGIndexer
+
+        indexer = LocalRAGIndexer()
+        try:
+            stats = indexer.index_directories()
+            totals = indexer.get_stats()
+        finally:
+            indexer.close()
+        print(
+            f"[RAG] Indexed {stats['indexed']} file(s) | "
+            f"unchanged={stats['skipped_unchanged']} | pruned={stats['pruned']} | "
+            f"total={totals['documents']} ({totals['db_path']})"
+        )
         return 0
 
     status_report = get_system_status()

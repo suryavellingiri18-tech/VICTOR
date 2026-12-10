@@ -41,7 +41,7 @@ _VOLUME_SET_RE = re.compile(
     r")\s*(?:%|percent)?$"
 )
 
-_CONFIRM_YES = frozenset({"yes", "y", "confirm", "do it", "go ahead", "proceed"})
+_CONFIRM_YES = frozenset({"yes", "y", "confirm", "do it", "go ahead", "proceed", "yes lock it", "yes do it", "yes please"})
 _CONFIRM_NO = frozenset({"no", "n", "cancel", "stop", "abort", "never mind", "nevermind", "dont", "don't"})
 _ORDINAL_SELECT = {
     "first": 1,
@@ -99,6 +99,12 @@ _ONE_BLOCK_PREV = frozenset(
         "no",
         "some",
         "the",
+        "a",
+        "next",
+        "previous",
+        "prev",
+        "skip",
+        "replay",
         "first",
         "second",
         "third",
@@ -445,14 +451,20 @@ class IntentRouter:
                     normalized_text=normalized,
                     raw_text=raw_text,
                 )
-            return RouteResult(
-                route=RouteType.REFLEX,
-                intent="app.open",
-                args={"app": target_app},
-                confidence=0.90,
-                normalized_text=normalized,
-                raw_text=raw_text,
-            )
+            if not self._looks_like_prose_clause(target_app):
+                return RouteResult(
+                    route=RouteType.REFLEX,
+                    intent="app.open",
+                    args={"app": target_app},
+                    confidence=0.90,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+
+        # 7b. Fail-closed guard for imperative PC/OS commands that missed all supported reflexes
+        unhandled = self._match_unhandled_imperative(lowered, normalized, raw_text)
+        if unhandled is not None:
+            return unhandled
 
         # 8. General conversation fallback (Stage 3 LLM stub)
         return RouteResult(
@@ -464,12 +476,95 @@ class IntentRouter:
             raw_text=raw_text,
         )
 
+    def _match_unhandled_imperative(
+        self, lowered: str, normalized: str, raw_text: str
+    ) -> RouteResult | None:
+        if lowered in {
+            "sleep",
+            "restart",
+            "shutdown",
+            "shut down",
+            "hibernate",
+            "open",
+            "launch",
+            "start",
+            "enable",
+            "disable",
+            "turn",
+            "set",
+            "delete",
+            "send",
+            "move",
+        } or re.fullmatch(
+            r"(?:(?:turn\s+(?:on|off)|toggle|enable|disable)\s+(?:the\s+|my\s+)?(?:wi-?fi|bluetooth|hotspot|airplane\s+mode|dark\s+mode|light\s+mode|night\s+light|dnd|do\s+not\s+disturb|firewall|vpn|location|notifications?)|"
+            r"turn\s+(?:the\s+|my\s+)?(?:wi-?fi|bluetooth|hotspot|airplane\s+mode|dark\s+mode|light\s+mode|night\s+light|firewall|vpn)\s+(?:on|off)|"
+            r"(?:turn\s+(?:up|down)|increase|decrease|raise|lower|set|adjust)\s+(?:the\s+)?(?:screen\s+)?brightness(?:\s+(?:to\s+)?\d{1,3}\s*(?:%|percent)?)?|"
+            r"dim\s+(?:the\s+)?screen|brightness\s+(?:up|down|\d{1,3}\s*(?:%|percent)?)|"
+            r"(?:restart|reboot|shut\s*down|power\s+off|hibernate)\s+(?:the\s+|my\s+)?(?:pc|computer|laptop|system|machine)|"
+            r"put\s+(?:the\s+|my\s+)?(?:pc|computer|laptop|system)\s+to\s+sleep|"
+            r"take\s+(?:a\s+)?screenshot|screenshot\s+(?:the\s+)?screen|"
+            r"empty\s+(?:the\s+)?recycle\s+bin|"
+            r"(?:send|compose|write|reply\s+to|forward|delete|trash)\s+(?:an?\s+)?(?:e-?mail|mail)(?:\s+.+)?)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.unhandled_action",
+                args={
+                    "prompt": (
+                        "I can't execute that device action yet because no local reflex "
+                        "or allowlisted tool is enabled for it."
+                    ),
+                    "command": normalized,
+                },
+                confidence=0.84,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+        return None
+
     def _match_system(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
+        if lowered in {
+            "hi",
+            "hello",
+            "hi there",
+            "hello there",
+            "hi victor",
+            "hello victor",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "are you there",
+            "you there",
+            "are you awake",
+            "are you online",
+            "you online",
+        }:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="assistant.greeting",
+                confidence=0.98,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered == "continue":
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.continue",
+                args={"prompt": "Did you want me to resume playback or continue our previous conversation?"},
+                confidence=0.85,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
         if lowered in {
             "time",
             "what time is it",
             "what's the time",
             "whats the time",
+            "what's the time right now",
+            "whats the time right now",
             "current time",
             "tell me the time",
         }:
@@ -486,15 +581,172 @@ class IntentRouter:
             "today's date",
             "todays date",
             "what is today's date",
+            "what's today's date",
+            "whats today's date",
             "what's the date",
             "whats the date",
+            "what is the date",
             "current date",
             "what day is it",
+            "what day is today",
+            "today's day",
         }:
             return RouteResult(
                 route=RouteType.REFLEX,
                 intent="system.date",
                 confidence=0.98,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:what(?:'s|s|\s+is)\s+(?:my|the)\s+(?:(?:pc|laptop|computer)(?:'s)?\s+)?)?battery(?:\s+(?:level|status|percentage|life|charge|left|remaining))?|"
+            r"how\s+much\s+battery(?:\s+(?:do\s+i\s+have|is\s+left|left|remaining))?|"
+            r"(?:check|show)\s+(?:my\s+|the\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?battery(?:\s+(?:level|status|left))?|"
+            r"(?:am\s+i|is\s+(?:my\s+)?(?:pc|laptop|computer|battery|it))\s+(?:charging|plugged\s+in))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "battery"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:cpu|(?:(?:what(?:'s|s|\s+is)\s+(?:my|the)\s+|check\s+(?:my\s+|the\s+)?|show\s+(?:my\s+|the\s+)?|how\s+much\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?cpu\s+(?:usage|load|util(?:ization)?|percent(?:age)?)))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "cpu"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:ram|memory|(?:(?:what(?:'s|s|\s+is)\s+(?:my|the)\s+|check\s+(?:my\s+|the\s+)?|show\s+(?:my\s+|the\s+)?|how\s+much\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:ram|memory)\s+(?:usage|util(?:ization)?|left|free|used)))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "ram"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:gpu|vram|(?:(?:what(?:'s|s|\s+is)\s+(?:my|the)\s+|check\s+(?:my\s+|the\s+)?|show\s+(?:my\s+|the\s+)?|how\s+much\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:gpu|vram|graphics)\s+(?:usage|load|util(?:ization)?|memory)))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "gpu"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:what(?:'s|s|\s+is)\s+(?:my|the)\s+|check\s+(?:my\s+|the\s+)?|show\s+(?:my\s+|the\s+)?|how\s+much\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:free\s+)?(?:disk\s+space|disk\s+usage|storage(?:\s+(?:space|left|free|used))?))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "disk"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:what(?:'s|s|\s+is)\s+(?:my|the)\s+|check\s+(?:my\s+|the\s+)?|show\s+(?:my\s+|the\s+)?)?(?:system|pc|laptop|computer)?\s*uptime|how\s+long\s+(?:has\s+(?:my\s+|the\s+)?(?:pc|laptop|computer|system)\s+been\s+(?:on|running)|have\s+i\s+been\s+on))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "uptime"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:check|show|what(?:'s|s|\s+is)\s+(?:my|the)\s+)?(?:network|wi-?fi|internet)(?:\s+(?:status|connection))?|am\s+i\s+(?:online|connected(?:\s+to\s+(?:wi-?fi|internet|the\s+internet))?))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "network"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {
+            "ip",
+            "ip address",
+            "my ip",
+            "my ip address",
+            "local ip",
+            "what's my ip",
+            "whats my ip",
+            "what is my ip",
+            "what's my ip address",
+            "what is my ip address",
+        }:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "ip"},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {
+            "system info",
+            "system stats",
+            "system metrics",
+            "pc info",
+            "laptop info",
+            "computer info",
+            "pc stats",
+            "laptop stats",
+            "computer stats",
+            "hardware stats",
+            "resource usage",
+        }:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.info",
+                args={"metric": "all"},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {
+            "doctor",
+            "run doctor",
+            "doctor check",
+            "diagnostics",
+            "run diagnostics",
+        }:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.doctor",
+                confidence=0.97,
                 normalized_text=normalized,
                 raw_text=raw_text,
             )
@@ -511,6 +763,105 @@ class IntentRouter:
                 route=RouteType.REFLEX,
                 intent="system.status",
                 confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:lock(?:\s+(?:it|screen|workstation|(?:the\s+|my\s+)?(?:screen|workstation|pc|laptop|computer)))?)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="system.lock",
+                args={},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {
+            "weather",
+            "what's the weather",
+            "whats the weather",
+            "what is the weather",
+            "what's the weather today",
+            "whats the weather today",
+            "what is the weather today",
+            "what's the weather like",
+            "whats the weather like",
+            "weather forecast",
+            "today's weather",
+            "todays weather",
+            "current weather",
+            "weather report",
+            "check weather",
+            "check the weather",
+            "check weather forecast",
+            "get the weather",
+        }:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="weather.check",
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:show|enable|turn\s+on|open)\s+(?:the\s+)?(?:camera|video|webcam)\s+feed|"
+            r"(?:camera|video|webcam)\s+feed\s+on|turn\s+(?:the\s+)?(?:camera|video|webcam)\s+feed\s+on)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="vision.feed",
+                args={"show_feed": True},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:hide|disable|turn\s+off|close)\s+(?:the\s+)?(?:camera|video|webcam)\s+feed|"
+            r"(?:camera|video|webcam)\s+feed\s+off|turn\s+(?:the\s+)?(?:camera|video|webcam)\s+feed\s+off)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="vision.feed",
+                args={"show_feed": False},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:turn\s+on|enable|start|open|activate)\s+(?:the\s+)?(?:hand[\s-]+tracking|hand\s+gestures|gestures|vision|camera)"
+            r"|(?:turn\s+)?(?:the\s+)?(?:hand[\s-]+tracking|gestures|vision|camera)\s+(?:on|turn\s+on)|"
+            r"(?:show|track)\s+my\s+hand)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="vision.control",
+                args={"enabled": True},
+                confidence=0.97,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:(?:turn\s+off|disable|stop|close|deactivate)\s+(?:the\s+)?(?:hand[\s-]+tracking|hand\s+gestures|gestures|vision|camera)"
+            r"|(?:turn\s+)?(?:the\s+)?(?:hand[\s-]+tracking|gestures|vision|camera)\s+off|"
+            r"stop\s+tracking\s+my\s+hand)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="vision.control",
+                args={"enabled": False},
+                confidence=0.97,
                 normalized_text=normalized,
                 raw_text=raw_text,
             )
@@ -533,6 +884,12 @@ class IntentRouter:
             "what music is playing",
             "what audio is playing",
             "what artist is this",
+            "what artist is playing",
+            "which artist is playing",
+            "name of this song",
+            "what's the name of this song",
+            "whats the name of this song",
+            "what is the name of this song",
             "who sings this",
             "who sings this song",
             "who's singing this",
@@ -550,6 +907,8 @@ class IntentRouter:
             "what am i listening to",
         } or re.fullmatch(
             r"(?:what(?:'s|s|\s+is)\s+(?:currently\s+)?playing(?:\s+right\s+now)?|"
+            r"(?:what(?:'s|s|\s+is)\s+(?:the\s+)?)?(?:name|title)\s+of\s+(?:this|the)\s+(?:song|track|music)|"
+            r"(?:what|which)\s+(?:song|track|artist)\s+is\s+(?:this|playing)|"
             r"who(?:'s|s|\s+is)?\s+(?:singing|playing|performing)(?:\s+this(?:\s+(?:song|track))?)?|"
             r"who\s+(?:sings|sang)\s+(?:this(?:\s+(?:song|track))?|it))",
             lowered,
@@ -562,8 +921,121 @@ class IntentRouter:
                 raw_text=raw_text,
             )
 
+        if lowered in {
+            "pause",
+            "resume",
+            "unpause",
+            "play",
+            "play again",
+            "play it again",
+            "continue playing",
+            "start playing",
+            "stop music",
+            "stop the music",
+        } or re.fullmatch(
+            r"(?:(?:pause|stop|resume|play|continue|unpause)\s+(?:that|it|this|one|(?:the\s+|this\s+|that\s+|my\s+)?(?:song|track|music|playback|audio))|"
+            r"(?:pause|resume|unpause|start)\s+playing|(?:pause|resume|unpause)\s+playback)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.media",
+                args={"action": "play_pause"},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"skip", "next", "play the next one", "play next"} or re.fullmatch(
+            r"(?:(?:skip(?:\s+to)?|play\s+next|go\s+to\s+next|play)\s+(?:that|it|this|one|(?:the\s+)?next\s+one|(?:the\s+|a\s+|next\s+)?(?:song|track|music|playback|audio))|"
+            r"next\s+(?:one|1|(?:the\s+)?(?:song|track|music|playback|audio)|it|this|that)|"
+            r"skip(?:\s+(?:one|1|forward|song|track|the\s+song|the\s+track))?)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.media",
+                args={"action": "next"},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"previous", "prev", "replay", "go back", "play previous"} or re.fullmatch(
+            r"(?:(?:previous|prev|(?:go\s+)?back(?:\s+to)?|replay|restart|play\s+previous)\s+(?:that|it|this|one|(?:the\s+|a\s+|previous\s+|last\s+)?(?:song|track|music|playback|audio))|"
+            r"(?:previous|prev|last)\s+(?:the\s+)?(?:song|track|one|1)|"
+            r"go\s+back\s+(?:a\s+|one\s+)?(?:song|track))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.media",
+                args={"action": "prev"},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
         if re.fullmatch(
-            r"(?:mute(?:\s+(?:the\s+)?(?:volume|audio|sound|mic|system))?|"
+            r"(?:shuffle(?:\s+(?:music|songs|tracks|playlist|the\s+(?:music|playlist|songs)))?|toggle\s+shuffle)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.media",
+                args={"action": "shuffle"},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:repeat(?:\s+(?:this|song|track|music|the\s+(?:song|track|music)))?|loop\s+(?:this|song|track|the\s+(?:song|track))|toggle\s+repeat)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.media",
+                args={"action": "repeat"},
+                confidence=0.94,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:mute\s+(?:the\s+|my\s+)?(?:mic|microphone)|"
+            r"(?:the\s+|my\s+)?(?:mic|microphone)\s+off|"
+            r"turn\s+(?:the\s+|my\s+)?(?:mic|microphone)\s+off|"
+            r"turn\s+off\s+(?:the\s+|my\s+)?(?:mic|microphone))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.mute",
+                args={"mute": True, "target": "mic"},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:unmute\s+(?:the\s+|my\s+)?(?:mic|microphone)|"
+            r"(?:the\s+|my\s+)?(?:mic|microphone)\s+on|"
+            r"turn\s+(?:the\s+|my\s+)?(?:mic|microphone)\s+on|"
+            r"turn\s+on\s+(?:the\s+|my\s+)?(?:mic|microphone))",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.mute",
+                args={"mute": False, "target": "mic"},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:mute(?:\s+(?:that|it|this|(?:the\s+|my\s+)?(?:volume|audio|sound|system|speaker|speakers|pc|laptop|computer)))?|"
             r"(?:the\s+)?(?:volume|sound|audio)\s+off|"
             r"turn\s+(?:the\s+)?(?:volume|sound|audio)\s+off|"
             r"turn\s+off\s+(?:the\s+)?(?:volume|sound|audio))",
@@ -579,7 +1051,7 @@ class IntentRouter:
             )
 
         if re.fullmatch(
-            r"(?:unmute(?:\s+(?:the\s+)?(?:volume|audio|sound|mic|system))?|"
+            r"(?:unmute(?:\s+(?:that|it|this|(?:the\s+|my\s+)?(?:volume|audio|sound|system|speaker|speakers|pc|laptop|computer)))?|"
             r"(?:the\s+)?(?:volume|sound|audio)\s+on|"
             r"turn\s+(?:the\s+)?(?:volume|sound|audio)\s+on|"
             r"turn\s+on\s+(?:the\s+)?(?:volume|sound|audio))",
@@ -602,6 +1074,26 @@ class IntentRouter:
                 route=RouteType.REFLEX,
                 intent="audio.volume",
                 args={"action": "get"},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"volume max", "max volume", "maximum volume", "full volume"}:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.volume",
+                args={"action": "set", "level": 100},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"half volume", "volume half"}:
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="audio.volume",
+                args={"action": "set", "level": 50},
                 confidence=0.95,
                 normalized_text=normalized,
                 raw_text=raw_text,
@@ -651,7 +1143,7 @@ class IntentRouter:
             )
 
         if re.fullmatch(
-            r"(?:(?:turn|volume)\s+(?:up|louder)|(?:turn\s+up|increase|raise)\s+(?:the\s+)?volume|turn\s+(?:the\s+)?volume\s+up)",
+            r"(?:louder|make\s+it\s+louder|(?:turn|volume)\s+(?:up|louder)|(?:turn|bring)\s+(?:it|that|this)\s+up|(?:turn\s+up|increase|raise)\s+(?:the\s+)?(?:volume|sound|audio)|turn\s+(?:the\s+)?(?:volume|sound|audio)\s+up)",
             lowered,
         ):
             return RouteResult(
@@ -664,7 +1156,7 @@ class IntentRouter:
             )
 
         if re.fullmatch(
-            r"(?:(?:turn|volume)\s+(?:down|quieter|softer)|(?:turn\s+down|decrease|lower)\s+(?:the\s+)?volume|turn\s+(?:the\s+)?volume\s+down)",
+            r"(?:quieter|softer|make\s+it\s+(?:quieter|softer)|(?:turn|volume)\s+(?:down|quieter|softer)|(?:turn|bring)\s+(?:it|that|this)\s+down|(?:turn\s+down|decrease|lower)\s+(?:the\s+)?(?:volume|sound|audio)|turn\s+(?:the\s+)?(?:volume|sound|audio)\s+down)",
             lowered,
         ):
             return RouteResult(
@@ -678,6 +1170,21 @@ class IntentRouter:
 
         return None
 
+    @staticmethod
+    def _looks_like_prose_clause(target: str) -> bool:
+        words = (target or "").strip().split()
+        if len(words) < 4:
+            return False
+        return bool(
+            re.search(
+                r"\b(?:is|are|was|were|be|been|thrive|thrives|depend|depends|reveal|reveals|"
+                r"mean|means|work|works|seem|seems|happen|happens|help|helps|remain|remains|"
+                r"cause|causes|require|requires|on|of)\b",
+                target,
+                re.IGNORECASE,
+            )
+        )
+
     def _match_window(self, normalized: str, raw_text: str) -> RouteResult | None:
         for intent, pattern in _WINDOW_VERB_PATTERNS:
             m = pattern.match(normalized)
@@ -686,9 +1193,13 @@ class IntentRouter:
             if intent == "window.snap":
                 target = m.group(1).strip()
                 direction = m.group(2).lower()
+                if self._looks_like_prose_clause(target):
+                    continue
                 args: dict[str, Any] = {"target": target, "direction": direction}
             else:
                 target = m.group(1).strip()
+                if self._looks_like_prose_clause(target):
+                    continue
                 args = {"target": target}
             return RouteResult(
                 route=RouteType.REFLEX,
@@ -794,10 +1305,22 @@ class IntentRouter:
 
         if re.match(
             r"^(?:check|summarize|summarise|read|show|get|any|what(?:'s|\s+is)\s+in)\s+"
-            r"(?:(?:my|the)\s+)?(?:(?:recent|latest|new|unread)\s+)?(?:e-?mails?|mail|inbox)"
+            r"(?:(?:my|the)\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:(?:recent|latest|new|unread)\s+)?(?:e-?mails?|mail|inbox)"
             r"(?:\s+(?:and\s+summarize(?:\s+them)?|summary))?$",
             lowered,
-        ) or lowered in {"latest emails", "recent emails", "mail summary", "email summary"}:
+        ) or lowered in {
+            "latest emails",
+            "recent emails",
+            "unread emails",
+            "new emails",
+            "any new emails",
+            "mail summary",
+            "email summary",
+            "check inbox",
+            "check mail",
+            "check emails",
+            "read inbox",
+        }:
             return RouteResult(
                 route=RouteType.REFLEX,
                 intent="mail.summary",
@@ -811,12 +1334,36 @@ class IntentRouter:
 
     def _match_local_rag(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
         if lowered in {
-            "search my documents",
-            "search my files",
-            "search documents",
-            "find in my documents",
-            "look in my documents",
-        }:
+            "reindex",
+            "re-index",
+            "rebuild the index",
+            "refresh the index",
+            "update the index",
+            "index my documents",
+            "index my files",
+            "index local files",
+            "index documents",
+            "refresh document index",
+            "refresh my documents",
+            "rebuild document index",
+            "rebuild rag index",
+            "rebuild local index",
+        } or re.fullmatch(
+            r"(?:(?:re)?index|refresh|rebuild|update)\s+(?:(?:my|the|all)\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:local\s+)?(?:documents?|files|notes|docs|rag(?:\s+index)?|document\s+index|index)",
+            lowered,
+        ):
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="rag.index",
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if re.fullmatch(
+            r"(?:search|check|find\s+in|look\s+in)\s+(?:(?:my|the)\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:documents|files|notes|docs)",
+            lowered,
+        ):
             return RouteResult(
                 route=RouteType.AMBIGUOUS,
                 intent="ambiguous.rag_search",
@@ -827,8 +1374,8 @@ class IntentRouter:
             )
 
         rag_prefix = re.match(
-            r"^(?:search\s+(?:my\s+)?(?:documents|files|notes|docs)\s+(?:for|about)|"
-            r"(?:find|look)\s+(?:in\s+(?:my\s+)?(?:documents|files|notes|docs))\s+(?:for|about)?)\s+(.+)$",
+            r"^(?:(?:search|check|scan)\s+(?:(?:my|the)\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:documents|files|notes|docs)\s+(?:for|about)|"
+            r"(?:find|look)\s+in\s+(?:(?:my|the)\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:documents|files|notes|docs)\s+(?:for|about)?)\s+(.+)$",
             normalized,
             re.IGNORECASE,
         )
@@ -845,7 +1392,7 @@ class IntentRouter:
                 )
 
         rag_mid = re.match(
-            r"^(?:find|search)\s+(.+?)\s+in\s+(?:my\s+)?(?:documents|files|notes|docs)$",
+            r"^(?:find|search)\s+(.+?)\s+in\s+(?:(?:my|the)\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:documents|files|notes|docs)$",
             normalized,
             re.IGNORECASE,
         )
@@ -922,6 +1469,8 @@ class IntentRouter:
         )
         if save_match:
             body = save_match.group(1).strip()
+            if re.match(r"^(?:not|never)\s+to\b", body, re.IGNORECASE):
+                return None
             if not body:
                 return RouteResult(
                     route=RouteType.AMBIGUOUS,

@@ -10,10 +10,14 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import logging
+import os
+import shutil
+import socket
 import struct
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable
 
 from core.events.bus import EventBus
@@ -368,3 +372,98 @@ class SystemTelemetrySampler:
                 self.emit_once()
             except Exception as exc:
                 logger.warning("[SystemTelemetrySampler] Sample cycle error: %s", exc, exc_info=True)
+
+
+def _read_local_ip() -> str | None:
+    """Resolve local interface IP without sending packets over the network."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("10.255.255.255", 1))
+            ip = str(sock.getsockname()[0] or "").strip()
+            if ip and not ip.startswith("127."):
+                return ip
+        finally:
+            sock.close()
+    except OSError:
+        pass
+    try:
+        host_ip = socket.gethostbyname(socket.gethostname())
+        return str(host_ip).strip() or None
+    except OSError:
+        return None
+
+
+def sample_host_info_snapshot() -> dict[str, Any]:
+    """Read a synchronous one-shot snapshot of CPU, RAM, Battery, Disk, Uptime, Network, IP, and GPU telemetry."""
+    kernel32: Any | None = ctypes.windll.kernel32 if sys.platform == "win32" else None
+    iphlpapi: Any | None = None
+    if sys.platform == "win32":
+        try:
+            iphlpapi = ctypes.windll.iphlpapi
+        except Exception:
+            iphlpapi = None
+
+    cpu_pct: float | None = None
+    t0 = _read_win32_cpu_times(kernel32)
+    if t0 is not None:
+        time.sleep(0.08)
+        t1 = _read_win32_cpu_times(kernel32)
+        if t1 is not None:
+            d_idle = max(0, t1[0] - t0[0])
+            d_kernel = max(0, t1[1] - t0[1])
+            d_user = max(0, t1[2] - t0[2])
+            d_total = d_kernel + d_user
+            if d_total > 0:
+                busy = max(0, d_total - d_idle)
+                cpu_pct = round(max(0.0, min(100.0, (busy * 100.0) / float(d_total))), 1)
+
+    mem = _read_win32_memory(kernel32) or {}
+    pwr = _read_win32_power_status(kernel32) or {}
+    gpu = _read_nvidia_gpu(subprocess.run) or {}
+
+    disk_free_gb: float | None = None
+    disk_total_gb: float | None = None
+    disk_pct: float | None = None
+    try:
+        anchor = os.path.splitdrive(sys.executable)[0] + os.sep if sys.platform == "win32" else "/"
+        usage = shutil.disk_usage(anchor or os.getcwd())
+        if usage.total > 0:
+            disk_total_gb = round(usage.total / (1024.0**3), 1)
+            disk_free_gb = round(usage.free / (1024.0**3), 1)
+            disk_pct = round(((usage.total - usage.free) * 100.0) / float(usage.total), 1)
+    except OSError:
+        pass
+
+    uptime_seconds: int | None = None
+    if kernel32 is not None and hasattr(kernel32, "GetTickCount64"):
+        try:
+            kernel32.GetTickCount64.restype = ctypes.c_uint64
+            uptime_seconds = int(kernel32.GetTickCount64() // 1000)
+        except Exception:
+            uptime_seconds = None
+
+    net_connected, net_type = _read_win32_network(iphlpapi)
+    local_ip = _read_local_ip()
+
+    return {
+        "cpu_pct": cpu_pct,
+        "ram_pct": mem.get("ram_pct"),
+        "ram_used_gb": mem.get("ram_used_gb"),
+        "ram_total_gb": mem.get("ram_total_gb"),
+        "gpu_pct": gpu.get("gpu_pct"),
+        "vram_used_mb": gpu.get("vram_used_mb"),
+        "vram_total_mb": gpu.get("vram_total_mb"),
+        "has_battery": pwr.get("has_battery"),
+        "battery_pct": pwr.get("battery_pct"),
+        "battery_charging": pwr.get("battery_charging"),
+        "battery_plugged_in": pwr.get("battery_plugged_in"),
+        "battery_seconds_remaining": pwr.get("battery_seconds_remaining"),
+        "disk_free_gb": disk_free_gb,
+        "disk_total_gb": disk_total_gb,
+        "disk_pct": disk_pct,
+        "uptime_seconds": uptime_seconds,
+        "network_connected": bool(net_connected),
+        "network_type": str(net_type),
+        "local_ip": local_ip,
+    }

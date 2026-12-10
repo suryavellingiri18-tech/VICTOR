@@ -294,6 +294,29 @@ ALLOWLISTED_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
         "function": {
+            "name": "search_local_docs",
+            "description": "Search locally indexed documents inside allowed user folders (read-only).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords or topic to search in local documents.",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "Maximum number of document snippets to return (default 5).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "media_inspect",
             "description": "Inspect image or video dimensions, format, codec, duration, and file size inside allowed user folders.",
             "parameters": {
@@ -493,6 +516,7 @@ class AllowlistedToolExecutor:
         source: str = "llm_tool",
         file_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
         self_dev_workspace: Any | None = None,
+        rag_retriever: Any | None = None,
     ) -> None:
         self.math_evaluator = math_evaluator
         self.system_handler = system_handler
@@ -510,6 +534,7 @@ class AllowlistedToolExecutor:
         self.source = str(source or "llm_tool").strip() or "llm_tool"
         self._file_handlers = dict(file_handlers or {})
         self.self_dev_workspace = self_dev_workspace
+        self.rag_retriever = rag_retriever
 
     @staticmethod
     def _from_reflex(tool_name: str, res: ReflexResult) -> dict[str, Any]:
@@ -599,6 +624,7 @@ class AllowlistedToolExecutor:
                 "tool": name,
                 "tier": TIER_BLOCKED,
                 "policy_blocked": True,
+                "message": decision.reason,
                 "error": decision.reason,
             }
             self._emit_tool_callback(name, result)
@@ -793,6 +819,9 @@ class AllowlistedToolExecutor:
         if name in {"file_read", "file_list", "inspect_path", "file_write", "file_move", "file_delete"}:
             return self._execute_file_tool(name, args)
 
+        if name == "search_local_docs":
+            return self._execute_rag_search_tool(args)
+
         if name in {"media_inspect", "image_edit", "image_vectorize", "video_edit", "video_transcribe"}:
             return self._execute_media_tool(name, args)
 
@@ -928,6 +957,66 @@ class AllowlistedToolExecutor:
             return self._from_reflex(name, win_res)
 
         return {"ok": False, "tool": name, "error": f"Unhandled allowlisted tool '{name}'."}
+
+    def _execute_rag_search_tool(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query", "")).strip()
+        if not query:
+            return {"ok": False, "tool": "search_local_docs", "error": "Missing 'query' argument."}
+        try:
+            top_k = max(1, min(10, int(args.get("top_k", 5))))
+        except (TypeError, ValueError):
+            top_k = 5
+
+        retriever = self.rag_retriever
+        if retriever is None:
+            from core.rag import LocalRAGRetriever
+
+            retriever = LocalRAGRetriever(policy_engine=self.policy_engine)
+            self.rag_retriever = retriever
+
+        doc_count = retriever.count_documents() if hasattr(retriever, "count_documents") else 0
+        if doc_count <= 0:
+            try:
+                from core.rag import LocalRAGIndexer
+
+                if getattr(retriever, "_indexer", None) is not None:
+                    retriever._indexer.index_directories(max_files=250, max_seconds=2.5)
+                else:
+                    idx = LocalRAGIndexer(db_path=retriever.db_path, policy_engine=self.policy_engine)
+                    try:
+                        idx.index_directories(max_files=250, max_seconds=2.5)
+                    finally:
+                        idx.close()
+                doc_count = retriever.count_documents() if hasattr(retriever, "count_documents") else 0
+            except Exception:
+                doc_count = 0
+
+        if doc_count <= 0:
+            return {
+                "ok": True,
+                "tool": "search_local_docs",
+                "tainted": True,
+                "indexed_count": 0,
+                "results": [],
+                "message": (
+                    "Local document index is empty (0 files indexed). "
+                    "Say 'index my documents' or run --index-rag to build it."
+                ),
+            }
+
+        results = retriever.search(query, top_k=top_k)
+        return {
+            "ok": True,
+            "tool": "search_local_docs",
+            "tainted": True,
+            "indexed_count": doc_count,
+            "results": results,
+            "message": (
+                f"Found {len(results)} snippet(s) across {doc_count} indexed document(s)."
+                if results
+                else f"Searched {doc_count} indexed document(s); no snippets matched '{query}'."
+            ),
+        }
 
     def _execute_file_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         raw_path = str(

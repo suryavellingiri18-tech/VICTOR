@@ -162,6 +162,12 @@ def bind_dispatcher_live_context(dispatcher: Any, bus: EventBus | None) -> Calla
             media = latest.get("media")
             return True, (dict(media) if isinstance(media, Mapping) else None)
 
+    def _read_cached_telemetry(max_age_s: float = 10.0) -> dict[str, Any] | None:
+        with lock:
+            if updated_mono <= 0.0 or (time.monotonic() - updated_mono) > max_age_s:
+                return None
+            return dict(latest)
+
     if getattr(dispatcher, "live_context_fn", None) is None:
         try:
             dispatcher.live_context_fn = _build
@@ -169,6 +175,10 @@ def bind_dispatcher_live_context(dispatcher: Any, bus: EventBus | None) -> Calla
             pass
     try:
         dispatcher.cached_media_fn = _read_cached_media
+    except Exception:
+        pass
+    try:
+        dispatcher.cached_telemetry_fn = _read_cached_telemetry
     except Exception:
         pass
     return _build

@@ -75,6 +75,10 @@ class SystemActionBackend(ABC):
         """Mute or unmute system audio."""
         raise NotImplementedError
 
+    def set_mic_mute(self, mute: bool) -> tuple[bool, str]:
+        """Mute or unmute system microphone cleanly without affecting speakers."""
+        return True, "Muted microphone." if mute else "Unmuted microphone."
+
     @abstractmethod
     def get_volume(self) -> tuple[bool, int | None, str]:
         """Query current system master volume percentage (0-100)."""
@@ -137,8 +141,10 @@ class MockSystemActionBackend(SystemActionBackend):
         self.installed_apps: set[str] | None = installed_apps
         self.current_volume: int = max(0, min(100, int(initial_volume)))
         self.is_muted: bool = False
+        self.is_mic_muted: bool = False
         self.opened_apps: list[str] = []
         self.mute_actions: list[bool] = []
+        self.mic_mute_actions: list[bool] = []
         self.volume_actions: list[tuple[str, int | None]] = []
         self.media_actions: list[str] = []
         self.lock_calls: int = 0
@@ -146,7 +152,8 @@ class MockSystemActionBackend(SystemActionBackend):
     def open_app(self, app_name: str) -> tuple[bool, str]:
         canonical = resolve_allowlisted_app(app_name)
         if canonical is None:
-            return False, f"'{app_name}' is not in the allowlisted applications."
+            allowed_list = ", ".join(sorted(ALLOWLISTED_APPS))
+            return False, f"'{app_name}' is not in the allowlisted applications. Allowed apps: {allowed_list}."
         if self.installed_apps is not None and canonical not in self.installed_apps:
             label = _APP_DISPLAY_NAMES[canonical]
             return False, f"{label} is not installed or could not be found."
@@ -158,6 +165,12 @@ class MockSystemActionBackend(SystemActionBackend):
         self.is_muted = state
         self.mute_actions.append(state)
         return True, "Muted audio." if state else "Unmuted audio."
+
+    def set_mic_mute(self, mute: bool) -> tuple[bool, str]:
+        state = bool(mute)
+        self.is_mic_muted = state
+        self.mic_mute_actions.append(state)
+        return True, "Muted microphone." if state else "Unmuted microphone."
 
     def get_volume(self) -> tuple[bool, int | None, str]:
         return True, self.current_volume, f"Current volume is {self.current_volume}%."
@@ -194,13 +207,15 @@ class MockSystemActionBackend(SystemActionBackend):
 
     def media_control(self, action: str) -> tuple[bool, str]:
         act = (action or "").strip().lower()
-        if act not in ("play_pause", "next", "prev"):
+        if act not in ("play_pause", "next", "prev", "shuffle", "repeat"):
             return False, f"Unsupported media action: {action}."
         self.media_actions.append(act)
         labels = {
             "play_pause": "Toggled media playback.",
             "next": "Skipped to next track.",
             "prev": "Returned to previous track.",
+            "shuffle": "Toggled shuffle playback.",
+            "repeat": "Toggled repeat playback.",
         }
         return True, labels[act]
 
@@ -440,7 +455,8 @@ class Win32SystemActionBackend(SystemActionBackend):
     def open_app(self, app_name: str) -> tuple[bool, str]:
         canonical = resolve_allowlisted_app(app_name)
         if canonical is None:
-            return False, f"'{app_name}' is not in the allowlisted applications."
+            allowed_list = ", ".join(sorted(ALLOWLISTED_APPS))
+            return False, f"'{app_name}' is not in the allowlisted applications. Allowed apps: {allowed_list}."
 
         label = _APP_DISPLAY_NAMES[canonical]
         cmd = self._resolve_command(canonical)
@@ -515,6 +531,11 @@ class Win32SystemActionBackend(SystemActionBackend):
 
     def media_control(self, action: str) -> tuple[bool, str]:
         act = (action or "").strip().lower()
+        if act in ("shuffle", "repeat"):
+            return (
+                True,
+                f"Windows global media keys don't toggle {act}; use your music app's {act} button directly.",
+            )
         vk_map = {
             "play_pause": (self.VK_MEDIA_PLAY_PAUSE, "Toggled media playback."),
             "next": (self.VK_MEDIA_NEXT_TRACK, "Skipped to next track."),
@@ -545,9 +566,26 @@ class SystemReflexHandler:
         self,
         action_backend: SystemActionBackend | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        telemetry_fn: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self.action_backend = action_backend or PlaceholderSystemActionBackend()
         self._now_fn = now_fn or datetime.now
+        self.telemetry_fn = telemetry_fn
+
+    def _read_host_telemetry(self) -> dict[str, Any]:
+        if self.telemetry_fn is not None:
+            try:
+                cached = self.telemetry_fn()
+                if isinstance(cached, dict) and cached:
+                    return cached
+            except Exception:
+                pass
+        try:
+            from core.events.telemetry import sample_host_info_snapshot
+
+            return sample_host_info_snapshot()
+        except Exception:
+            return {}
 
     def handle(self, intent: str, args: dict[str, Any]) -> ReflexResult:
         """Execute a deterministic system reflex for the given intent."""
@@ -585,6 +623,137 @@ class SystemReflexHandler:
                 data=status,
             )
 
+        if intent == "system.info":
+            metric = str(args.get("metric", "all")).strip().lower()
+            snap = self._read_host_telemetry()
+            if metric == "battery":
+                has_bat = snap.get("has_battery")
+                pct = snap.get("battery_pct")
+                if has_bat is False:
+                    return ReflexResult(
+                        handled=True,
+                        intent=intent,
+                        response_text="This PC is running on AC power with no battery detected.",
+                        data={"metric": "battery", **snap},
+                    )
+                if has_bat and pct is not None:
+                    plugged = bool(snap.get("battery_plugged_in"))
+                    charging = bool(snap.get("battery_charging"))
+                    if charging:
+                        state_desc = "plugged in, charging"
+                    elif plugged:
+                        state_desc = "plugged in"
+                    else:
+                        state_desc = "on battery"
+                    return ReflexResult(
+                        handled=True,
+                        intent=intent,
+                        response_text=f"Battery is at {int(round(float(pct)))}% ({state_desc}).",
+                        data={"metric": "battery", **snap},
+                    )
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text="Battery telemetry is currently unavailable.",
+                    data={"metric": "battery", **snap},
+                )
+
+            if metric == "cpu":
+                cpu_pct = snap.get("cpu_pct")
+                msg = (
+                    f"CPU usage is {float(cpu_pct):.1f}%."
+                    if cpu_pct is not None
+                    else "CPU usage telemetry is currently unavailable."
+                )
+                return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": "cpu", **snap})
+
+            if metric == "ram":
+                ram_pct = snap.get("ram_pct")
+                used_gb = snap.get("ram_used_gb")
+                total_gb = snap.get("ram_total_gb")
+                if ram_pct is not None and used_gb is not None and total_gb is not None:
+                    msg = f"RAM usage is {float(ram_pct):.1f}% ({float(used_gb):.1f} / {float(total_gb):.1f} GB)."
+                elif ram_pct is not None:
+                    msg = f"RAM usage is {float(ram_pct):.1f}%."
+                else:
+                    msg = "RAM usage telemetry is currently unavailable."
+                return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": "ram", **snap})
+
+            if metric == "gpu":
+                gpu_pct = snap.get("gpu_pct")
+                v_used = snap.get("vram_used_mb")
+                v_tot = snap.get("vram_total_mb")
+                if gpu_pct is not None:
+                    vram_note = (
+                        f" (VRAM {int(round(float(v_used)))} / {int(round(float(v_tot)))} MB)"
+                        if v_used is not None and v_tot is not None
+                        else ""
+                    )
+                    msg = f"GPU usage is {float(gpu_pct):.1f}%{vram_note}."
+                else:
+                    msg = "GPU usage telemetry is unavailable (no NVIDIA GPU detected)."
+                return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": "gpu", **snap})
+
+            if metric == "disk":
+                free_gb = snap.get("disk_free_gb")
+                tot_gb = snap.get("disk_total_gb")
+                pct = snap.get("disk_pct")
+                if free_gb is not None and tot_gb is not None:
+                    pct_str = f" ({float(pct):.1f}% used)" if pct is not None else ""
+                    msg = f"Disk space: {float(free_gb):.1f} GB free of {float(tot_gb):.1f} GB{pct_str}."
+                else:
+                    msg = "Disk space telemetry is currently unavailable."
+                return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": "disk", **snap})
+
+            if metric == "uptime":
+                up_sec = snap.get("uptime_seconds")
+                if up_sec is not None:
+                    secs = max(0, int(up_sec))
+                    days, rem = divmod(secs, 86400)
+                    hours, rem = divmod(rem, 3600)
+                    mins = rem // 60
+                    up_text = f"{days}d {hours}h {mins}m" if days > 0 else f"{hours}h {mins}m"
+                    msg = f"System uptime is {up_text}."
+                else:
+                    msg = "System uptime telemetry is currently unavailable."
+                return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": "uptime", **snap})
+
+            if metric == "network":
+                connected = snap.get("network_connected")
+                net_type = str(snap.get("network_type") or "Offline")
+                if connected is True:
+                    msg = f"Network is connected via {net_type}."
+                elif connected is False:
+                    msg = "Network appears offline."
+                else:
+                    msg = "Network status telemetry is currently unavailable."
+                return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": "network", **snap})
+
+            if metric == "ip":
+                local_ip = snap.get("local_ip")
+                msg = (
+                    f"Your local IP address is {local_ip}."
+                    if local_ip
+                    else "Local IP address is currently unavailable."
+                )
+                return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": "ip", **snap})
+
+            parts: list[str] = []
+            if snap.get("cpu_pct") is not None:
+                parts.append(f"CPU {float(snap['cpu_pct']):.1f}%")
+            if snap.get("ram_pct") is not None:
+                parts.append(f"RAM {float(snap['ram_pct']):.1f}%")
+            if snap.get("gpu_pct") is not None:
+                parts.append(f"GPU {float(snap['gpu_pct']):.1f}%")
+            if snap.get("has_battery") and snap.get("battery_pct") is not None:
+                parts.append(f"Battery {int(round(float(snap['battery_pct'])))}%")
+            msg = (
+                f"System metrics: {', '.join(parts)}."
+                if parts
+                else "Host resource telemetry is currently unavailable."
+            )
+            return ReflexResult(handled=True, intent=intent, response_text=msg, data={"metric": metric, **snap})
+
         if intent == "app.open":
             app_name = str(args.get("app", "")).strip()
             if not app_name:
@@ -604,6 +773,15 @@ class SystemReflexHandler:
 
         if intent == "audio.mute":
             mute = bool(args.get("mute", True))
+            target = str(args.get("target", "")).strip().lower()
+            if target == "mic":
+                ok, msg = self.action_backend.set_mic_mute(mute)
+                return ReflexResult(
+                    handled=ok,
+                    intent=intent,
+                    response_text=msg,
+                    data={"mute": mute, "target": "mic"},
+                )
             ok, msg = self.action_backend.set_mute(mute)
             return ReflexResult(
                 handled=ok,

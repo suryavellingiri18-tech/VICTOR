@@ -8,13 +8,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import os
+from pathlib import Path
 import re
+import sqlite3
 import time
 from typing import Any, Callable
 
+from core import __app_name__, __phase__, __version__
 from core.llm.contracts import LLMToolCall
 from core.llm.tools import ALLOWLISTED_TOOL_SCHEMAS, AllowlistedToolExecutor
-from core.policy import TIER_CONFIRM, AuditLogger, PolicyEngine
+from core.policy import TIER_BLOCKED, TIER_CONFIRM, AuditLogger, PolicyEngine
 from core.reflex.confirmation import PendingConfirmation, PendingConfirmationStore
 from core.reflex.contracts import ReflexResult
 from core.reflex.math_eval import SafeMathEvaluator
@@ -112,6 +116,10 @@ class ReflexDispatcher:
         rag_retriever: Any | None = None,
         mail_store: Any | None = None,
         mail_client: Any | None = None,
+        on_vision_control: Callable[[bool], Any] | None = None,
+        on_vision_feed: Callable[[bool], Any] | None = None,
+        on_vision_status: Callable[[], dict[str, Any]] | None = None,
+        weather_city: str = "",
     ) -> None:
         self.math_evaluator = math_evaluator or SafeMathEvaluator()
         self.system_handler = system_handler or SystemReflexHandler()
@@ -135,7 +143,12 @@ class ReflexDispatcher:
         self.rag_retriever = rag_retriever
         self.mail_store = mail_store
         self.mail_client = mail_client
+        self.on_vision_control = on_vision_control
+        self.on_vision_feed = on_vision_feed
+        self.on_vision_status = on_vision_status
+        self.weather_city = str(weather_city or "").strip()
         self.cached_media_fn: Callable[[], tuple[bool, dict[str, Any] | None]] | None = None
+        self.cached_telemetry_fn: Callable[[], dict[str, Any] | None] | None = None
         self._default_media_reader: Any | None = None
         self._pending_close: _PendingClose | None = None
         self._pending_disambiguation: _PendingDisambiguation | None = None
@@ -151,6 +164,7 @@ class ReflexDispatcher:
             confirmation_store=self.confirmation_store,
             on_confirm_required=on_confirm_required,
             source="voice_llm_tool" if voice_mode else "llm_tool",
+            rag_retriever=self.rag_retriever,
         )
 
     @property
@@ -481,8 +495,64 @@ class ReflexDispatcher:
         if intent.startswith("task."):
             return self._handle_task_intent(intent, route_result.args)
 
+        if intent == "assistant.greeting":
+            return ReflexResult(
+                handled=True,
+                intent="assistant.greeting",
+                response_text="Online and ready. How can I help?",
+                data={"local": True},
+            )
+
         if intent == "media.now_playing":
             return self._handle_media_now_playing()
+
+        if intent == "vision.control":
+            return self._handle_vision_control(route_result.args)
+
+        if intent == "vision.feed":
+            return self._handle_vision_feed(route_result.args)
+
+        if intent == "weather.check":
+            return self._handle_weather_check()
+
+        if intent in {"system.status", "system.doctor"}:
+            return self._handle_system_status(intent=intent)
+
+        if intent == "system.lock":
+            return self._handle_system_lock_request()
+
+        if intent == "app.open":
+            app_name = str(route_result.args.get("app", "")).strip()
+            if app_name:
+                decision = self.policy_engine.evaluate(
+                    "open_app",
+                    {"app": app_name},
+                    context={"source": "voice" if self.voice_mode else "text"},
+                )
+                if decision.tier == TIER_BLOCKED:
+                    allowed_apps = sorted(
+                        self.policy_engine.profile.safe_apps | self.policy_engine.profile.confirm_apps
+                    )
+                    return ReflexResult(
+                        handled=False,
+                        intent="app.open",
+                        response_text=decision.reason,
+                        data={
+                            "app": app_name,
+                            "policy_blocked": True,
+                            "allowed_apps": allowed_apps,
+                        },
+                        error=decision.reason,
+                    )
+            return self.system_handler.handle(intent, route_result.args)
+
+        if intent == "system.info":
+            if (
+                getattr(self.system_handler, "telemetry_fn", None) is None
+                and self.cached_telemetry_fn is not None
+            ):
+                self.system_handler.telemetry_fn = self.cached_telemetry_fn
+            return self.system_handler.handle(intent, route_result.args)
 
         if intent.startswith(("system.", "app.", "audio.")):
             return self.system_handler.handle(intent, route_result.args)
@@ -513,6 +583,9 @@ class ReflexDispatcher:
                 )
             return res
 
+        if intent == "rag.index":
+            return self._handle_rag_index()
+
         if intent == "rag.search":
             return self._handle_rag_search(route_result)
 
@@ -524,6 +597,222 @@ class ReflexDispatcher:
             intent=intent,
             response_text=f"No reflex handler registered for '{intent}'.",
             error=f"Unhandled intent: {intent}",
+        )
+
+    def _handle_vision_control(self, args: dict[str, Any]) -> ReflexResult:
+        enabled = bool(args.get("enabled", True))
+        cb = self.on_vision_control
+        if cb is None:
+            return ReflexResult(
+                handled=True,
+                intent="vision.control",
+                response_text=(
+                    "Hand tracking is only available when the HUD bridge is active "
+                    "(press G in the HUD or ask while HUD mode is running)."
+                ),
+                data={"enabled": enabled, "available": False},
+            )
+        try:
+            out = cb(enabled)
+        except Exception as exc:
+            return ReflexResult(
+                handled=False,
+                intent="vision.control",
+                response_text=f"Could not toggle hand tracking: {exc}",
+                data={"enabled": enabled},
+                error=str(exc),
+            )
+        if isinstance(out, ReflexResult):
+            return out
+        ok, msg = out
+        return ReflexResult(
+            handled=bool(ok),
+            intent="vision.control",
+            response_text=str(msg),
+            data={"enabled": enabled},
+        )
+
+    def _handle_vision_feed(self, args: dict[str, Any]) -> ReflexResult:
+        show_feed = bool(args.get("show_feed", True))
+        cb = self.on_vision_feed
+        if cb is None:
+            return ReflexResult(
+                handled=True,
+                intent="vision.feed",
+                response_text="Camera video feed toggle is only available while the HUD bridge is running.",
+                data={"show_feed": show_feed, "available": False},
+            )
+        try:
+            out = cb(show_feed)
+        except Exception as exc:
+            return ReflexResult(
+                handled=False,
+                intent="vision.feed",
+                response_text=f"Could not update camera feed display: {exc}",
+                data={"show_feed": show_feed},
+                error=str(exc),
+            )
+        if isinstance(out, ReflexResult):
+            return out
+        ok, msg = out
+        return ReflexResult(
+            handled=bool(ok),
+            intent="vision.feed",
+            response_text=str(msg),
+            data={"show_feed": show_feed},
+        )
+
+    def _handle_system_lock_request(self) -> ReflexResult:
+        from core.reflex.confirmation import PendingConfirmationCapacityError
+
+        try:
+            pending = self.confirmation_store.issue(
+                action="lock",
+                summary="Lock Windows workstation",
+                payload={},
+                source="voice" if self.voice_mode else "text",
+                target_key="system:lock",
+            )
+        except PendingConfirmationCapacityError as exc:
+            return ReflexResult(
+                handled=False,
+                intent="system.lock",
+                response_text=str(exc),
+                error=str(exc),
+            )
+        return ReflexResult(
+            handled=True,
+            intent="system.lock",
+            requires_confirmation=True,
+            response_text="Lock Windows workstation? Reply 'yes' to confirm or 'cancel' to abort.",
+            data={"action": "lock", "action_id": pending.action_id, "target_key": "system:lock"},
+        )
+
+    def _handle_weather_check(self) -> ReflexResult:
+        city = self.weather_city or os.environ.get("VICTOR_WEATHER_CITY", "").strip()
+        if not city:
+            return ReflexResult(
+                handled=True,
+                intent="weather.check",
+                response_text=(
+                    "Weather city isn't set yet — click 'Set city' on the Weather tile "
+                    "or tell me your city."
+                ),
+                data={"configured": False},
+            )
+        if self.llm is not None:
+            llm_resp = self.llm.ask(
+                f"What is the current weather forecast in {city}?",
+                voice_mode=self.voice_mode,
+            )
+            return ReflexResult(
+                handled=llm_resp.error is None,
+                intent="weather.check",
+                response_text=llm_resp.text,
+                data={"configured": True, "city": city, "provider": llm_resp.provider},
+                error=llm_resp.error,
+            )
+        return ReflexResult(
+            handled=True,
+            intent="weather.check",
+            response_text=f"Weather city is configured as {city}; live forecast requires an active LLM/lookup session.",
+            data={"configured": True, "city": city},
+        )
+
+    @staticmethod
+    def _fast_sqlite_count(db_path: Path, table_name: str) -> int:
+        if not db_path.is_file():
+            return 0
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                f"file:{db_path.resolve().as_posix()}?mode=ro",
+                uri=True,
+                timeout=0.5,
+            )
+            row = conn.execute(f"SELECT COUNT(*) FROM {table_name};").fetchone()
+            return int(row[0]) if row else 0
+        except Exception:
+            return 0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _handle_system_status(self, *, intent: str = "system.status") -> ReflexResult:
+        from core.mail import DEFAULT_MAIL_DB_PATH, ReadOnlyGmailClient
+        from core.rag import DEFAULT_RAG_DB_PATH
+
+        profile = self.policy_engine.profile
+        allowed_dirs = len(profile.allowed_dirs)
+        safe_apps = len(profile.safe_apps)
+        confirm_apps = len(profile.confirm_apps)
+
+        if self.rag_retriever is not None and hasattr(self.rag_retriever, "count_documents"):
+            try:
+                rag_docs = int(self.rag_retriever.count_documents())
+            except Exception:
+                rag_docs = 0
+        else:
+            rag_docs = self._fast_sqlite_count(Path(DEFAULT_RAG_DB_PATH), "documents")
+
+        if self.mail_store is not None and hasattr(self.mail_store, "count_messages"):
+            try:
+                mail_msgs = int(self.mail_store.count_messages())
+            except Exception:
+                mail_msgs = 0
+        else:
+            mail_msgs = self._fast_sqlite_count(Path(DEFAULT_MAIL_DB_PATH), "messages")
+
+        try:
+            client = self.mail_client if self.mail_client is not None else ReadOnlyGmailClient()
+            oauth_ready = bool(client.is_configured())
+        except Exception:
+            oauth_ready = False
+
+        vision_state = "off"
+        if self.on_vision_status is not None:
+            try:
+                vs = self.on_vision_status() or {}
+                if vs.get("active"):
+                    vision_state = f"active ({int(round(float(vs.get('fps') or 0)))} fps)"
+                elif vs.get("error"):
+                    vision_state = "unavailable"
+            except Exception:
+                vision_state = "off"
+
+        gpu_state = "standby"
+        if self.cached_telemetry_fn is not None:
+            try:
+                snap = self.cached_telemetry_fn() or {}
+                if snap.get("gpu_pct") is not None:
+                    gpu_state = f"{float(snap['gpu_pct']):.0f}%"
+            except Exception:
+                pass
+
+        oauth_label = "CONFIGURED" if oauth_ready else "UNCONFIGURED"
+        summary = (
+            f"{__app_name__} v{__version__} ({__phase__}) {'[Doctor] ' if intent == 'system.doctor' else ''}is HEALTHY. "
+            f"Policy: {allowed_dirs} dirs, {safe_apps} safe / {confirm_apps} confirm apps | "
+            f"RAG: {rag_docs} indexed | Mail: {mail_msgs} cached (oauth={oauth_label}) | "
+            f"Vision: {vision_state} | GPU: {gpu_state}."
+        )
+        return ReflexResult(
+            handled=True,
+            intent=intent,
+            response_text=summary,
+            data={
+                "status": "healthy",
+                "policy": {
+                    "allowed_dirs": allowed_dirs,
+                    "safe_apps": safe_apps,
+                    "confirm_apps": confirm_apps,
+                },
+                "rag_documents": rag_docs,
+                "mail_messages": mail_msgs,
+                "mail_oauth_configured": oauth_ready,
+                "vision": vision_state,
+                "gpu": gpu_state,
+            },
         )
 
     def _handle_mail_intent(self, route_result: RouteResult) -> ReflexResult:
@@ -674,6 +963,47 @@ class ReflexDispatcher:
             },
         )
 
+    def _handle_rag_index(self) -> ReflexResult:
+        from core.rag import LocalRAGIndexer, LocalRAGRetriever
+
+        retriever = self.rag_retriever
+        indexer = getattr(retriever, "_indexer", None) if retriever is not None else None
+        owns_indexer = False
+        if indexer is None:
+            db_path = getattr(retriever, "db_path", None)
+            if db_path is not None:
+                indexer = LocalRAGIndexer(db_path=db_path, policy_engine=self.policy_engine)
+            else:
+                indexer = LocalRAGIndexer(policy_engine=self.policy_engine)
+            owns_indexer = True
+
+        try:
+            stats = indexer.index_directories()
+            totals = indexer.get_stats()
+            if retriever is None:
+                self.rag_retriever = LocalRAGRetriever(
+                    db_path=indexer.db_path,
+                    policy_engine=self.policy_engine,
+                )
+                if getattr(self._tool_executor, "rag_retriever", None) is None:
+                    self._tool_executor.rag_retriever = self.rag_retriever
+        finally:
+            if owns_indexer:
+                indexer.close()
+
+        total_docs = int(totals.get("documents", 0))
+        msg = (
+            f"Indexed {stats['indexed']} new/updated file(s) "
+            f"({total_docs} total in local document index; {stats['skipped_unchanged']} unchanged, "
+            f"{stats['pruned']} pruned)."
+        )
+        return ReflexResult(
+            handled=True,
+            intent="rag.index",
+            response_text=msg,
+            data={**stats, "total_documents": total_docs, "db_path": str(totals.get("db_path", ""))},
+        )
+
     def _handle_rag_search(self, route_result: RouteResult) -> ReflexResult:
         query = str(route_result.args.get("query", route_result.normalized_text)).strip()
         if not query:
@@ -689,16 +1019,55 @@ class ReflexDispatcher:
 
             retriever = LocalRAGRetriever(policy_engine=self.policy_engine)
             self.rag_retriever = retriever
+        if getattr(self._tool_executor, "rag_retriever", None) is None:
+            self._tool_executor.rag_retriever = retriever
+
+        doc_count = retriever.count_documents() if hasattr(retriever, "count_documents") else 0
+        if doc_count <= 0:
+            try:
+                from core.rag import LocalRAGIndexer
+
+                attached_idx = getattr(retriever, "_indexer", None)
+                if attached_idx is not None:
+                    attached_idx.index_directories(max_files=250, max_seconds=2.5)
+                else:
+                    temp_idx = LocalRAGIndexer(db_path=retriever.db_path, policy_engine=self.policy_engine)
+                    try:
+                        temp_idx.index_directories(max_files=250, max_seconds=2.5)
+                    finally:
+                        temp_idx.close()
+                doc_count = retriever.count_documents() if hasattr(retriever, "count_documents") else 0
+            except Exception:
+                doc_count = 0
+
+        if doc_count <= 0:
+            return ReflexResult(
+                handled=True,
+                intent="rag.search",
+                response_text=(
+                    "Local document index is empty (0 files indexed). "
+                    "Say 'index my documents' or run --index-rag to build it."
+                ),
+                data={
+                    "query": query,
+                    "results": [],
+                    "indexed_count": 0,
+                    "source": "local_rag",
+                    "local_only": True,
+                    "rag_tainted": True,
+                },
+            )
 
         results = retriever.search(query, top_k=5)
         if not results:
             return ReflexResult(
                 handled=True,
                 intent="rag.search",
-                response_text=f"I couldn't find any matching snippets for '{query}' in your local indexed documents.",
+                response_text=f"I couldn't find any matching snippets for '{query}' across {doc_count} local indexed document(s).",
                 data={
                     "query": query,
                     "results": [],
+                    "indexed_count": doc_count,
                     "source": "local_rag",
                     "local_only": True,
                     "rag_tainted": True,
@@ -1102,7 +1471,7 @@ class ReflexDispatcher:
             )
 
         if action == "lock":
-            res = self.system_handler.lock()
+            res = self.system_handler.handle("system.lock", {"confirmed": True})
             self.audit_logger.log_event(
                 source="voice" if self.voice_mode else "text",
                 tool_name="lock_workstation",

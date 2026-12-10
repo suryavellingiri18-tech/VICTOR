@@ -27,10 +27,90 @@ from core.events.contracts import AssistantState, EventType
 
 logger = logging.getLogger("victor.vision.gesture_engine")
 
-DEFAULT_MODEL_PATH = os.path.join("models", "hand_landmarker.task")
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_MODEL_PATH = os.path.join(_REPO_ROOT, "models", "hand_landmarker.task")
 ALLOWED_GESTURE_INTENTS = frozenset(
     {"audio.volume", "audio.mute", "audio.media", "tts.stop", "listen.cancel", "action.cancel"}
 )
+
+_TS_LOCK = threading.Lock()
+_GLOBAL_LAST_TS_MS = 0
+
+
+def _next_monotonic_ts_ms() -> int:
+    """Return a strictly monotonically increasing millisecond timestamp across calls and restarts."""
+    global _GLOBAL_LAST_TS_MS
+    now_ms = int(time.monotonic_ns() // 1_000_000)
+    with _TS_LOCK:
+        if now_ms <= _GLOBAL_LAST_TS_MS:
+            now_ms = _GLOBAL_LAST_TS_MS + 1
+        _GLOBAL_LAST_TS_MS = now_ms
+        return now_ms
+
+
+def _ensure_contiguous_rgb(rgb_frame: Any) -> Any:
+    """Coerce ndarray image buffers to contiguous uint8 RGB without breaking pure-Python mocks."""
+    if not hasattr(rgb_frame, "shape"):
+        return rgb_frame
+    try:
+        import numpy as np  # type: ignore
+
+        return np.ascontiguousarray(rgb_frame, dtype=np.uint8)
+    except Exception:
+        return rgb_frame
+
+
+def _prepare_rgb_frame(frame: Any, cv2_mod: Any, *, max_width: int = 640) -> tuple[Any, Any]:
+    """Mirror webcam frame, cap excessive capture width, and convert to contiguous RGB."""
+    frame_mirrored = frame
+    rgb = frame
+    if cv2_mod is not None:
+        try:
+            frame_mirrored = cv2_mod.flip(frame, 1)
+        except Exception:
+            frame_mirrored = frame
+
+        working = frame_mirrored
+        shape = getattr(working, "shape", None)
+        if isinstance(shape, tuple) and len(shape) >= 2:
+            h, w = int(shape[0]), int(shape[1])
+            if w > max_width > 0 and h > 0:
+                target_h = max(1, int(round((h * max_width) / float(w))))
+                resize_fn = getattr(cv2_mod, "resize", None)
+                if resize_fn is not None:
+                    try:
+                        interp = int(getattr(cv2_mod, "INTER_AREA", 3))
+                        working = resize_fn(working, (max_width, target_h), interpolation=interp)
+                        frame_mirrored = working
+                    except TypeError:
+                        try:
+                            working = resize_fn(working, (max_width, target_h))
+                            frame_mirrored = working
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+
+        channels = int(shape[2]) if isinstance(shape, tuple) and len(shape) >= 3 else 3
+        try:
+            if isinstance(shape, tuple) and len(shape) == 2:
+                gray_flag = getattr(cv2_mod, "COLOR_GRAY2RGB", None)
+                rgb = cv2_mod.cvtColor(working, gray_flag) if gray_flag is not None else working
+            elif channels == 4:
+                bgra_flag = getattr(cv2_mod, "COLOR_BGRA2RGB", None)
+                rgb = cv2_mod.cvtColor(working, bgra_flag) if bgra_flag is not None else working
+            else:
+                rgb = cv2_mod.cvtColor(working, cv2_mod.COLOR_BGR2RGB)
+        except Exception:
+            rgb = working
+            if isinstance(shape, tuple) and len(shape) >= 3 and channels >= 3:
+                try:
+                    rgb = working[:, :, :3][:, :, ::-1]
+                except Exception:
+                    rgb = working
+
+    rgb = _ensure_contiguous_rgb(rgb)
+    return frame_mirrored, rgb
 
 # Normalized Euclidean helpers on MediaPipe 21-point hand topology:
 # 0: WRIST, 4: THUMB_TIP, 5: INDEX_MCP, 6: INDEX_PIP, 8: INDEX_TIP,
@@ -366,13 +446,23 @@ class GestureClassifier:
 class _MediaPipeHandDetector:
     """Thin adapter supporting MediaPipe Tasks HandLandmarker (>=1.x) or mp.solutions.hands."""
 
-    def __init__(self, model_path: str = DEFAULT_MODEL_PATH) -> None:
+    def __init__(
+        self,
+        model_path: str = DEFAULT_MODEL_PATH,
+        *,
+        min_detection_confidence: float = 0.40,
+        min_presence_confidence: float = 0.40,
+        min_tracking_confidence: float = 0.40,
+    ) -> None:
         import mediapipe as mp  # lazy import so startup/tests require zero camera deps
 
         self._mp = mp
         self._mode = ""
         self._detector: Any = None
         self._last_ts_ms = 0
+        det_conf = max(0.1, min(0.95, float(min_detection_confidence)))
+        pres_conf = max(0.1, min(0.95, float(min_presence_confidence)))
+        trk_conf = max(0.1, min(0.95, float(min_tracking_confidence)))
 
         if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
             self._mode = "solutions"
@@ -380,8 +470,8 @@ class _MediaPipeHandDetector:
                 static_image_mode=False,
                 max_num_hands=1,
                 model_complexity=0,
-                min_detection_confidence=0.55,
-                min_tracking_confidence=0.50,
+                min_detection_confidence=det_conf,
+                min_tracking_confidence=trk_conf,
             )
             return
 
@@ -399,9 +489,9 @@ class _MediaPipeHandDetector:
                 base_options=mp_core.base_options.BaseOptions(model_asset_path=resolved),
                 running_mode=mp_vision.RunningMode.VIDEO,
                 num_hands=1,
-                min_hand_detection_confidence=0.55,
-                min_hand_presence_confidence=0.55,
-                min_tracking_confidence=0.50,
+                min_hand_detection_confidence=det_conf,
+                min_hand_presence_confidence=pres_conf,
+                min_tracking_confidence=trk_conf,
             )
             self._mode = "tasks"
             self._detector = mp_vision.HandLandmarker.create_from_options(opts)
@@ -412,41 +502,58 @@ class _MediaPipeHandDetector:
     def detect_rgb(
         self, rgb_frame: Any, timestamp_ms: int
     ) -> tuple[list[list[float]] | None, float, str]:
+        rgb_ready = _ensure_contiguous_rgb(rgb_frame)
         if self._mode == "solutions":
-            res = self._detector.process(rgb_frame)
+            res = self._detector.process(rgb_ready)
             multi = getattr(res, "multi_hand_landmarks", None)
-            if not multi:
+            if not multi or len(multi) < 1:
                 return None, 0.0, "Unknown"
-            hand = multi[0]
-            pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in hand.landmark]
+            raw_lms = getattr(multi[0], "landmark", None) or []
+            if len(raw_lms) < 21:
+                return None, 0.0, "Unknown"
+            pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in raw_lms[:21]]
             conf = 0.9
             handed_label = "Unknown"
-            handed = getattr(res, "multi_handedness", None)
-            if handed and handed[0].classification:
-                cls0 = handed[0].classification[0]
-                conf = float(getattr(cls0, "score", 0.9))
-                raw_lbl = str(getattr(cls0, "label", "") or "").strip()
-                if raw_lbl:
-                    handed_label = raw_lbl
+            try:
+                handed = getattr(res, "multi_handedness", None)
+                if handed and len(handed) > 0:
+                    cls_list = getattr(handed[0], "classification", None)
+                    if cls_list and len(cls_list) > 0:
+                        cls0 = cls_list[0]
+                        score_val = getattr(cls0, "score", 0.9)
+                        conf = float(score_val) if score_val is not None else 0.9
+                        raw_lbl = str(getattr(cls0, "label", "") or "").strip()
+                        if raw_lbl:
+                            handed_label = raw_lbl
+            except (AttributeError, IndexError, TypeError, ValueError):
+                pass
             return pts, round(conf, 3), handed_label
 
         ts_ms = max(self._last_ts_ms + 1, int(timestamp_ms))
         self._last_ts_ms = ts_ms
-        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb_frame)
+        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb_ready)
         res = self._detector.detect_for_video(mp_img, ts_ms)
         hands = getattr(res, "hand_landmarks", None)
-        if not hands:
+        if not hands or len(hands) < 1 or len(hands[0]) < 21:
             return None, 0.0, "Unknown"
-        pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in hands[0]]
+        pts = [[round(float(lm.x), 4), round(float(lm.y), 4)] for lm in hands[0][:21]]
         conf = 0.9
         handed_label = "Unknown"
-        handed = getattr(res, "handedness", None)
-        if handed and handed[0]:
-            cat0 = handed[0][0]
-            conf = float(getattr(cat0, "score", 0.9))
-            raw_lbl = str(getattr(cat0, "category_name", "") or getattr(cat0, "display_name", "") or "").strip()
-            if raw_lbl:
-                handed_label = raw_lbl
+        try:
+            handed = getattr(res, "handedness", None)
+            if handed and len(handed) > 0 and handed[0]:
+                cat0 = handed[0][0]
+                score_val = getattr(cat0, "score", 0.9)
+                conf = float(score_val) if score_val is not None else 0.9
+                raw_lbl = str(
+                    getattr(cat0, "category_name", "")
+                    or getattr(cat0, "display_name", "")
+                    or ""
+                ).strip()
+                if raw_lbl:
+                    handed_label = raw_lbl
+        except (AttributeError, IndexError, TypeError, ValueError):
+            pass
         return pts, round(conf, 3), handed_label
 
     def close(self) -> None:
@@ -469,10 +576,10 @@ class VisionGestureEngine:
         on_has_pending_confirm: Callable[[], bool] | None = None,
         classifier: GestureClassifier | None = None,
         camera_index: int = 0,
-        frame_width: int = 320,
-        frame_height: int = 240,
-        target_fps: float = 18.0,
-        emit_hz: float = 18.0,
+        frame_width: int = 640,
+        frame_height: int = 480,
+        target_fps: float = 20.0,
+        emit_hz: float = 20.0,
         model_path: str = DEFAULT_MODEL_PATH,
         show_feed: bool = False,
         capture_factory: Callable[[int], Any] | None = None,
@@ -541,7 +648,7 @@ class VisionGestureEngine:
             old_thread = self._thread
 
         if old_thread is not None and old_thread.is_alive() and threading.current_thread() is not old_thread:
-            old_thread.join(timeout=0.5)
+            old_thread.join(timeout=1.5)
 
         session_stop = threading.Event()
         self.classifier.reset()
@@ -582,6 +689,16 @@ class VisionGestureEngine:
 
         if hasattr(cap, "set"):
             try:
+                fourcc_fn = getattr(cv2_mod, "VideoWriter_fourcc", None) if cv2_mod else None
+                fourcc_prop = getattr(cv2_mod, "CAP_PROP_FOURCC", None) if cv2_mod else None
+                if fourcc_fn is not None and fourcc_prop is not None:
+                    cap.set(fourcc_prop, fourcc_fn(*"MJPG"))
+                buf_prop = getattr(cv2_mod, "CAP_PROP_BUFFERSIZE", None) if cv2_mod else None
+                if buf_prop is not None:
+                    cap.set(buf_prop, 1)
+                fps_prop = getattr(cv2_mod, "CAP_PROP_FPS", None) if cv2_mod else None
+                if fps_prop is not None:
+                    cap.set(fps_prop, 30)
                 width_prop = getattr(cv2_mod, "CAP_PROP_FRAME_WIDTH", 3) if cv2_mod else 3
                 height_prop = getattr(cv2_mod, "CAP_PROP_FRAME_HEIGHT", 4) if cv2_mod else 4
                 cap.set(width_prop, self.frame_width)
@@ -704,47 +821,79 @@ class VisionGestureEngine:
         frame_period = 1.0 / self.target_fps
         last_emit = 0.0
         last_fps_emit = time.monotonic()
-        frame_count = 0
-        t0_ms = int(time.monotonic() * 1000)
+        last_emitted_fps = -1.0
+        last_warn_ts = 0.0
+        fps_timestamps: collections.deque[float] = collections.deque(maxlen=20)
+        consecutive_read_failures = 0
+        consecutive_detect_failures = 0
 
         try:
             while not stop_event.is_set():
                 loop_start = time.monotonic()
-                ok, frame = cap.read()
+                try:
+                    ok, frame = cap.read()
+                except Exception as exc:
+                    now_err = time.monotonic()
+                    if (now_err - last_warn_ts) >= 5.0:
+                        logger.warning("[VisionGestureEngine] Camera read exception: %s", exc)
+                        last_warn_ts = now_err
+                    ok, frame = False, None
+
                 if stop_event.is_set():
                     break
                 if not ok or frame is None:
+                    consecutive_read_failures += 1
+                    if consecutive_read_failures < 12:
+                        stop_event.wait(0.03)
+                        continue
+                    err_msg = "Camera stream ended unexpectedly."
                     with self._lock:
                         self._active = False
                         self._camera_ok = False
                         self._fps = 0.0
-                        self._last_error = "Camera stream ended unexpectedly."
+                        self._last_error = err_msg
                     self._emit_vision_state()
                     self.bus.emit(
                         EventType.ERROR,
-                        {"source": "vision", "message": "Camera stream ended unexpectedly."},
+                        {"source": "vision", "message": err_msg},
                     )
                     break
+                consecutive_read_failures = 0
 
-                frame_mirrored = frame
-                rgb = frame
-                if cv2_mod is not None:
-                    try:
-                        frame_mirrored = cv2_mod.flip(frame, 1)
-                        rgb = cv2_mod.cvtColor(frame_mirrored, cv2_mod.COLOR_BGR2RGB)
-                    except Exception:
-                        frame_mirrored = frame
-                        rgb = frame
+                try:
+                    frame_mirrored, rgb = _prepare_rgb_frame(frame, cv2_mod, max_width=640)
+                    ts_ms = _next_monotonic_ts_ms()
+                    raw_det = detector.detect_rgb(rgb, ts_ms)
+                    if not isinstance(raw_det, (tuple, list)):
+                        raise TypeError(f"Unexpected detector return type: {type(raw_det).__name__}")
+                    if len(raw_det) >= 3:
+                        landmarks, confidence, handedness = raw_det[0], raw_det[1], str(raw_det[2])
+                    elif len(raw_det) >= 2:
+                        landmarks, confidence = raw_det[0], raw_det[1]
+                        handedness = "Unknown"
+                    else:
+                        raise ValueError("Detector returned fewer than 2 items.")
+                    consecutive_detect_failures = 0
+                except Exception as exc:
+                    consecutive_detect_failures += 1
+                    now_err = time.monotonic()
+                    if (now_err - last_warn_ts) >= 5.0:
+                        logger.warning("[VisionGestureEngine] Hand detection error: %s", exc)
+                        last_warn_ts = now_err
+                    if consecutive_detect_failures >= 5:
+                        err_msg = f"Hand detector failed: {exc}"
+                        with self._lock:
+                            self._active = False
+                            self._camera_ok = False
+                            self._fps = 0.0
+                            self._last_error = err_msg
+                        self._emit_vision_state()
+                        self.bus.emit(EventType.ERROR, {"source": "vision", "message": err_msg})
+                        break
+                    stop_event.wait(0.02)
+                    continue
 
                 now = time.monotonic()
-                ts_ms = max(1, int(now * 1000) - t0_ms)
-                raw_det = detector.detect_rgb(rgb, ts_ms)
-                if len(raw_det) >= 3:
-                    landmarks, confidence, handedness = raw_det[0], raw_det[1], str(raw_det[2])
-                else:
-                    landmarks, confidence = raw_det[0], raw_det[1]
-                    handedness = "Unknown"
-
                 cur_state = self.bus.current_state
                 speaking = cur_state == AssistantState.SPEAKING
                 listening = cur_state == AssistantState.LISTENING
@@ -783,13 +932,22 @@ class VisionGestureEngine:
                             except Exception as exc:
                                 logger.warning("[VisionGestureEngine] Gesture action failed: %s", exc)
 
-                frame_count += 1
-                fps_elapsed = now - last_fps_emit
-                if fps_elapsed >= 1.0 and not stop_event.is_set():
+                fps_timestamps.append(now)
+                cur_fps = 0.0
+                if len(fps_timestamps) >= 2:
+                    span = max(1e-3, fps_timestamps[-1] - fps_timestamps[0])
+                    cur_fps = min(60.0, (len(fps_timestamps) - 1) / span)
+                if cur_fps > 0.0:
                     with self._lock:
-                        self._fps = frame_count / fps_elapsed
-                    frame_count = 0
+                        self._fps = cur_fps
+
+                if (
+                    len(fps_timestamps) >= 2
+                    and not stop_event.is_set()
+                    and (now - last_fps_emit >= 0.50 or abs(cur_fps - last_emitted_fps) >= 2.0)
+                ):
                     last_fps_emit = now
+                    last_emitted_fps = cur_fps
                     self._emit_vision_state()
 
                 if (now - last_emit) >= self.emit_interval_s and not stop_event.is_set():
@@ -809,6 +967,7 @@ class VisionGestureEngine:
                             "gesture": result.gesture,
                             "confidence": result.confidence,
                             "pinch_pct": result.pinch_pct,
+                            "fps": round(cur_fps, 1),
                             "frame_b64": frame_b64,
                         },
                         record_history=False,

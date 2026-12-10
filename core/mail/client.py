@@ -11,13 +11,16 @@ Security invariants:
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import html
 import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable, Sequence
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -194,6 +197,7 @@ class ReadOnlyGmailClient:
         scopes: Sequence[str] | str | None = None,
         timeout_s: float = 5.0,
         urlopen_fn: Callable[..., Any] | None = None,
+        now_fn: Callable[[], float] | None = None,
     ) -> None:
         self.scopes = validate_readonly_scopes(scopes)
         self.store = store
@@ -203,6 +207,9 @@ class ReadOnlyGmailClient:
         )
         self.timeout_s = max(0.5, float(timeout_s))
         self._urlopen = urlopen_fn or urllib.request.urlopen
+        self._now_fn = now_fn or time.time
+        self._cached_access_token: str | None = None
+        self._cached_expires_at: float | None = None
 
     def __repr__(self) -> str:
         return f"ReadOnlyGmailClient(configured={self.is_configured()}, scope={self.scopes[0]!r})"
@@ -233,7 +240,44 @@ class ReadOnlyGmailClient:
             return False
         return bool(str(tok.get("token") or tok.get("access_token") or tok.get("refresh_token") or "").strip())
 
-    def _get_access_token(self) -> tuple[str | None, str | None]:
+    @staticmethod
+    def _parse_token_expiry(tok: dict[str, Any]) -> float | None:
+        raw_exp = tok.get("expires_at")
+        if raw_exp is not None and not isinstance(raw_exp, bool):
+            try:
+                return float(raw_exp)
+            except (TypeError, ValueError):
+                if isinstance(raw_exp, str):
+                    try:
+                        iso = raw_exp.strip().replace("Z", "+00:00")
+                        dt = datetime.fromisoformat(iso)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        return dt.timestamp()
+                    except ValueError:
+                        pass
+
+        raw_expiry = tok.get("expiry")
+        if isinstance(raw_expiry, str) and raw_expiry.strip():
+            try:
+                iso = raw_expiry.strip().replace("Z", "+00:00")
+                dt = datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                pass
+
+        raw_in = tok.get("expires_in")
+        raw_issued = tok.get("obtained_at") or tok.get("created_at") or tok.get("issued_at")
+        if raw_in is not None and raw_issued is not None:
+            try:
+                return float(raw_issued) + float(raw_in)
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def _get_access_token(self, *, force_refresh: bool = False) -> tuple[str | None, str | None]:
         tok = self._load_json_dict(self.token_path)
         if tok is None:
             return None, "OAuth token not configured."
@@ -241,11 +285,40 @@ class ReadOnlyGmailClient:
         raw_scopes = tok.get("scopes") if "scopes" in tok else tok.get("scope")
         require_explicit_readonly_scopes(raw_scopes)
 
+        now_ts = float(self._now_fn())
+        refresh_token = str(tok.get("refresh_token") or "").strip()
+
+        if (
+            not force_refresh
+            and self._cached_access_token
+            and (self._cached_expires_at is None or now_ts < (self._cached_expires_at - 60.0))
+        ):
+            return self._cached_access_token, None
+
         access_token = str(tok.get("token") or tok.get("access_token") or "").strip()
-        if access_token:
+        exp_ts = self._parse_token_expiry(tok)
+        expiring_soon = exp_ts is not None and now_ts >= (exp_ts - 60.0)
+        already_expired = exp_ts is not None and now_ts >= exp_ts
+
+        if access_token and not force_refresh and not expiring_soon:
+            self._cached_access_token = access_token
+            self._cached_expires_at = exp_ts
             return access_token, None
 
-        refresh_token = str(tok.get("refresh_token") or "").strip()
+        if (force_refresh or expiring_soon) and refresh_token:
+            new_tok, err = self._refresh_access_token(tok, refresh_token)
+            if new_tok:
+                return new_tok, None
+            if access_token and not already_expired and not force_refresh:
+                return access_token, None
+            return None, err
+
+        if access_token and not already_expired and not force_refresh:
+            return access_token, None
+
+        if already_expired:
+            return None, "OAuth access token expired and no refresh_token is available."
+
         if not refresh_token:
             return None, "OAuth access token missing."
 
@@ -286,6 +359,35 @@ class ReadOnlyGmailClient:
             return None, "OAuth refresh response lacked access_token."
         if refreshed.get("scope"):
             validate_readonly_scopes(refreshed.get("scope"))
+
+        now_ts = float(self._now_fn())
+        new_exp_ts: float | None = None
+        if refreshed.get("expires_in") is not None:
+            try:
+                new_exp_ts = now_ts + max(0.0, float(refreshed["expires_in"]))
+            except (TypeError, ValueError):
+                new_exp_ts = None
+
+        self._cached_access_token = new_token
+        self._cached_expires_at = new_exp_ts
+
+        # Persist refreshed access token cleanly back to token_path when possible
+        if self.token_path.is_file():
+            try:
+                updated = dict(tok)
+                if "token" in updated:
+                    updated["token"] = new_token
+                else:
+                    updated["access_token"] = new_token
+                if refreshed.get("refresh_token"):
+                    updated["refresh_token"] = str(refreshed["refresh_token"]).strip()
+                if new_exp_ts is not None:
+                    updated["expires_at"] = new_exp_ts
+                    updated["expiry"] = datetime.fromtimestamp(new_exp_ts, tz=timezone.utc).isoformat()
+                self.token_path.write_text(json.dumps(updated), encoding="utf-8")
+            except OSError:
+                pass
+
         return new_token, None
 
     def _api_get_json(self, path_and_query: str, access_token: str) -> dict[str, Any]:
@@ -302,19 +404,37 @@ class ReadOnlyGmailClient:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         return data if isinstance(data, dict) else {}
 
-    def fetch_message_ids(self, *, max_results: int = 20, query: str = "") -> tuple[list[str], str | None]:
-        """List recent Gmail message IDs in read-only mode."""
+    def _api_get_with_retry(self, path_and_query: str) -> tuple[dict[str, Any] | None, str | None]:
         token, err = self._get_access_token()
         if not token:
-            return [], err
+            return None, err
+        try:
+            return self._api_get_json(path_and_query, token), None
+        except urllib.error.HTTPError as http_err:
+            if getattr(http_err, "code", None) == 401:
+                self._cached_access_token = None
+                self._cached_expires_at = None
+                fresh_tok, ref_err = self._get_access_token(force_refresh=True)
+                if fresh_tok:
+                    try:
+                        return self._api_get_json(path_and_query, fresh_tok), None
+                    except Exception as retry_exc:
+                        return None, str(retry_exc)
+                if ref_err:
+                    return None, ref_err
+            return None, str(http_err)
+        except Exception as exc:
+            return None, str(exc)
+
+    def fetch_message_ids(self, *, max_results: int = 20, query: str = "") -> tuple[list[str], str | None]:
+        """List recent Gmail message IDs in read-only mode."""
         params = {"maxResults": str(max(1, min(50, int(max_results))))}
         if query.strip():
             params["q"] = query.strip()
         qs = urllib.parse.urlencode(params)
-        try:
-            payload = self._api_get_json(f"messages?{qs}", token)
-        except Exception as exc:
-            return [], f"Gmail list unavailable: {exc}"
+        payload, err = self._api_get_with_retry(f"messages?{qs}")
+        if err is not None or payload is None:
+            return [], f"Gmail list unavailable: {err or 'unknown error'}"
         ids = [
             str(m.get("id")).strip()
             for m in (payload.get("messages") or [])
@@ -327,14 +447,10 @@ class ReadOnlyGmailClient:
         clean_id = (msg_id or "").strip()
         if not clean_id:
             return None, "Empty msg_id."
-        token, err = self._get_access_token()
-        if not token:
-            return None, err
         safe_id = urllib.parse.quote(clean_id, safe="")
-        try:
-            raw_msg = self._api_get_json(f"messages/{safe_id}?format=full", token)
-        except Exception as exc:
-            return None, f"Gmail read unavailable: {exc}"
+        raw_msg, err = self._api_get_with_retry(f"messages/{safe_id}?format=full")
+        if err is not None or raw_msg is None:
+            return None, f"Gmail read unavailable: {err or 'unknown error'}"
         parsed = _parse_gmail_message(raw_msg)
         return (parsed if parsed.get("msg_id") else None), None
 

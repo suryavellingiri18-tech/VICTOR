@@ -43,7 +43,17 @@ logger = logging.getLogger("victor.llm.brain")
 _TOOL_SYSTEM_INSTRUCTION = (
     "\n\nYou have access to strictly allowlisted local assistant tools. "
     "Use them only when needed to inspect or control safe local state, never "
-    "invent unlisted tools, and give a concise final answer from tool outputs."
+    "invent unlisted tools, NEVER claim a device/file/app action succeeded unless "
+    "a real tool call executed in this turn, and give a concise final answer from tool outputs."
+)
+
+_NO_HALLUCINATED_ACTION_INSTRUCTION = (
+    "\n\nStrict Action Honesty Rule: No device-control tools are executing for this turn. "
+    "NEVER claim you performed a local device action—such as pausing, skipping, resuming, or "
+    "playing music/media, changing or muting volume, opening or closing apps or windows, "
+    "modifying files, or toggling hand tracking/camera—unless a real tool call actually ran "
+    "in this turn and confirmed success. If asked for an unhandled control request, state "
+    "plainly that it was not executed."
 )
 
 _MEMORY_HONESTY_INSTRUCTION = (
@@ -198,9 +208,54 @@ def _provider_is_ready(provider: BaseLLM | None) -> bool:
 
 
 _FILE_ACTION_RE = re.compile(
-    r"\b(?:read|open|inspect|list|show|write|save|create)\b.*\b(?:file|files|folder|directory|document|documents|note|notes|image|photo|picture|video|svg)\b",
+    r"\b(?:read|open|inspect|list|show|write|save|create|search)\b.*\b(?:file|files|folder|directory|document|documents|docs|note|notes|image|photo|picture|video|svg)\b",
     re.IGNORECASE,
 )
+_ACTION_CLAIM_RE = re.compile(
+    r"(?:"
+    r"\b(?:the\s+|your\s+)?(?:music|song|track|audio|playback|media|video|volume|sound|"
+    r"workstation|pc|laptop|computer|screen|app|application|window|camera|vision|hand[\s-]+tracking|"
+    r"chrome|brave|vscode|notepad|calculator|terminal|powershell|explorer|settings|spotify|"
+    r"file|folder|wi-?fi|bluetooth|brightness|document|mic|microphone)\s+"
+    r"(?:has\s+been|have\s+been|was|is\s+now)\s+"
+    r"(?:playing(?:\s+again)?|paused|stopped|resumed|played|skipped|muted|unmuted|turned\s+(?:up|down|on|off)|"
+    r"raised|lowered|adjusted|set|opened|launched|started|closed|minimized|maximized|restored|snapped|"
+    r"locked|enabled|disabled|deleted|written|saved|moved|indexed|back\s+on|running)\b"
+    r"|"
+    r"\b(?:the\s+|your\s+)?(?:music|song|track|audio|playback|media|mic|microphone)\s+"
+    r"(?:is\s+playing\s+again|is\s+back\s+on|resumed|skipped)\b"
+    r"|"
+    r"\bvolume\s+(?:is\s+now\b|adjusted\b|set\s+to\s+\d+)"
+    r"|"
+    r"\b(?:i(?:'ve|\s+have)?\s+(?:now\s+|just\s+|already\s+)?|"
+    r"done[,!.\s]+(?:i(?:'ve|\s+have)?\s+)?)"
+    r"(?:paused|stopped|resumed|skipped|muted|unmuted|opened|launched|closed|minimized|maximized|"
+    r"snapped|locked|turned\s+(?:up|down|on|off)|raised|lowered|enabled|disabled|set)\s+"
+    r"(?:the\s+|your\s+|that\s+|it\b|\d+|"
+    r"(?:chrome|brave|vscode|notepad|calculator|terminal|powershell|explorer|settings|spotify|"
+    r"vision|camera|music|playback|workstation)\b)"
+    r")",
+    re.IGNORECASE,
+)
+_ACTION_CLAIM_DEVICE_RE = _ACTION_CLAIM_RE
+_ACTION_CLAIM_NEGATIVE_RE = re.compile(
+    r"\b(?:didn't|did\s+not|haven't|have\s+not|cannot|can't|couldn't|could\s+not|"
+    r"unable|won't|will\s+not|wouldn't|never|failed|blocked|denied|not\s+allowlisted|"
+    r"wasn't|were\s+not|not\s+executed|didn't\s+run)\b",
+    re.IGNORECASE,
+)
+
+
+def _verify_action_claim(text: str, collected_results: Sequence[Mapping[str, Any]] | None) -> str:
+    """Replace unverified device-action completion claims when zero tools succeeded in the turn."""
+    clean = (text or "").strip()
+    if not clean:
+        return clean
+    if collected_results and any(isinstance(item, Mapping) and bool(item.get("ok")) for item in collected_results):
+        return clean
+    if _ACTION_CLAIM_RE.search(clean) and not _ACTION_CLAIM_NEGATIVE_RE.search(clean):
+        return "I didn't run that action, so I can't say it's done."
+    return clean
 _MEDIA_ACTION_RE = re.compile(
     r"\b(?:resize|crop|vectorize|transcribe|reframe|extract\s+audio|remove\s+background|convert)\b.*\b(?:image|photo|picture|png|jpg|jpeg|webp|svg|video|mp4|mov|srt)\b",
     re.IGNORECASE,
@@ -502,9 +557,6 @@ class HybridLLMBrain:
         if public_or_local or clean_live or clean_memory:
             sys_prompt = f"{sys_prompt}{_ANTI_CONFLATION_INSTRUCTION}"
 
-        if clean_live:
-            sys_prompt = f"{sys_prompt}\n\n[Live Context]\n{clean_live}"
-
         live_web_snippet = ""
         user_message_content = prompt_text
         if should_lookup:
@@ -567,6 +619,11 @@ class HybridLLMBrain:
 
         if active_tools:
             sys_prompt = f"{sys_prompt}{_TOOL_SYSTEM_INSTRUCTION}"
+        else:
+            sys_prompt = f"{sys_prompt}{_NO_HALLUCINATED_ACTION_INSTRUCTION}"
+
+        if clean_live:
+            sys_prompt = f"{sys_prompt}\n\n[Live Context]\n{clean_live}"
 
         if clean_memory:
             if len(clean_memory) > 600:
@@ -660,7 +717,7 @@ class HybridLLMBrain:
                                 "error": str(tool_exc),
                             }
                         collected_results.append(tool_out)
-                        if (tool_out.get("tool") or tc.name).strip().lower() == "file_read" and tool_out.get("ok"):
+                        if (tool_out.get("tool") or tc.name).strip().lower() in {"file_read", "search_local_docs"} and tool_out.get("ok"):
                             self._history_tainted = True
                             rag_tainted = True
                             effective_local_only = True
@@ -730,6 +787,7 @@ class HybridLLMBrain:
                         )
                 if not final_text and collected_results:
                     final_text = self._synthesize_from_tool_results(collected_results)
+                final_text = _verify_action_claim(final_text, collected_results)
 
                 used_fallback = idx > 0
                 prev_topic = self._active_topic

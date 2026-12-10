@@ -404,5 +404,530 @@ class Stage8BVisionMailMediaTests(unittest.TestCase):
                 mail_store.close()
 
 
+class Stage8B1VisionAndNaturalReflexTests(unittest.TestCase):
+    def test_vision_monotonic_timestamps_across_restarts_and_real_fps(self) -> None:
+        bus = EventBus()
+        vision_states: list[dict[str, Any]] = []
+        hand_events: list[dict[str, Any]] = []
+        bus.subscribe(
+            lambda ev: (
+                vision_states.append(dict(ev.payload))
+                if ev.type == EventType.VISION_STATE
+                else hand_events.append(dict(ev.payload))
+                if ev.type == EventType.HAND_LANDMARKS
+                else None
+            )
+        )
+
+        ts_seen: list[int] = []
+        hand = _base_hand(pinch=True)
+
+        class _RecordingDetector:
+            def detect_rgb(self, _rgb: Any, ts_ms: int) -> tuple[list[list[float]] | None, float, str]:
+                ts_seen.append(int(ts_ms))
+                return hand, 0.92, "Left"
+
+            def close(self) -> None:
+                pass
+
+        shared_det = _RecordingDetector()
+        engine = VisionGestureEngine(
+            bus,
+            capture_factory=lambda _i: _MockCapture(opened=True),
+            detector_factory=lambda: shared_det,
+            target_fps=25.0,
+            emit_hz=20.0,
+        )
+
+        # First session
+        st1 = engine.set_enabled(True)
+        self.assertTrue(st1["active"])
+        time.sleep(0.18)
+        engine.stop()
+        first_count = len(ts_seen)
+        self.assertGreaterEqual(first_count, 2)
+
+        # Restart session: timestamps MUST stay strictly monotonically increasing
+        st2 = engine.set_enabled(True)
+        self.assertTrue(st2["active"])
+        time.sleep(0.18)
+        engine.stop()
+
+        self.assertGreater(len(ts_seen), first_count + 1)
+        self.assertTrue(
+            all(b > a for a, b in zip(ts_seen, ts_seen[1:])),
+            f"Non-monotonic timestamps observed: {ts_seen}",
+        )
+        measured_fps = [float(s.get("fps") or 0.0) for s in vision_states]
+        self.assertTrue(any(fps > 1.5 for fps in measured_fps), f"Expected >1.5 fps, got {measured_fps}")
+        detected_ev = [e for e in hand_events if e.get("detected")]
+        self.assertTrue(detected_ev)
+        self.assertEqual(len(detected_ev[-1]["landmarks"]), 21)
+
+    def test_vision_prepare_rgb_downscales_and_keeps_contiguous_uint8(self) -> None:
+        import cv2
+        import numpy as np
+        from core.vision.gesture_engine import _prepare_rgb_frame
+
+        oversized_bgr = np.zeros((720, 1280, 3), dtype=np.uint8)
+        mirrored, rgb = _prepare_rgb_frame(oversized_bgr, cv2, max_width=640)
+        self.assertEqual(mirrored.shape, (360, 640, 3))
+        self.assertEqual(rgb.shape, (360, 640, 3))
+        self.assertEqual(rgb.dtype, np.uint8)
+        self.assertTrue(rgb.flags["C_CONTIGUOUS"])
+
+    def test_vision_worker_exposes_persistent_detector_error_without_silent_crash(self) -> None:
+        bus = EventBus()
+        errors: list[dict[str, Any]] = []
+        bus.subscribe(lambda ev: errors.append(dict(ev.payload)) if ev.type == EventType.ERROR else None)
+
+        class _ExplodingDetector:
+            def detect_rgb(self, _rgb: Any, _ts_ms: int) -> tuple[list[list[float]] | None, float, str]:
+                raise RuntimeError("mock delegate error")
+
+            def close(self) -> None:
+                pass
+
+        engine = VisionGestureEngine(
+            bus,
+            capture_factory=lambda _i: _MockCapture(opened=True),
+            detector_factory=lambda: _ExplodingDetector(),
+            target_fps=25.0,
+            emit_hz=20.0,
+        )
+        engine.set_enabled(True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and engine.is_active:
+            time.sleep(0.02)
+
+        st = engine.get_state_payload()
+        self.assertFalse(st["active"])
+        self.assertFalse(st["camera_ok"])
+        self.assertIn("mock delegate error", str(st["error"] or ""))
+        self.assertTrue(any("mock delegate error" in str(e.get("message", "")) for e in errors))
+
+    def test_natural_language_reflex_coverage_and_dispatch(self) -> None:
+        router = IntentRouter()
+        cases = [
+            ("pause that", "audio.media", {"action": "play_pause"}),
+            ("stop it", "audio.media", {"action": "play_pause"}),
+            ("resume that", "audio.media", {"action": "play_pause"}),
+            ("play it", "audio.media", {"action": "play_pause"}),
+            ("continue playing", "audio.media", {"action": "play_pause"}),
+            ("unpause that", "audio.media", {"action": "play_pause"}),
+            ("skip this", "audio.media", {"action": "next"}),
+            ("next one", "audio.media", {"action": "next"}),
+            ("go back a song", "audio.media", {"action": "prev"}),
+            ("replay this", "audio.media", {"action": "prev"}),
+            ("restart the track", "audio.media", {"action": "prev"}),
+            ("what's playing", "media.now_playing", {}),
+            ("who sings this", "media.now_playing", {}),
+            ("name of this song", "media.now_playing", {}),
+            ("what track is this", "media.now_playing", {}),
+            ("what artist is playing", "media.now_playing", {}),
+            ("mute that", "audio.mute", {"mute": True}),
+            ("mute it", "audio.mute", {"mute": True}),
+            ("unmute that", "audio.mute", {"mute": False}),
+            ("unmute it", "audio.mute", {"mute": False}),
+            ("turn it up", "audio.volume", {"action": "up"}),
+            ("turn it down", "audio.volume", {"action": "down"}),
+            ("louder", "audio.volume", {"action": "up"}),
+            ("quieter", "audio.volume", {"action": "down"}),
+            ("raise volume", "audio.volume", {"action": "up"}),
+            ("lower volume", "audio.volume", {"action": "down"}),
+            ("set volume to 45", "audio.volume", {"action": "set", "level": 45}),
+            ("volume 30", "audio.volume", {"action": "set", "level": 30}),
+            ("what time is it", "system.time", {}),
+            ("what's the date", "system.date", {}),
+            ("battery level", "system.info", {"metric": "battery"}),
+            ("how much battery", "system.info", {"metric": "battery"}),
+            ("cpu usage", "system.info", {"metric": "cpu"}),
+            ("ram usage", "system.info", {"metric": "ram"}),
+            ("gpu usage", "system.info", {"metric": "gpu"}),
+            ("turn on hand tracking", "vision.control", {"enabled": True}),
+            ("turn off hand tracking", "vision.control", {"enabled": False}),
+            ("enable gestures", "vision.control", {"enabled": True}),
+            ("disable gestures", "vision.control", {"enabled": False}),
+            ("start vision", "vision.control", {"enabled": True}),
+            ("stop vision", "vision.control", {"enabled": False}),
+            ("close camera", "vision.control", {"enabled": False}),
+        ]
+
+        for phrase, expected_intent, expected_args in cases:
+            with self.subTest(phrase=phrase):
+                res = router.classify(phrase)
+                self.assertEqual(res.route, RouteType.REFLEX)
+                self.assertEqual(res.intent, expected_intent)
+                for k, v in expected_args.items():
+                    self.assertEqual(res.args.get(k), v)
+
+        # Bare confirmation stop/cancel remain untouched
+        self.assertEqual(router.classify("stop").intent, "confirm.no")
+        self.assertEqual(router.classify("cancel").intent, "confirm.no")
+
+        # Deterministic dispatch for system.info and vision.control without LLM
+        vision_calls: list[bool] = []
+        handler = SystemReflexHandler(
+            action_backend=MockSystemActionBackend(),
+            telemetry_fn=lambda: {
+                "cpu_pct": 14.5,
+                "ram_pct": 48.0,
+                "ram_used_gb": 15.4,
+                "ram_total_gb": 32.0,
+                "gpu_pct": 9.0,
+                "vram_used_mb": 1024,
+                "vram_total_mb": 8192,
+                "has_battery": True,
+                "battery_pct": 87,
+                "battery_plugged_in": True,
+                "battery_charging": True,
+            },
+        )
+        disp = ReflexDispatcher(
+            system_handler=handler,
+            on_vision_control=lambda en: (vision_calls.append(en) or True, "Hand tracking turned off." if not en else "Hand tracking enabled."),
+        )
+        bat = disp.dispatch(router.classify("how much battery"))
+        self.assertTrue(bat.handled)
+        self.assertIn("87%", bat.response_text)
+        cpu = disp.dispatch(router.classify("cpu usage"))
+        self.assertIn("14.5%", cpu.response_text)
+        ram = disp.dispatch(router.classify("ram usage"))
+        self.assertIn("48.0%", ram.response_text)
+        gpu = disp.dispatch(router.classify("gpu usage"))
+        self.assertIn("9.0%", gpu.response_text)
+
+        vis_off = disp.dispatch(router.classify("turn off hand tracking"))
+        self.assertTrue(vis_off.handled)
+        self.assertEqual(vision_calls, [False])
+
+    def test_brain_general_conversation_injects_no_hallucinated_action_rule(self) -> None:
+        ollama = _RecordingProvider("ollama", reply="Here is a clean joke.")
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": ollama},
+        )
+        res = brain.ask("tell me a short joke")
+        self.assertEqual(res.text, "Here is a clean joke.")
+        self.assertEqual(len(ollama.calls), 1)
+        self.assertIsNone(ollama.calls[0]["tools"])
+        sys_msg = ollama.calls[0]["messages"][0].content
+        self.assertIn("Strict Action Honesty Rule", sys_msg)
+        self.assertIn("NEVER claim you performed a local device action", sys_msg)
+
+
+class Stage8B2ColdStartAndGuardrailTests(unittest.TestCase):
+    def test_empty_rag_detection_auto_index_and_batch_locking(self) -> None:
+        from email.message import Message
+        from core.llm.contracts import LLMToolCall
+        from core.llm.tools import AllowlistedToolExecutor
+        from core.rag import LocalRAGIndexer, LocalRAGRetriever
+
+        router = IntentRouter()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty_dir = root / "empty_docs"
+            empty_dir.mkdir()
+            db_empty = root / "rag_empty.db"
+            prof_empty = PolicyProfile(allowed_dirs=(empty_dir,), audit_log_path=root / "audit.log")
+            eng_empty = PolicyEngine(prof_empty)
+            idx_empty = LocalRAGIndexer(db_empty, policy_engine=eng_empty)
+            ret_empty = LocalRAGRetriever(db_empty, indexer=idx_empty, policy_engine=eng_empty)
+            try:
+                disp = ReflexDispatcher(policy_engine=eng_empty, rag_retriever=ret_empty)
+                res_empty = disp.dispatch(router.classify("search my documents for budget"))
+                self.assertTrue(res_empty.handled)
+                self.assertEqual(res_empty.data["indexed_count"], 0)
+                self.assertIn("Local document index is empty (0 files indexed)", res_empty.response_text)
+                self.assertIn("--index-rag", res_empty.response_text)
+                self.assertNotIn("matching snippets", res_empty.response_text)
+
+                exe = AllowlistedToolExecutor(
+                    math_evaluator=None,
+                    system_handler=SystemReflexHandler(),
+                    window_handler=None,
+                    policy_engine=eng_empty,
+                    audit_logger=AuditLogger(prof_empty.audit_log_path),
+                    rag_retriever=ret_empty,
+                )
+                tool_empty = exe(LLMToolCall(id="rag1", name="search_local_docs", arguments={"query": "budget"}))
+                self.assertTrue(tool_empty["ok"])
+                self.assertEqual(tool_empty["indexed_count"], 0)
+                self.assertIn("Local document index is empty (0 files indexed)", tool_empty["message"])
+            finally:
+                idx_empty.close()
+
+            # Populated folder with empty DB -> bounded auto-index triggers on rag.search + stays local_only
+            docs_dir = root / "docs"
+            docs_dir.mkdir()
+            for i in range(5):
+                (docs_dir / f"note_{i}.txt").write_text(
+                    f"Quarter {i} budget milestone target alpha_{i}.",
+                    encoding="utf-8",
+                )
+            db_pop = root / "rag_pop.db"
+            prof_pop = PolicyProfile(allowed_dirs=(docs_dir,), audit_log_path=root / "audit2.log")
+            eng_pop = PolicyEngine(prof_pop)
+            idx_pop = LocalRAGIndexer(db_pop, policy_engine=eng_pop)
+            ret_pop = LocalRAGRetriever(db_pop, indexer=idx_pop, policy_engine=eng_pop)
+            try:
+                ollama = _RecordingProvider("ollama", reply="Quarter 2 milestone target is alpha_2.")
+                cloud = _RecordingProvider("cloud")
+                brain = HybridLLMBrain(
+                    config=LLMConfig(provider_order=("cloud", "ollama")),
+                    providers={"ollama": ollama, "cloud": cloud},
+                )
+                disp_pop = ReflexDispatcher(policy_engine=eng_pop, rag_retriever=ret_pop, llm=brain)
+                res_auto = disp_pop.dispatch(router.classify("search my documents for alpha_2"))
+                self.assertTrue(res_auto.handled)
+                self.assertGreaterEqual(ret_pop.count_documents(), 5)
+                self.assertEqual(len(ollama.calls), 1)
+                self.assertEqual(len(cloud.calls), 0)
+                self.assertIn("alpha_2", res_auto.response_text)
+
+                # Explicit rag.index routes cleanly and respects batched commits with lock release
+                for phrase in ("index my documents", "index local files", "refresh document index"):
+                    r = router.classify(phrase)
+                    self.assertEqual(r.route, RouteType.REFLEX)
+                    self.assertEqual(r.intent, "rag.index")
+                res_idx = disp_pop.dispatch(router.classify("index my documents"))
+                self.assertTrue(res_idx.handled)
+                self.assertEqual(res_idx.data["total_documents"], 5)
+
+                # Verify batched commit calls _flush_batch multiple times when batch_size=2
+                flushed_batches: list[int] = []
+                orig_flush = idx_pop._flush_batch
+
+                def spy_flush(batch: list[Any]) -> int:
+                    flushed_batches.append(len(batch))
+                    return orig_flush(batch)
+
+                (docs_dir / "extra.md").write_text("extra batch doc", encoding="utf-8")
+                idx_pop._flush_batch = spy_flush  # type: ignore[method-assign]
+                with idx_pop._lock:
+                    idx_pop._require_conn().execute("DELETE FROM documents;")
+                    idx_pop._require_conn().execute("DELETE FROM docs_fts;")
+                    idx_pop._require_conn().commit()
+                idx_pop.index_directories(batch_size=2)
+                self.assertEqual(sum(flushed_batches), 6)
+                self.assertEqual(flushed_batches, [2, 2, 2])
+            finally:
+                idx_pop.close()
+
+    def test_mail_oauth_token_expiry_refresh_and_http_401_retry(self) -> None:
+        from email.message import Message
+        import io
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = MailStore(root / "mail.db")
+            creds_file = root / "creds.json"
+            creds_file.write_text(
+                json.dumps({"installed": {"client_id": "cid-1", "client_secret": "csec-1"}}),
+                encoding="utf-8",
+            )
+            tok_file = root / "token.json"
+            now_holder = [1_700_000_000.0]
+
+            # 1) Expiring within 60s -> proactive refresh before Gmail GET
+            tok_file.write_text(
+                json.dumps(
+                    {
+                        "access_token": "ya29.expiring-soon",
+                        "refresh_token": "1//refresh-abc",
+                        "expires_at": now_holder[0] + 30.0,
+                        "scope": GMAIL_READONLY_SCOPE,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            seen_auth_headers: list[str] = []
+            refresh_calls: list[str] = []
+
+            def fake_urlopen_proactive(req: Any, timeout: float = 5.0) -> _HttpResp:
+                if "oauth2.googleapis.com/token" in req.full_url:
+                    refresh_calls.append(req.full_url)
+                    return _HttpResp(
+                        {
+                            "access_token": "ya29.fresh-token-1",
+                            "expires_in": 3600,
+                            "scope": GMAIL_READONLY_SCOPE,
+                        }
+                    )
+                seen_auth_headers.append(req.headers.get("Authorization", ""))
+                return _HttpResp({"messages": []})
+
+            client1 = ReadOnlyGmailClient(
+                store=store,
+                credentials_path=creds_file,
+                token_path=tok_file,
+                urlopen_fn=fake_urlopen_proactive,
+                now_fn=lambda: now_holder[0],
+            )
+            ids1, err1 = client1.fetch_message_ids()
+            self.assertIsNone(err1)
+            self.assertEqual(ids1, [])
+            self.assertEqual(len(refresh_calls), 1)
+            self.assertEqual(seen_auth_headers, ["Bearer ya29.fresh-token-1"])
+
+            # 2) Valid timestamp locally, but server rejects with HTTP 401 -> 1x refresh & 1x retry
+            tok_file.write_text(
+                json.dumps(
+                    {
+                        "access_token": "ya29.revoked-early",
+                        "refresh_token": "1//refresh-xyz",
+                        "expires_at": now_holder[0] + 1800.0,
+                        "scope": GMAIL_READONLY_SCOPE,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            auth2: list[str] = []
+            refresh2: list[str] = []
+
+            def fake_urlopen_401(req: Any, timeout: float = 5.0) -> _HttpResp:
+                if "oauth2.googleapis.com/token" in req.full_url:
+                    refresh2.append(req.full_url)
+                    return _HttpResp(
+                        {
+                            "access_token": "ya29.retried-token-2",
+                            "expires_in": 3600,
+                            "scope": GMAIL_READONLY_SCOPE,
+                        }
+                    )
+                hdr = req.headers.get("Authorization", "")
+                auth2.append(hdr)
+                if hdr == "Bearer ya29.revoked-early":
+                    raise urllib.error.HTTPError(
+                        req.full_url,
+                        401,
+                        "Unauthorized",
+                        Message(),
+                        io.BytesIO(b"{}"),
+                    )
+                return _HttpResp({"messages": [{"id": "m-401-ok"}]})
+
+            client2 = ReadOnlyGmailClient(
+                store=store,
+                credentials_path=creds_file,
+                token_path=tok_file,
+                urlopen_fn=fake_urlopen_401,
+                now_fn=lambda: now_holder[0],
+            )
+            ids2, err2 = client2.fetch_message_ids()
+            self.assertIsNone(err2)
+            self.assertEqual(ids2, ["m-401-ok"])
+            self.assertEqual(len(refresh2), 1)
+            self.assertEqual(auth2, ["Bearer ya29.revoked-early", "Bearer ya29.retried-token-2"])
+            store.close()
+
+    def test_weather_unconfigured_fast_system_status_and_app_policy_clarity(self) -> None:
+        from core.llm.contracts import LLMToolCall
+        from core.llm.tools import AllowlistedToolExecutor
+
+        router = IntentRouter()
+        llm_calls = 0
+
+        class _NeverCallBrain:
+            def ask(self, *_args: Any, **_kwargs: Any) -> Any:
+                nonlocal llm_calls
+                llm_calls += 1
+                raise AssertionError("Weather unconfigured / system status should not hit LLM")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prof = PolicyProfile(allowed_dirs=(root,), audit_log_path=root / "audit.log")
+            eng = PolicyEngine(prof)
+            disp = ReflexDispatcher(
+                llm=_NeverCallBrain(),
+                policy_engine=eng,
+                on_vision_status=lambda: {"active": False, "fps": 0.0, "error": None},
+            )
+
+            # Weather unconfigured prompts cleanly without hitting LLM
+            for w_q in ("what's the weather", "weather forecast"):
+                r_w = router.classify(w_q)
+                self.assertEqual(r_w.route, RouteType.REFLEX)
+                self.assertEqual(r_w.intent, "weather.check")
+                res_w = disp.dispatch(r_w)
+                self.assertTrue(res_w.handled)
+                self.assertIn("Set city", res_w.response_text)
+                self.assertIn("Weather tile", res_w.response_text)
+            # Preserves conversation route on "show me the weather"
+            self.assertEqual(router.classify("show me the weather").route, RouteType.CONVERSATION)
+
+            # Fast < 10ms system.status / system.doctor / health check without LLM
+            for s_q, exp_intent in (
+                ("system status", "system.status"),
+                ("run doctor", "system.doctor"),
+                ("health check", "system.status"),
+            ):
+                r_s = router.classify(s_q)
+                self.assertEqual(r_s.intent, exp_intent)
+                t0 = time.perf_counter()
+                res_s = disp.dispatch(r_s)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertTrue(res_s.handled)
+                self.assertIn("Policy:", res_s.response_text)
+                self.assertIn("RAG:", res_s.response_text)
+                self.assertIn("Mail:", res_s.response_text)
+                self.assertIn("Vision:", res_s.response_text)
+                self.assertIn("GPU:", res_s.response_text)
+                self.assertLess(elapsed_ms, 25.0)
+            self.assertEqual(llm_calls, 0)
+
+            # Unknown app-open lists allowed apps cleanly on both reflex and tool executor
+            res_app = disp.dispatch(router.classify("open spotify"))
+            self.assertFalse(res_app.handled)
+            self.assertIn("not allowlisted", res_app.response_text)
+            self.assertIn("chrome", res_app.response_text)
+            self.assertIn("notepad", res_app.response_text)
+
+            exe = AllowlistedToolExecutor(
+                math_evaluator=None,
+                system_handler=SystemReflexHandler(action_backend=MockSystemActionBackend()),
+                window_handler=None,
+                policy_engine=eng,
+                audit_logger=AuditLogger(prof.audit_log_path),
+            )
+            tool_app = exe(LLMToolCall(id="app1", name="open_app", arguments={"app": "spotify"}))
+            self.assertFalse(tool_app["ok"])
+            self.assertTrue(tool_app["policy_blocked"])
+            self.assertIn("not allowlisted", tool_app["error"])
+            self.assertIn("Allowed apps:", tool_app["error"])
+
+    def test_verify_action_claim_and_unhandled_imperative_guard(self) -> None:
+        # 1) Unverified false action completion claims when zero tools succeeded get replaced
+        lying_ollama = _RecordingProvider("ollama", reply="The music has been paused.")
+        brain = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": lying_ollama},
+        )
+        res = brain.ask("please help pause the playlist vibe")
+        self.assertEqual(res.text, "I didn't run that action, so I can't say it's done.")
+
+        # Legitimate refusal / denial wording is preserved cleanly
+        refusal_ollama = _RecordingProvider("ollama", reply="I didn't pause playback because no control ran.")
+        brain_refuse = HybridLLMBrain(
+            config=LLMConfig(provider_order=("ollama",)),
+            providers={"ollama": refusal_ollama},
+        )
+        res_refuse = brain_refuse.ask("did you pause playback")
+        self.assertIn("didn't pause playback", res_refuse.text)
+
+        # 2) Unmatched imperative hardware/OS/email-write commands fail closed in IntentRouter
+        router = IntentRouter()
+        for cmd in (
+            "turn off bluetooth",
+            "set brightness to 40",
+            "restart the pc",
+            "send an email to alex saying hello",
+        ):
+            r = router.classify(cmd)
+            self.assertEqual(r.route, RouteType.AMBIGUOUS, msg=f"Expected AMBIGUOUS for {cmd!r}")
+            self.assertEqual(r.intent, "ambiguous.unhandled_action")
+
+
 if __name__ == "__main__":
     unittest.main()

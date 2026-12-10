@@ -45,6 +45,10 @@ export const GestureWindow = memo(function GestureWindow({
   const feedImgRef = useRef<HTMLImageElement | null>(null);
   const lastFrameB64Ref = useRef<string | null>(null);
   const hasDecodedFrameRef = useRef(false);
+  const needsDrawRef = useRef(true);
+  const lastDrawnHandRef = useRef<HandLandmarksState | null>(null);
+  const lastDrawnVisRef = useRef<VisionState | null>(null);
+  const lastDrawnThemeRef = useRef<ThemeMode | null>(null);
   const latestRef = useRef({ theme, visionState, handLandmarks, handLandmarksRef });
   latestRef.current = { theme, visionState, handLandmarks, handLandmarksRef };
 
@@ -75,10 +79,25 @@ export const GestureWindow = memo(function GestureWindow({
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
-    if (canvas.width !== pw || canvas.height !== ph) {
+    const sizeChanged = canvas.width !== pw || canvas.height !== ph;
+    if (sizeChanged) {
       canvas.width = pw;
       canvas.height = ph;
     }
+
+    if (
+      !sizeChanged &&
+      !needsDrawRef.current &&
+      curHand === lastDrawnHandRef.current &&
+      curVis === lastDrawnVisRef.current &&
+      curTheme === lastDrawnThemeRef.current
+    ) {
+      return;
+    }
+    needsDrawRef.current = false;
+    lastDrawnHandRef.current = curHand;
+    lastDrawnVisRef.current = curVis;
+    lastDrawnThemeRef.current = curTheme;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
@@ -95,6 +114,7 @@ export const GestureWindow = memo(function GestureWindow({
       const img = feedImgRef.current;
       img.onload = () => {
         hasDecodedFrameRef.current = true;
+        needsDrawRef.current = true;
       };
       img.src = `data:image/jpeg;base64,${nextB64}`;
     }

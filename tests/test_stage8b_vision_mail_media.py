@@ -109,7 +109,7 @@ class _RecordingProvider:
 
 class Stage8BVisionMailMediaTests(unittest.TestCase):
     def test_phase_metadata_updated_to_8b(self) -> None:
-        self.assertTrue(__phase__.startswith("8B"))
+        self.assertTrue(__phase__.startswith(("8B", "8C")))
 
     def test_vision_defaults_to_lightweight_landmarks_without_jpeg_feed(self) -> None:
         bus = EventBus()

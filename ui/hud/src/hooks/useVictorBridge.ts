@@ -1,5 +1,6 @@
 import { RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { isDemoQueryParamEnabled, VictorMockBridge } from "../demo/mockBridge";
+import { getWsBootstrap, isTauriRuntime } from "../tauri/bridge";
 import {
   AssistantState,
   FeedEntry,
@@ -8,6 +9,7 @@ import {
   MemoryFact,
   PendingConfirmationState,
   PersistedTurn,
+  SetupStatusSnapshot,
   TaskFlowState,
   TaskItem,
   TelemetrySnapshot,
@@ -101,6 +103,7 @@ export interface VictorBridgeHook {
   persistedTurns: PersistedTurn[];
   taskFlow: TaskFlowState | null;
   pendingConfirmation: PendingConfirmationState | null;
+  setupStatus: SetupStatusSnapshot | null;
   seq: number;
   wsUrl: string;
   isDemoMode: boolean;
@@ -124,6 +127,8 @@ export interface VictorBridgeHook {
   sendSetVision: (enabled: boolean, showFeed?: boolean) => boolean;
   sendSetVisionFeed: (enabled: boolean) => boolean;
   sendSyncArchive: () => boolean;
+  sendGetSetupStatus: () => boolean;
+  sendIndexRag: () => boolean;
   sendMemoryDelete: (target: { id?: number; query?: string }) => boolean;
   sendMemoryClear: () => boolean;
   sendTaskAdd: (title: string, dueHint?: string) => boolean;
@@ -166,8 +171,12 @@ function extractAndStripHashToken(): string {
 
 export function useVictorBridge(): VictorBridgeHook {
   const params = new URLSearchParams(window.location.search);
-  const port = params.get("port") || "8765";
-  const wsUrl = `ws://127.0.0.1:${port}`;
+  const initialPort = params.get("port") || "8765";
+  const [wsPort, setWsPort] = useState<string>(initialPort);
+  const [bootstrapReady, setBootstrapReady] = useState<boolean>(
+    () => !isTauriRuntime() || Boolean(extractAndStripHashToken()),
+  );
+  const wsUrl = `ws://127.0.0.1:${wsPort}`;
   const tokenRef = useRef<string>(extractAndStripHashToken());
 
   const [isDemoMode, setIsDemoMode] = useState<boolean>(isDemoQueryParamEnabled);
@@ -201,6 +210,7 @@ export function useVictorBridge(): VictorBridgeHook {
   const [persistedTurns, setPersistedTurns] = useState<PersistedTurn[]>([]);
   const [taskFlow, setTaskFlow] = useState<TaskFlowState | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmationState | null>(null);
+  const [setupStatus, setSetupStatus] = useState<SetupStatusSnapshot | null>(null);
   const [seq, setSeq] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -695,6 +705,11 @@ export function useVictorBridge(): VictorBridgeHook {
       return;
     }
 
+    if (ev.type === "SETUP_STATUS") {
+      setSetupStatus(p as unknown as SetupStatusSnapshot);
+      return;
+    }
+
     if (ev.type === "SYSTEM_NOTICE" && !fromSnapshot) {
       if (p.cancelled === true) {
         setPendingConfirmation(null);
@@ -800,6 +815,25 @@ export function useVictorBridge(): VictorBridgeHook {
   }, [applyEvent]);
 
   useEffect(() => {
+    if (bootstrapReady || isDemoMode) return;
+    let active = true;
+    void getWsBootstrap().then((boot) => {
+      if (!active) return;
+      if (boot?.wsToken) {
+        tokenRef.current = boot.wsToken;
+        cachedBridgeToken = boot.wsToken;
+      }
+      if (boot?.wsPort) {
+        setWsPort(String(boot.wsPort));
+      }
+      setBootstrapReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [bootstrapReady, isDemoMode]);
+
+  useEffect(() => {
     let disposed = false;
 
     if (isDemoMode) {
@@ -812,6 +846,10 @@ export function useVictorBridge(): VictorBridgeHook {
         disposed = true;
         stopMockBridge();
       };
+    }
+
+    if (!bootstrapReady) {
+      return undefined;
     }
 
     demoModeRef.current = false;
@@ -844,6 +882,7 @@ export function useVictorBridge(): VictorBridgeHook {
         setStateReason("Bridge online");
         try {
           ws.send(JSON.stringify({ cmd: "sync_archive" }));
+          ws.send(JSON.stringify({ cmd: "get_setup_status" }));
         } catch {
           // Ignore sync failure if socket closed immediately
         }
@@ -893,6 +932,7 @@ export function useVictorBridge(): VictorBridgeHook {
     };
   }, [
     applyEvent,
+    bootstrapReady,
     closeActiveWebSocket,
     ensureMockBridgeRunning,
     isDemoMode,
@@ -1146,6 +1186,14 @@ export function useVictorBridge(): VictorBridgeHook {
     [sendPayload],
   );
 
+  const sendGetSetupStatus = useCallback((): boolean => {
+    return sendPayload({ cmd: "get_setup_status" });
+  }, [sendPayload]);
+
+  const sendIndexRag = useCallback((): boolean => {
+    return sendPayload({ cmd: "index_rag" });
+  }, [sendPayload]);
+
   const latestResponse =
     [...feed].reverse().find((item) => item.kind === "assistant" || item.kind === "error") ?? null;
 
@@ -1184,6 +1232,7 @@ export function useVictorBridge(): VictorBridgeHook {
     persistedTurns,
     taskFlow,
     pendingConfirmation,
+    setupStatus,
     seq,
     wsUrl,
     isDemoMode,
@@ -1207,6 +1256,8 @@ export function useVictorBridge(): VictorBridgeHook {
     sendSetVision,
     sendSetVisionFeed,
     sendSyncArchive,
+    sendGetSetupStatus,
+    sendIndexRag,
     sendMemoryDelete,
     sendMemoryClear,
     sendTaskAdd,

@@ -7,6 +7,7 @@ interface GestureWindowProps {
   visionState: VisionState;
   handLandmarks: HandLandmarksState;
   handLandmarksRef?: RefObject<HandLandmarksState>;
+  paused?: boolean;
   onToggleFeed: () => void;
   onTurnOff: () => void;
 }
@@ -38,6 +39,7 @@ export const GestureWindow = memo(function GestureWindow({
   visionState,
   handLandmarks,
   handLandmarksRef,
+  paused = false,
   onToggleFeed,
   onTurnOff,
 }: GestureWindowProps) {
@@ -241,8 +243,11 @@ export const GestureWindow = memo(function GestureWindow({
     ctx.restore();
   }, []);
 
-  // Continuous ref-driven requestAnimationFrame loop (zero 20Hz React re-renders)
+  // Continuous ref-driven requestAnimationFrame loop (zero 20Hz React re-renders, paused in Standby)
   useEffect(() => {
+    if (paused) {
+      return undefined;
+    }
     let rafId = 0;
     const tick = () => {
       if (!document.hidden) {
@@ -255,7 +260,7 @@ export const GestureWindow = memo(function GestureWindow({
       window.cancelAnimationFrame(rafId);
       clearCanvas();
     };
-  }, [drawFrame, clearCanvas]);
+  }, [drawFrame, clearCanvas, paused]);
 
   const gestureLabel = GESTURE_LABELS[handLandmarks.gesture] || handLandmarks.gesture;
 

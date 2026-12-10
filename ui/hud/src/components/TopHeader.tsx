@@ -12,6 +12,9 @@ interface TopHeaderProps {
   isDemoMode?: boolean;
   onToggleDemoMode?: () => void;
   onOpenPalette?: () => void;
+  onOpenSetup?: () => void;
+  standbyMode?: boolean;
+  onEnterStandby?: () => void;
 }
 
 const PRESET_OPTIONS: ReadonlyArray<{ id: HudPreset; label: string; title: string }> = [
@@ -31,6 +34,9 @@ export const TopHeader = memo(function TopHeader({
   isDemoMode = false,
   onToggleDemoMode,
   onOpenPalette,
+  onOpenSetup,
+  standbyMode = false,
+  onEnterStandby,
 }: TopHeaderProps) {
   const [logoFallback, setLogoFallback] = useState(false);
   const resolvedMode: BridgeConnectionMode =
@@ -95,6 +101,28 @@ export const TopHeader = memo(function TopHeader({
             aria-pressed="true"
           >
             Exit Demo
+          </button>
+        )}
+
+        {onOpenSetup && (
+          <button
+            type="button"
+            className="icon-pill specular-rim"
+            onClick={onOpenSetup}
+            title="Open VICTOR Setup & VRAM Cookbook"
+          >
+            Setup
+          </button>
+        )}
+
+        {onEnterStandby && (
+          <button
+            type="button"
+            className={`icon-pill specular-rim ${standbyMode ? "active" : ""}`}
+            onClick={onEnterStandby}
+            title="Hide HUD to grey Standby tray (~0% GPU) · Ctrl+Space to summon"
+          >
+            Standby
           </button>
         )}
 

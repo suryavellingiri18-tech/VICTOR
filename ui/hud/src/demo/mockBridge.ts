@@ -465,6 +465,54 @@ export class VictorMockBridge {
       return true;
     }
 
+    if (cmd === "get_setup_status") {
+      this.emit(
+        this.nextEvent("SETUP_STATUS", {
+          app_name: "VICTOR",
+          version: "0.8.0-alpha",
+          cloud_only: false,
+          ollama: {
+            base_url: "http://localhost:11434",
+            configured_model: "llama3.2:3b",
+            reachable: true,
+            model_present: true,
+            keep_alive: "30m",
+          },
+          cookbook: {
+            configured_model: "llama3.2:3b",
+            keep_alive: "30m",
+            vram_total_gb: 6.0,
+            ram_total_gb: 16.0,
+            est_model_vram_gb: 2.43,
+            fit_status: "fit",
+            spill_risk: false,
+            reason: "Fits cleanly in VRAM (2.4 GB est / 6.0 GB GPU).",
+            recommended_models: [
+              { name: "qwen2.5:1.5b", params_b: 1.5, est_vram_gb: 1.5, tier: "ultra-fast", note: "Instant reflex & light Q&A" },
+              { name: "llama3.2:3b", params_b: 3.2, est_vram_gb: 2.5, tier: "balanced", note: "Fast daily voice + RAG assistant" },
+              { name: "qwen2.5-coder:3b", params_b: 3.0, est_vram_gb: 2.4, tier: "coding", note: "Fast local coding helper" },
+            ],
+          },
+          mail: { exists: true, messages: 2, oauth_configured: false },
+          rag: { exists: true, documents: 14 },
+          cloud_keys: { groq: true, nim: false, gemini: true },
+        }),
+      );
+      return true;
+    }
+
+    if (cmd === "index_rag") {
+      this.emit(
+        this.nextEvent("TOOL_CALLED", {
+          tool_name: "index_rag",
+          ok: true,
+          summary: "Indexed 14 local documents into victor_rag.db (demo).",
+          intent: "rag.index",
+        }),
+      );
+      return true;
+    }
+
     if (cmd === "ask") {
       const text = String(payload.text || "").trim();
       if (!text) return false;

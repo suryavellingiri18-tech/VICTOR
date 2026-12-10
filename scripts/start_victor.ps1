@@ -5,7 +5,8 @@ param(
     [string]$TtsEngine = "auto",
     [string]$TtsVoice = "bm_george",
     [switch]$Vision,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$CloudOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,8 +25,11 @@ $backendArgs = @("-m", "core.main", "--hud", "--ws-port", "$WsPort", "--tts-engi
 if ($TtsVoice) {
     $backendArgs += @("--tts-voice", $TtsVoice)
 }
-if ($Vision) {
+if ($Vision -and -not $CloudOnly) {
     $backendArgs += "--vision"
+}
+if ($CloudOnly) {
+    $backendArgs += "--cloud-only"
 }
 
 $backendProc = $null

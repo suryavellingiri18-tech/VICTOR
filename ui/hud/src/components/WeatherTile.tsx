@@ -471,6 +471,17 @@ export function WeatherTile({ theme }: { theme: ThemeMode }) {
   const [reading, setReading] = useState<WeatherReading | null>(null);
 
   useEffect(() => {
+    const onCityUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ city?: string }>).detail;
+      const nextCity = typeof detail?.city === "string" ? detail.city : "";
+      setCity(nextCity);
+      setDraftCity(nextCity);
+    };
+    window.addEventListener("victor:weather-city-updated", onCityUpdated);
+    return () => window.removeEventListener("victor:weather-city-updated", onCityUpdated);
+  }, []);
+
+  useEffect(() => {
     if (!city.trim()) {
       setReading(null);
       setErrorText(null);

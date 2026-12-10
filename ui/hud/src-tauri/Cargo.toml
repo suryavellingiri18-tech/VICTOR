@@ -1,0 +1,20 @@
+[package]
+name = "victor-hud"
+version = "0.8.0-alpha"
+description = "VICTOR Native Desktop HUD (Tauri v2)"
+authors = ["VICTOR"]
+edition = "2021"
+
+[lib]
+name = "victor_hud_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.2"

@@ -11,6 +11,7 @@ import { MediaTile } from "./components/MediaTile";
 import { NotificationsTile } from "./components/NotificationsTile";
 import { Orb } from "./components/Orb";
 import { QuickActionsDock } from "./components/QuickActionsDock";
+import { SETUP_STORAGE_KEY, SetupWizard } from "./components/SetupWizard";
 import { TaskStageBar } from "./components/TaskStageBar";
 import {
   BatteryTile,
@@ -22,6 +23,7 @@ import { VoiceWaveform, WaveformMode } from "./components/VoiceWaveform";
 import { WeatherTile } from "./components/WeatherTile";
 import { WorldMapBackdrop } from "./components/WorldMapBackdrop";
 import { useVictorBridge } from "./hooks/useVictorBridge";
+import { isTauriRuntime, listenTauriEvent, setStandbyMode as invokeStandbyMode, syncActivityStrip } from "./tauri/bridge";
 import { BackdropMode, HudPreset, OrbVisualState, ThemeMode } from "./types/events";
 import { FeltSfxKind, playFeltSfx } from "./utils/feltSfx";
 
@@ -77,6 +79,17 @@ export function App() {
   const [archiveTab, setArchiveTab] = useState<ArchiveTab | null>(null);
   const [radialOpen, setRadialOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [setupOpen, setSetupOpen] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("demo") === "1" || sp.get("demo") === "true") return false;
+      return window.localStorage.getItem(SETUP_STORAGE_KEY) !== "1";
+    } catch {
+      return false;
+    }
+  });
+  const [standbyMode, setStandbyMode] = useState(false);
   const [promptFocused, setPromptFocused] = useState(false);
   const [waveformModeOverride, setWaveformModeOverride] = useState<WaveformMode | null>(() => {
     try {
@@ -230,6 +243,42 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [paletteOpen, radialOpen, responseOpen, archiveTab, bridge, handleToggleVision]);
 
+  // Tauri native events: Standby toggle, Ctrl+Space summon focus, Activity Strip cancel
+  useEffect(() => {
+    if (!isTauriRuntime()) return undefined;
+    const unlisteners: Array<() => void> = [];
+    void Promise.all([
+      listenTauriEvent<boolean>("victor://standby-changed", (nextStandby) => {
+        setStandbyMode(Boolean(nextStandby));
+      }),
+      listenTauriEvent<void>("victor://focus-prompt", () => {
+        setStandbyMode(false);
+        window.requestAnimationFrame(() => commandInputRef.current?.focus());
+      }),
+      listenTauriEvent<void>("victor://activity-cancel", () => {
+        if (bridge.pendingConfirmation) {
+          bridge.sendCancelAction(bridge.pendingConfirmation.action_id);
+        } else if (bridge.assistantState === "LISTENING") {
+          bridge.sendCancelListen();
+        } else if (bridge.assistantState === "SPEAKING") {
+          bridge.sendStopTts();
+        } else {
+          bridge.sendCancelAction();
+        }
+      }),
+    ]).then((fns) => {
+      unlisteners.push(...fns);
+    });
+    return () => {
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [bridge]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void syncActivityStrip(bridge.assistantState, bridge.stateReason, standbyMode);
+  }, [bridge.assistantState, bridge.stateReason, standbyMode]);
+
   useEffect(() => {
     if (!bridge.isInteractive) {
       setVisionRequested(false);
@@ -333,6 +382,29 @@ export function App() {
   const handleFocusChange = useCallback((focused: boolean) => setPromptFocused(focused), []);
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
+  const handleOpenSetup = useCallback(() => setSetupOpen(true), []);
+  const handleCloseSetup = useCallback((markComplete: boolean) => {
+    if (markComplete) {
+      try {
+        window.localStorage.setItem(SETUP_STORAGE_KEY, "1");
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setSetupOpen(false);
+  }, []);
+  const handleEnterStandby = useCallback(() => {
+    setStandbyMode(true);
+    if (isTauriRuntime()) {
+      void invokeStandbyMode(true, false);
+    }
+  }, []);
+  const handleExitStandby = useCallback(() => {
+    setStandbyMode(false);
+    if (isTauriRuntime()) {
+      void invokeStandbyMode(false, true);
+    }
+  }, []);
 
   const handleSubmitAsk = useCallback(
     (text: string, anchorRect?: DOMRect) => {
@@ -469,6 +541,9 @@ export function App() {
           isDemoMode={bridge.isDemoMode}
           onToggleDemoMode={bridge.toggleDemoMode}
           onOpenPalette={handleOpenPalette}
+          onOpenSetup={handleOpenSetup}
+          standbyMode={standbyMode}
+          onEnterStandby={standbyMode ? handleExitStandby : handleEnterStandby}
         />
 
         <LeftDock
@@ -511,6 +586,7 @@ export function App() {
                     visionState={bridge.visionState}
                     handLandmarks={bridge.handLandmarks}
                     handLandmarksRef={bridge.handLandmarksRef}
+                    paused={standbyMode}
                     onToggleFeed={() => bridge.sendSetVisionFeed(!bridge.visionState.show_feed)}
                     onTurnOff={() => handleToggleVision(false)}
                   />
@@ -556,7 +632,7 @@ export function App() {
                   connected={isInteractive}
                   theme={theme}
                   impulseSeq={orbImpulseSeq}
-                  throttled={promptFocused || drawerActive}
+                  throttled={promptFocused || drawerActive || standbyMode}
                   onClickOrb={handleOrbClick}
                 />
                 <VoiceWaveform
@@ -565,7 +641,7 @@ export function App() {
                   micLevel={bridge.micLevel}
                   mode={effectiveWaveformMode}
                   onToggleMode={handleToggleWaveformMode}
-                  paused={promptFocused}
+                  paused={promptFocused || standbyMode}
                 />
               </div>
 
@@ -742,6 +818,19 @@ export function App() {
           onToggleDemoMode={bridge.toggleDemoMode}
           onClearMemory={bridge.sendMemoryClear}
           onOpenArchiveTab={handleOpenArchiveTab}
+          onOpenSetup={handleOpenSetup}
+          onEnterStandby={handleEnterStandby}
+          onIndexRag={bridge.sendIndexRag}
+        />
+        <SetupWizard
+          open={setupOpen}
+          theme={theme}
+          connected={isInteractive}
+          isDemoMode={bridge.isDemoMode}
+          setupStatus={bridge.setupStatus}
+          onRefreshStatus={bridge.sendGetSetupStatus}
+          onIndexRag={bridge.sendIndexRag}
+          onClose={handleCloseSetup}
         />
       </div>
     </ClickSpark>

@@ -155,6 +155,7 @@ class _HudBridgeController:
         policy_engine: Any | None = None,
         audit_logger: Any | None = None,
         tool_executor: Any | None = None,
+        cloud_only: bool = False,
     ) -> None:
         from core.events import EventType, SystemTelemetrySampler, WebSocketEventBridge
         from core.policy import AuditLogger, PolicyEngine
@@ -179,6 +180,7 @@ class _HudBridgeController:
         self.policy_engine = policy_engine or PolicyEngine()
         self.audit_logger = audit_logger or AuditLogger(self.policy_engine.profile.audit_log_path)
         self.tool_executor = tool_executor
+        self._cloud_only = bool(cloud_only)
         self.sampler = telemetry_sampler or SystemTelemetrySampler(bus)
         self.vision = vision_engine or VisionGestureEngine(
             bus,
@@ -493,6 +495,77 @@ class _HudBridgeController:
             except RuntimeError:
                 pass
             return
+
+        if name == "get_setup_status":
+            try:
+                self._executor.submit(self._run_setup_status_safe)
+            except RuntimeError:
+                pass
+            return
+
+        if name == "index_rag":
+            try:
+                self._executor.submit(self._run_index_rag_safe)
+            except RuntimeError:
+                pass
+            return
+
+    def _run_setup_status_safe(self) -> None:
+        if self._closing:
+            return
+        try:
+            doctor = run_doctor_check()
+            payload = {
+                "app_name": doctor.get("app_name"),
+                "version": doctor.get("version"),
+                "cloud_only": self._cloud_only,
+                "ollama": {
+                    "base_url": doctor["ollama"].get("base_url"),
+                    "configured_model": doctor["ollama"].get("configured_model"),
+                    "reachable": bool(doctor["ollama"].get("reachable")),
+                    "model_present": bool(doctor["ollama"].get("model_present")),
+                    "keep_alive": doctor["ollama"].get("keep_alive"),
+                },
+                "cookbook": doctor.get("cookbook") or {},
+                "mail": doctor.get("mail") or {},
+                "rag": doctor.get("rag") or {},
+                "cloud_keys": {
+                    "groq": doctor["env"]["keys"].get("VICTOR_CLOUD_API_KEY") == "SET",
+                    "nim": doctor["env"]["keys"].get("VICTOR_NIM_API_KEY") == "SET",
+                    "gemini": doctor["env"]["keys"].get("VICTOR_GEMINI_API_KEY") == "SET",
+                },
+            }
+            self.bus.emit(self._event_type.SETUP_STATUS, payload)
+        except Exception as exc:
+            self.bus.emit(self._event_type.ERROR, {"source": "setup_status", "message": str(exc)})
+
+    def _run_index_rag_safe(self) -> None:
+        if self._closing:
+            return
+        try:
+            from core.rag import LocalRAGIndexer
+
+            indexer = LocalRAGIndexer()
+            try:
+                stats = indexer.index_directories()
+                totals = indexer.get_stats()
+            finally:
+                indexer.close()
+            msg = (
+                f"Indexed {stats['indexed']} local file(s) "
+                f"(unchanged={stats['skipped_unchanged']}, total={totals['documents']})."
+            )
+            self.bus.emit(
+                self._event_type.TOOL_CALLED,
+                {"tool_name": "index_rag", "ok": True, "summary": msg, "intent": "rag.index"},
+            )
+            self.bus.emit(
+                self._event_type.SYSTEM_NOTICE,
+                {"source": "rag", "message": msg},
+            )
+            self._run_setup_status_safe()
+        except Exception as exc:
+            self.bus.emit(self._event_type.ERROR, {"source": "rag", "message": str(exc)})
 
     def _run_ask_safe(self, text: str) -> None:
         if self._closing or self._on_ask is None:
@@ -1496,6 +1569,7 @@ def run_hud_cli(
     voice_session: Any | None = None,
     voice_output: bool = True,
     prewarm: bool | None = None,
+    cloud_only: bool = False,
 ) -> int:
     """Run headless HUD backend (EventBus + WebSocketEventBridge + Telemetry + Opt-In Voice)."""
     from core.audio import HudVoiceSession
@@ -1509,6 +1583,9 @@ def run_hud_cli(
     )
     from core.router import IntentRouter
 
+    effective_vision = False if cloud_only else bool(vision_enabled)
+    effective_tts_engine = tts_engine if (tts_engine is not None or not cloud_only) else "sapi"
+
     router = IntentRouter()
     owns_memory_store = False
     active_memory_store = memory_store
@@ -1516,7 +1593,7 @@ def run_hud_cli(
         if active_memory_store is None:
             active_memory_store = MemoryStore()
             owns_memory_store = True
-        brain = HybridLLMBrain.from_env()
+        brain = HybridLLMBrain.from_env(cloud_only=cloud_only)
         active_dispatcher = ReflexDispatcher(
             system_handler=SystemReflexHandler(action_backend=create_default_system_backend()),
             llm=brain,
@@ -1568,7 +1645,7 @@ def run_hud_cli(
             "hud_voice",
             idle_on_complete=not active_voice_session.voice_output_enabled,
         ),
-        tts_engine=tts_engine,
+        tts_engine=effective_tts_engine,
         tts_voice=tts_voice,
         voice_name=voice_name,
         voice_output_enabled=voice_output,
@@ -1612,19 +1689,20 @@ def run_hud_cli(
         output_fn=output_fn,
         telemetry_sampler=telemetry_sampler,
         vision_engine=vision_engine,
-        vision_enabled=vision_enabled,
+        vision_enabled=effective_vision,
         memory_store=active_memory_store,
         confirmation_store=active_dispatcher.confirmation_store,
         policy_engine=getattr(active_dispatcher, "policy_engine", None),
         audit_logger=getattr(active_dispatcher, "audit_logger", None),
         tool_executor=getattr(active_dispatcher, "_tool_executor", None),
+        cloud_only=cloud_only,
     )
     active_dispatcher.on_store_confirm = hud_ctrl.execute_confirmed_pending
     active_dispatcher.on_confirm_required = lambda payload: bus.emit(EventType.CONFIRM_REQUIRED, payload)
     active_dispatcher.on_vision_control = hud_ctrl.control_vision
     active_dispatcher.on_vision_feed = hud_ctrl.control_vision_feed
     active_dispatcher.on_vision_status = hud_ctrl.vision.get_state_payload
-    should_prewarm = (dispatcher is None) if prewarm is None else bool(prewarm)
+    should_prewarm = False if cloud_only else ((dispatcher is None) if prewarm is None else bool(prewarm))
     prewarm_stop = threading.Event()
 
     def _run_background_prewarm() -> None:
@@ -1732,6 +1810,11 @@ def run_doctor_check(
 
     ollama_url = os.environ.get("VICTOR_OLLAMA_BASE_URL", "http://localhost:11434").strip() or "http://localhost:11434"
     ollama_model = os.environ.get("VICTOR_OLLAMA_MODEL", "llama3.2:3b").strip() or "llama3.2:3b"
+    ollama_keep_alive = os.environ.get("VICTOR_OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
+    try:
+        ollama_num_ctx = max(512, int(os.environ.get("VICTOR_OLLAMA_NUM_CTX", "2048").strip() or "2048"))
+    except ValueError:
+        ollama_num_ctx = 2048
     parsed_ollama = urllib.parse.urlsplit(ollama_url)
     o_host = parsed_ollama.hostname or "127.0.0.1"
     o_port = parsed_ollama.port or (443 if parsed_ollama.scheme == "https" else 80)
@@ -1741,6 +1824,7 @@ def run_doctor_check(
     ollama_reachable = False
     model_present = False
     ollama_models: list[str] = []
+    ollama_model_sizes: dict[str, int] = {}
     ollama_error: str | None = None
     try:
         sock = probe_fn((o_host, o_port), timeout=0.8)
@@ -1754,7 +1838,10 @@ def run_doctor_check(
         tags_data = json.loads(raw_tags)
         for item in tags_data.get("models", []) if isinstance(tags_data, dict) else []:
             if isinstance(item, dict) and item.get("name"):
-                ollama_models.append(str(item["name"]))
+                m_name = str(item["name"])
+                ollama_models.append(m_name)
+                if isinstance(item.get("size"), int) and item["size"] > 0:
+                    ollama_model_sizes[m_name] = int(item["size"])
         model_present = any(
             m == ollama_model or m.split(":", 1)[0] == ollama_model.split(":", 1)[0]
             for m in ollama_models
@@ -1915,7 +2002,15 @@ def run_doctor_check(
 
     import importlib.util
     import shutil
+    from core.llm.cookbook import detect_host_cookbook
     from core.self_dev import SelfDevWorkspace
+
+    cookbook_status = detect_host_cookbook(
+        ollama_model,
+        installed_model_sizes=ollama_model_sizes,
+        num_ctx=ollama_num_ctx,
+        keep_alive=ollama_keep_alive,
+    )
 
     media_status = {
         "pillow": bool(importlib.util.find_spec("PIL")),
@@ -1936,11 +2031,13 @@ def run_doctor_check(
         "ollama": {
             "base_url": ollama_url,
             "configured_model": ollama_model,
+            "keep_alive": ollama_keep_alive,
             "reachable": ollama_reachable,
             "model_present": model_present,
             "installed_models": ollama_models,
             "error": ollama_error,
         },
+        "cookbook": cookbook_status,
         "kokoro": kokoro_status,
         "audio": audio_status,
         "memory_db": db_status,
@@ -1982,7 +2079,10 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         if oll["reachable"]
         else f"OFFLINE ({oll['error'] or 'unreachable'})"
     )
-    lines.append(f"[Ollama] {oll['base_url']} -> {oll_state}")
+    lines.append(f"[Ollama] {oll['base_url']} -> {oll_state} | keep_alive={oll.get('keep_alive', '30m')}")
+    cb = report.get("cookbook")
+    if isinstance(cb, dict):
+        lines.append(f"[Cookbook] {cb.get('fit_status', 'unknown').upper()} | {cb.get('reason', '')}")
     lines.append(
         f"[Kokoro] pkg={'OK' if kok['package_installed'] else 'MISSING'} | "
         f"models={'READY' if kok['model_ready'] else 'MISSING'}"
@@ -2143,6 +2243,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Opt-in webcam 21-landmark hand gesture control on startup (default: off).",
     )
+    parser.add_argument(
+        "--cloud-only",
+        action="store_true",
+        default=False,
+        help="Zero-GPU tryout mode: skip local Ollama/Kokoro/Whisper/Vision startup and use cloud APIs.",
+    )
     return parser
 
 
@@ -2177,6 +2283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tts_engine=args.tts_engine,
             tts_voice=args.tts_voice,
             voice_name=args.voice_name,
+            cloud_only=args.cloud_only,
         )
 
     if args.doctor:

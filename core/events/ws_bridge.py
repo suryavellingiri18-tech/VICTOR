@@ -33,7 +33,13 @@ logger = logging.getLogger("victor.events.ws_bridge")
 
 DEFAULT_HUD_HOST = "127.0.0.1"
 DEFAULT_HUD_PORT = 8765
-DEFAULT_HUD_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
+DEFAULT_HUD_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+)
 DEFAULT_AUTH_TIMEOUT_S = 5.0
 DEFAULT_IDLE_TIMEOUT_S = 90.0
 DEFAULT_HEADER_TIMEOUT_S = 5.0

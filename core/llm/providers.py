@@ -188,6 +188,14 @@ def _scrub_and_clip_error_body(raw_body: str, max_chars: int = 320) -> str:
     return scrubbed
 
 
+def _normalize_keep_alive(raw: Any, default: str = "30m") -> str:
+    """Normalize Ollama keep_alive duration string without permitting malformed control chars."""
+    text = str(raw if raw is not None else "").strip()
+    if not text or any(ord(ch) < 32 for ch in text):
+        return default
+    return text
+
+
 def _parse_retry_after_seconds(headers: Any) -> float | None:
     if headers is None:
         return None
@@ -326,11 +334,12 @@ class OllamaLLM(BaseLLM):
             num_predict = max(default_predict, 768) if is_coding_query(last_user) else default_predict
 
         url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
+        keep_alive = _normalize_keep_alive(getattr(self.config, "ollama_keep_alive", "30m"))
         payload: dict[str, Any] = {
             "model": self.config.ollama_model,
             "messages": _serialize_ollama_messages(messages),
             "stream": False,
-            "keep_alive": getattr(self.config, "ollama_keep_alive", "30m") or "30m",
+            "keep_alive": keep_alive,
             "options": {
                 "temperature": temperature,
                 "num_ctx": num_ctx,
@@ -370,11 +379,12 @@ class OllamaLLM(BaseLLM):
         try:
             self._probe_reachable()
             url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
+            keep_alive = _normalize_keep_alive(getattr(self.config, "ollama_keep_alive", "30m"))
             payload: dict[str, Any] = {
                 "model": self.config.ollama_model,
                 "messages": [],
                 "stream": False,
-                "keep_alive": getattr(self.config, "ollama_keep_alive", "30m") or "30m",
+                "keep_alive": keep_alive,
             }
             _post_json(
                 url=url,

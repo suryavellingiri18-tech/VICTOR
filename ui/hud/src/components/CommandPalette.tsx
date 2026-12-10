@@ -27,6 +27,9 @@ interface CommandPaletteProps {
   onToggleDemoMode: () => void;
   onClearMemory: () => void;
   onOpenArchiveTab: (tab: ArchiveTab) => void;
+  onOpenSetup: () => void;
+  onEnterStandby: () => void;
+  onIndexRag: () => void;
 }
 
 function fuzzyScore(text: string, query: string): number {
@@ -67,6 +70,9 @@ export const CommandPalette = memo(function CommandPalette({
   onToggleDemoMode,
   onClearMemory,
   onOpenArchiveTab,
+  onOpenSetup,
+  onEnterStandby,
+  onIndexRag,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -184,6 +190,30 @@ export const CommandPalette = memo(function CommandPalette({
         run: () => onOpenArchiveTab("logs"),
       },
       {
+        id: "open-setup",
+        label: "Open Workstation Setup & VRAM Cookbook",
+        category: "Diagnostics",
+        hint: "Stage 8C",
+        keywords: "setup wizard cookbook vram ollama city oauth rag",
+        run: () => onOpenSetup(),
+      },
+      {
+        id: "index-rag",
+        label: "Index Local Documents (--index-rag)",
+        category: "Privacy · Local",
+        hint: "FTS5",
+        keywords: "index rag rebuild documents fts5 scan",
+        run: () => onIndexRag(),
+      },
+      {
+        id: "standby-mode",
+        label: "Enter Standby Tray (~0% GPU)",
+        category: "Power · Tauri",
+        hint: "Ctrl+Space",
+        keywords: "standby hide tray minimize zero gpu power",
+        run: () => onEnterStandby(),
+      },
+      {
         id: "clear-memory",
         label: "Clear Saved Memory Facts",
         category: "Memory",
@@ -196,7 +226,10 @@ export const CommandPalette = memo(function CommandPalette({
       isDemoMode,
       onChangePreset,
       onClearMemory,
+      onEnterStandby,
+      onIndexRag,
       onOpenArchiveTab,
+      onOpenSetup,
       onQuickLock,
       onRunPrompt,
       onToggleDemoMode,

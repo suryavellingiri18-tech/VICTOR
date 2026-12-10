@@ -343,8 +343,10 @@ class HybridLLMBrain:
         providers: Mapping[str, BaseLLM] | None = None,
         live_lookup_fn: Callable[[str], str] | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        cloud_only: bool = False,
     ) -> None:
         self.config = config or LLMConfig()
+        self.cloud_only = bool(cloud_only)
         if providers is not None:
             self.providers: dict[str, BaseLLM] = dict(providers)
         else:
@@ -384,10 +386,10 @@ class HybridLLMBrain:
         self._history_tainted: bool = False
 
     @classmethod
-    def from_env(cls, dotenv_path: str = ".env") -> HybridLLMBrain:
+    def from_env(cls, dotenv_path: str = ".env", *, cloud_only: bool = False) -> HybridLLMBrain:
         """Load optional .env if present and initialize HybridLLMBrain from environment."""
         load_dotenv_file(dotenv_path, override=False)
-        return cls(config=LLMConfig.from_env())
+        return cls(config=LLMConfig.from_env(), cloud_only=cloud_only)
 
     @property
     def history(self) -> list[LLMMessage]:
@@ -421,6 +423,8 @@ class HybridLLMBrain:
 
     def prewarm(self) -> bool:
         """Pre-warm local provider(s) cleanly without raising if offline."""
+        if self.cloud_only:
+            return False
         warmed = False
         for name in self.config.provider_order:
             provider = self.providers.get(name)
@@ -469,6 +473,16 @@ class HybridLLMBrain:
         for secondary in ("nim", "gemini"):
             if secondary not in order and _provider_is_ready(self.providers.get(secondary)):
                 order.append(secondary)
+
+        if self.cloud_only:
+            cloud_only_order = [
+                name
+                for name in order
+                if name != "ollama" and _provider_is_ready(self.providers.get(name))
+            ]
+            if cloud_only_order:
+                return cloud_only_order
+            return [name for name in order if name != "ollama"]
 
         if getattr(self.config, "complexity_escalation", True) and is_complex_query(prompt_text):
             cloud_first = [

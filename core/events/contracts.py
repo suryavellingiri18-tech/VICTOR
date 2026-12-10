@@ -41,6 +41,7 @@ class EventType(str, Enum):
     VOICE_STATE = "VOICE_STATE"
     CONFIRM_REQUIRED = "confirm_required"
     AUDIO_LEVEL = "audio_level"
+    SETUP_STATUS = "SETUP_STATUS"
     ERROR = "ERROR"
     TELEMETRY_UPDATED = "telemetry_updated"
 
@@ -98,6 +99,8 @@ ALLOWED_WS_COMMANDS = frozenset(
         "task_add",
         "task_toggle",
         "task_delete",
+        "get_setup_status",
+        "index_rag",
     }
 )
 
@@ -130,7 +133,15 @@ def validate_inbound_ws_command(payload: Any) -> tuple[bool, dict[str, Any] | No
             return False, None, "ask 'text' exceeds 2000 character limit."
         return True, {"cmd": "ask", "text": clean}, ""
 
-    if cmd in {"stop_tts", "listen_once", "cancel_listen", "sync_archive", "memory_clear"}:
+    if cmd in {
+        "stop_tts",
+        "listen_once",
+        "cancel_listen",
+        "sync_archive",
+        "memory_clear",
+        "get_setup_status",
+        "index_rag",
+    }:
         return True, {"cmd": cmd}, ""
 
     if cmd == "set_voice_output":

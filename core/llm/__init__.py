@@ -7,6 +7,13 @@ bounded conversational memory.
 from __future__ import annotations
 
 from core.llm.brain import HybridLLMBrain, is_coding_query, is_complex_query, load_dotenv_file
+from core.llm.cookbook import (
+    RECOMMENDED_Q4_MODELS,
+    detect_host_cookbook,
+    estimate_model_vram_gb,
+    evaluate_vram_fit,
+    recommend_models_for_vram,
+)
 from core.llm.live_lookup import (
     ALLOWED_LIVE_LOOKUP_SOURCES,
     clear_live_lookup_cache,
@@ -69,4 +76,9 @@ __all__ = [
     "ALLOWLISTED_TOOL_NAMES",
     "ALLOWLISTED_TOOL_SCHEMAS",
     "AllowlistedToolExecutor",
+    "RECOMMENDED_Q4_MODELS",
+    "detect_host_cookbook",
+    "estimate_model_vram_gb",
+    "evaluate_vram_fit",
+    "recommend_models_for_vram",
 ]

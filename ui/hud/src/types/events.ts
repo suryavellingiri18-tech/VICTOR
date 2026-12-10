@@ -43,6 +43,7 @@ export type EventType =
   | "VOICE_STATE"
   | "confirm_required"
   | "audio_level"
+  | "SETUP_STATUS"
   | "ERROR"
   | "telemetry_updated";
 
@@ -165,4 +166,50 @@ export interface PersistedTurn {
   latency_ms: number;
   tools_json: string;
   created_at: string;
+}
+
+export interface CookbookModelEntry {
+  name: string;
+  params_b: number;
+  est_vram_gb: number;
+  tier: string;
+  note: string;
+}
+
+export interface SetupStatusSnapshot {
+  app_name?: string;
+  version?: string;
+  cloud_only?: boolean;
+  ollama?: {
+    base_url?: string;
+    configured_model?: string;
+    reachable?: boolean;
+    model_present?: boolean;
+    keep_alive?: string;
+  };
+  cookbook?: {
+    configured_model?: string;
+    keep_alive?: string;
+    vram_total_gb?: number | null;
+    ram_total_gb?: number | null;
+    est_model_vram_gb?: number | null;
+    fit_status?: "fit" | "tight" | "spill_risk" | "cpu_only" | "unknown";
+    spill_risk?: boolean;
+    reason?: string;
+    recommended_models?: CookbookModelEntry[];
+  };
+  mail?: {
+    exists?: boolean;
+    messages?: number;
+    oauth_configured?: boolean;
+  };
+  rag?: {
+    exists?: boolean;
+    documents?: number;
+  };
+  cloud_keys?: {
+    groq?: boolean;
+    nim?: boolean;
+    gemini?: boolean;
+  };
 }

@@ -600,6 +600,7 @@ export function App() {
                     theme={theme}
                     volumePct={bridge.telemetry.volume_pct}
                     media={bridge.telemetry.media}
+                    paused={promptFocused || standbyMode}
                     onMediaControl={bridge.sendMediaControl}
                     onSetVolume={bridge.sendSetVolume}
                     onSfx={() => triggerSfx("tap")}

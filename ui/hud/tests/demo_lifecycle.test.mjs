@@ -543,8 +543,33 @@ test("HUD components render active Demo Mode controls without Bridge offline sta
     }),
   );
   assert.match(mediaHtml, /Midnight City/);
+  assert.match(mediaHtml, /LIVE/);
+  assert.match(mediaHtml, /SPOTIFY/);
+  assert.match(mediaHtml, /media-vinyl-disc/);
+  assert.match(mediaHtml, /data-frozen="false"/);
   assert.doesNotMatch(mediaHtml, /Bridge offline/);
   assert.doesNotMatch(mediaHtml, /<button[^>]*\sdisabled/);
+
+  const frozenMediaHtml = renderToStaticMarkup(
+    React.createElement(MediaTile, {
+      connected: true,
+      theme: "obsidian",
+      volumePct: 64,
+      paused: true,
+      media: {
+        active: true,
+        title: "Midnight City",
+        artist: "M83",
+        playback_status: "playing",
+        duration_sec: 243,
+        source_app: "Spotify",
+        thumbnail_b64: null,
+      },
+      onMediaControl: () => true,
+      onSetVolume: () => {},
+    }),
+  );
+  assert.match(frozenMediaHtml, /data-frozen="true"/);
 
   const quickDockHtml = renderToStaticMarkup(
     React.createElement(QuickActionsDock, {

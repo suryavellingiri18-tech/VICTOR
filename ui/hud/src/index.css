@@ -1246,37 +1246,227 @@ input:focus-visible,
   color: var(--text-primary);
 }
 
-/* ---------------- Media Deck & Docked SloshGauge ---------------- */
+/* ---------------- Media Deck (Nothing OS Vinyl Turntable) & SloshGauge ---------------- */
 .media-tile {
-  padding: 14px 18px;
+  padding: 10px 14px 12px;
+  contain: layout style paint;
 }
 
 .media-tile > .victor-glass-content {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.media-art-box {
-  width: 52px;
-  height: 52px;
-  border-radius: 10px;
+.media-folder-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.media-folder-tab {
+  font-family: ui-monospace, "Cascadia Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 5px 5px 2px 2px;
   border: 1px solid var(--border);
   background: var(--surface-muted);
   color: var(--text-muted);
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-folder-tab[data-active="true"] {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.media-status-notch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: ui-monospace, "Cascadia Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.media-status-notch.status-live {
+  color: #ff2a2a;
+  border-color: rgba(255, 42, 42, 0.48);
+  background: rgba(255, 42, 42, 0.12);
+}
+
+.media-status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.media-deck-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 11px;
+  min-width: 0;
+}
+
+@keyframes victor-vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.media-vinyl-stage {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.media-progress-svg {
+  position: absolute;
+  inset: 0;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.media-progress-track {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 2;
+}
+
+.media-progress-arc {
+  fill: none;
+  stroke: #ff2a2a;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 280ms var(--ease-out);
+}
+
+.media-vinyl-disc {
+  position: relative;
+  width: 50px;
+  height: 50px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background:
+    radial-gradient(circle, rgba(255, 255, 255, 0.08) 0 42%, transparent 43%),
+    repeating-radial-gradient(
+      circle,
+      rgba(12, 13, 18, 0.96) 0px,
+      rgba(12, 13, 18, 0.96) 2px,
+      rgba(38, 41, 52, 0.72) 2.5px,
+      rgba(12, 13, 18, 0.96) 3.5px
+    );
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  flex-shrink: 0;
+  animation: victor-vinyl-spin 6s linear infinite;
+  animation-play-state: paused;
+  will-change: transform;
 }
 
-.media-art-img {
-  width: 100%;
-  height: 100%;
+.media-vinyl-stage[data-playing="true"][data-frozen="false"] .media-vinyl-disc {
+  animation-play-state: running;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .media-vinyl-disc {
+    animation: none !important;
+  }
+}
+
+.media-vinyl-grooves {
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  pointer-events: none;
+}
+
+.media-vinyl-art {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
   object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.18);
   display: block;
+}
+
+.media-vinyl-label {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.media-vinyl-spindle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ff2a2a;
+  border: 1.5px solid #0b0d12;
+  box-shadow: 0 0 0 1px rgba(255, 42, 42, 0.45);
+}
+
+.media-tonearm {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 2px;
+  height: 20px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--text-primary) 0%, #ff2a2a 100%);
+  transform-origin: top center;
+  transform: rotate(-10deg);
+  transition: transform 240ms var(--ease-out);
+  pointer-events: none;
+}
+
+.media-tonearm::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-primary);
+  border: 1px solid #0b0d12;
+}
+
+.media-vinyl-stage[data-playing="true"] .media-tonearm {
+  transform: rotate(20deg);
 }
 
 .media-mid-stack {
@@ -1294,7 +1484,7 @@ input:focus-visible,
 
 .media-track-title {
   font-family: var(--font-hud-display);
-  font-size: 14.5px;
+  font-size: 13.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--text-primary);
@@ -1304,25 +1494,21 @@ input:focus-visible,
 }
 
 .media-track-artist {
-  font-size: 13px;
+  font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.media-btn.playing {
-  border-color: var(--accent-crimson);
-}
-
 .media-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .media-btn {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border-radius: 50%;
   border: 1px solid var(--border);
@@ -1335,10 +1521,16 @@ input:focus-visible,
 }
 
 .media-btn.primary {
-  width: 36px;
-  height: 36px;
-  border-color: var(--border-strong);
+  width: 34px;
+  height: 34px;
+  border-color: rgba(255, 42, 42, 0.52);
   color: var(--text-primary);
+}
+
+.media-btn.playing {
+  border-color: #ff2a2a;
+  background: rgba(255, 42, 42, 0.14);
+  color: #ff2a2a;
 }
 
 .media-btn:disabled {

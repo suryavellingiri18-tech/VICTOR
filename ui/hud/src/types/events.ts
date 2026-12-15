@@ -68,6 +68,7 @@ export interface MediaSessionSnapshot {
   artist: string;
   playback_status: "playing" | "paused" | "stopped";
   duration_sec: number | null;
+  position_sec?: number | null;
   source_app: string;
   thumbnail_b64: string | null;
 }

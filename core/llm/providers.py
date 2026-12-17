@@ -26,6 +26,7 @@ from core.llm.contracts import (
     LLMResponse,
     LLMToolCall,
     is_coding_query,
+    is_long_form_query,
 )
 
 logger = logging.getLogger("victor.llm.providers")
@@ -327,11 +328,17 @@ class OllamaLLM(BaseLLM):
 
         num_ctx = int(getattr(self.config, "ollama_num_ctx", 2048) or 2048)
         default_predict = int(getattr(self.config, "ollama_num_predict", 180) or 180)
+        voice_predict_cap = max(32, int(getattr(self.config, "ollama_voice_num_predict", 250) or 250))
         if max_tokens is not None:
             num_predict = int(max_tokens)
         else:
             last_user = next((m.content for m in reversed(messages) if m.role == "user"), "")
-            num_predict = max(default_predict, 768) if is_coding_query(last_user) else default_predict
+            if is_coding_query(last_user):
+                num_predict = max(default_predict, 768)
+            elif is_long_form_query(last_user):
+                num_predict = default_predict
+            else:
+                num_predict = min(default_predict, voice_predict_cap)
 
         url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
         keep_alive = _normalize_keep_alive(getattr(self.config, "ollama_keep_alive", "30m"))

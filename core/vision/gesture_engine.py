@@ -205,19 +205,18 @@ class GestureClassifier:
         self._muted = bool(muted)
 
     @staticmethod
-    def _finger_extended(
-        pts: Sequence[tuple[float, float]],
-        pip_idx: int,
-        tip_idx: int,
-        palm_len: float,
-    ) -> bool:
-        wrist = pts[0]
-        tip_d = _dist(pts[tip_idx], wrist)
-        pip_d = _dist(pts[pip_idx], wrist)
-        return tip_d > max(pip_d * 1.10, palm_len * 1.25)
+    def _palm_axis(pts: Sequence[tuple[float, float]], palm_len: float) -> tuple[float, float]:
+        """Unit vector pointing from wrist (#0) toward middle MCP (#9)."""
+        vx = pts[9][0] - pts[0][0]
+        vy = pts[9][1] - pts[0][1]
+        norm = math.hypot(vx, vy)
+        if norm <= 1e-6:
+            return (0.0, -1.0)
+        return (vx / norm, vy / norm)
 
-    @staticmethod
-    def _finger_curled(
+    @classmethod
+    def _finger_extended(
+        cls,
         pts: Sequence[tuple[float, float]],
         pip_idx: int,
         tip_idx: int,
@@ -226,7 +225,30 @@ class GestureClassifier:
         wrist = pts[0]
         tip_d = _dist(pts[tip_idx], wrist)
         pip_d = _dist(pts[pip_idx], wrist)
-        return tip_d < max(pip_d * 1.02, palm_len * 1.15)
+        if tip_d <= max(pip_d * 1.10, palm_len * 1.25):
+            return False
+        ux, uy = cls._palm_axis(pts, palm_len)
+        tip_proj = (pts[tip_idx][0] - wrist[0]) * ux + (pts[tip_idx][1] - wrist[1]) * uy
+        pip_proj = (pts[pip_idx][0] - wrist[0]) * ux + (pts[pip_idx][1] - wrist[1]) * uy
+        return tip_proj > pip_proj - (0.05 * palm_len)
+
+    @classmethod
+    def _finger_curled(
+        cls,
+        pts: Sequence[tuple[float, float]],
+        pip_idx: int,
+        tip_idx: int,
+        palm_len: float,
+    ) -> bool:
+        wrist = pts[0]
+        tip_d = _dist(pts[tip_idx], wrist)
+        pip_d = _dist(pts[pip_idx], wrist)
+        if tip_d < max(pip_d * 1.02, palm_len * 1.15):
+            return True
+        ux, uy = cls._palm_axis(pts, palm_len)
+        tip_proj = (pts[tip_idx][0] - wrist[0]) * ux + (pts[tip_idx][1] - wrist[1]) * uy
+        pip_proj = (pts[pip_idx][0] - wrist[0]) * ux + (pts[pip_idx][1] - wrist[1]) * uy
+        return tip_proj <= pip_proj + (0.05 * palm_len)
 
     @staticmethod
     def _map_vertical_to_pct(y_norm: float) -> int:
@@ -234,6 +256,54 @@ class GestureClassifier:
         lo, hi = 0.22, 0.78
         ratio = (hi - y_norm) / (hi - lo)
         return max(0, min(100, int(round(max(0.0, min(1.0, ratio)) * 100))))
+
+    def _classify_closed_fist(
+        self,
+        *,
+        now: float,
+        confidence: float,
+        pinch_dist: float,
+        handedness: str,
+    ) -> GestureClassification:
+        self._palm_start_ts = None
+        self._index_trail.clear()
+        was_pinch_engaged = self._pinch_engaged
+        self._pinch_start_ts = None
+        self._pinch_engaged = False
+        self._smoothed_pinch_y = None
+        if was_pinch_engaged:
+            self._media_cooldown_until = max(
+                self._media_cooldown_until,
+                now + self.media_cooldown_s,
+            )
+
+        if now < self._fist_cooldown_until:
+            return GestureClassification(
+                gesture="closed_fist",
+                confidence=float(confidence),
+                pinch_distance=pinch_dist,
+                handedness=handedness,
+            )
+        if self._fist_start_ts is None:
+            self._fist_start_ts = now
+        held_for = now - self._fist_start_ts
+        if held_for >= self.fist_hold_s:
+            self._fist_start_ts = None
+            self._fist_cooldown_until = now + self.fist_cooldown_s
+            self._muted = not self._muted
+            return GestureClassification(
+                gesture="fist_hold",
+                confidence=float(confidence),
+                action=("audio.mute", {"mute": self._muted}),
+                pinch_distance=pinch_dist,
+                handedness=handedness,
+            )
+        return GestureClassification(
+            gesture="closed_fist",
+            confidence=float(confidence),
+            pinch_distance=pinch_dist,
+            handedness=handedness,
+        )
 
     def update(
         self,
@@ -269,15 +339,43 @@ class GestureClassifier:
         pinch_dist = round(_dist(pts[4], pts[8]) / palm_len, 4)
         thumb_spread = _dist(pts[4], pts[17]) / palm_len
         thumb_tucked = _dist(pts[4], pts[5]) <= palm_len * 0.85 or thumb_spread <= 0.78
-        is_closed_fist = (
-            idx_curled and mid_curled and ring_curled and pinky_curled and thumb_tucked
+        four_fingers_down = idx_curled and mid_curled and ring_curled and pinky_curled
+        is_closed_fist = four_fingers_down and (
+            thumb_tucked or _dist(pts[4], pts[9]) <= palm_len * 0.95
         )
+
+        # Evaluate anatomical clenched fist BEFORE pinch so a fist with thumb resting
+        # near the curled index tip can never false-trigger a pinch or volume change.
+        if four_fingers_down:
+            if is_closed_fist:
+                return self._classify_closed_fist(
+                    now=now,
+                    confidence=confidence,
+                    pinch_dist=pinch_dist,
+                    handedness=handedness,
+                )
+            self._fist_start_ts = None
+            was_pinch_engaged = self._pinch_engaged
+            self._pinch_start_ts = None
+            self._pinch_engaged = False
+            self._smoothed_pinch_y = None
+            if was_pinch_engaged:
+                self._media_cooldown_until = max(
+                    self._media_cooldown_until,
+                    now + self.media_cooldown_s,
+                )
+            return GestureClassification(
+                gesture="hand",
+                confidence=float(confidence),
+                pinch_distance=pinch_dist,
+                handedness=handedness,
+            )
 
         # 1. Dual-threshold pinch hysteresis (engage < release) -> Smooth continuous volume control
         pinch_threshold = (
             self.pinch_release_threshold if self._pinch_engaged else self.pinch_engage_threshold
         )
-        if not is_closed_fist and pinch_dist <= pinch_threshold:
+        if pinch_dist <= pinch_threshold:
             self._palm_start_ts = None
             self._fist_start_ts = None
             self._index_trail.clear()
@@ -403,36 +501,6 @@ class GestureClassifier:
                 handedness=handedness,
             )
         self._palm_start_ts = None
-
-        # 4. Closed Fist Hold (~700ms) -> Toggle mute/unmute
-        if is_closed_fist:
-            if now < self._fist_cooldown_until:
-                return GestureClassification(
-                    gesture="closed_fist",
-                    confidence=float(confidence),
-                    pinch_distance=pinch_dist,
-                    handedness=handedness,
-                )
-            if self._fist_start_ts is None:
-                self._fist_start_ts = now
-            held_for = now - self._fist_start_ts
-            if held_for >= self.fist_hold_s:
-                self._fist_start_ts = None
-                self._fist_cooldown_until = now + self.fist_cooldown_s
-                self._muted = not self._muted
-                return GestureClassification(
-                    gesture="fist_hold",
-                    confidence=float(confidence),
-                    action=("audio.mute", {"mute": self._muted}),
-                    pinch_distance=pinch_dist,
-                    handedness=handedness,
-                )
-            return GestureClassification(
-                gesture="closed_fist",
-                confidence=float(confidence),
-                pinch_distance=pinch_dist,
-                handedness=handedness,
-            )
         self._fist_start_ts = None
 
         return GestureClassification(

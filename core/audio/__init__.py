@@ -32,7 +32,7 @@ from core.audio.segmenter import AudioSegmenter
 from core.audio.stt import BaseSTT, FasterWhisperSTT, MockSTT
 from core.audio.hud_voice import HudVoiceSession, compute_rms_level
 from core.audio.tts import BaseTTS, MockTTS, WindowsSapiTTS, create_tts_engine
-from core.audio.tts_kokoro import KokoroOnnxTTS, infer_kokoro_lang, split_sentences
+from core.audio.tts_kokoro import KokoroOnnxTTS, infer_kokoro_lang, normalize_tts_phonetics, split_sentences
 from core.audio.vad import BaseVAD, MockVAD, SileroVAD
 from core.audio.wake import AudioFrameAssembler, BaseWakeWord, MockWakeWord, OnnxWakeWord
 
@@ -71,6 +71,7 @@ __all__ = [
     "create_tts_engine",
     "split_sentences",
     "infer_kokoro_lang",
+    "normalize_tts_phonetics",
     "MockTTS",
     "VoicePipeline",
 ]

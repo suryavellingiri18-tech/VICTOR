@@ -64,7 +64,8 @@ function loadInitialPreset(): HudPreset {
 }
 
 export function App() {
-  const bridge = useVictorBridge();
+  const [standbyMode, setStandbyMode] = useState(false);
+  const bridge = useVictorBridge({ standby: standbyMode });
   const [hudPreset, setHudPreset] = useState<HudPreset>(loadInitialPreset);
   const theme: ThemeMode =
     hudPreset === "minimal" || hudPreset === "studio" ? "porcelain" : "obsidian";
@@ -89,7 +90,6 @@ export function App() {
       return false;
     }
   });
-  const [standbyMode, setStandbyMode] = useState(false);
   const [promptFocused, setPromptFocused] = useState(false);
   const [waveformModeOverride, setWaveformModeOverride] = useState<WaveformMode | null>(() => {
     try {

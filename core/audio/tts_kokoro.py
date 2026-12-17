@@ -29,6 +29,30 @@ DEFAULT_KOKORO_SPEED = 1.05
 _MODEL_CANDIDATES = ("kokoro-v1.0.int8.onnx", "kokoro-v1.0.onnx")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<=[.!?])\s+|\n+")
 
+_TTS_PHONETIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bSQLite\b", re.IGNORECASE), "sequel-lite"),
+    (re.compile(r"\bWi-?Fi\b", re.IGNORECASE), "why-fi"),
+    (re.compile(r"\bVRAM\b"), "V-ram"),
+    (re.compile(r"\bHUD\b"), "hud"),
+    (re.compile(r"\bRAG\b"), "rag"),
+    (re.compile(r"\bGPU\b"), "G P U"),
+    (re.compile(r"\bCPU\b"), "C P U"),
+    (re.compile(r"\bAPI\b"), "A P I"),
+    (re.compile(r"\bTTS\b"), "T T S"),
+    (re.compile(r"\bLLM\b"), "L L M"),
+    (re.compile(r"\bSTT\b"), "S T T"),
+)
+
+
+def normalize_tts_phonetics(text: str) -> str:
+    """Rewrite technical acronyms phonetically before neural TTS synthesis."""
+    out = str(text or "")
+    if not out:
+        return ""
+    for pattern, replacement in _TTS_PHONETIC_RULES:
+        out = pattern.sub(replacement, out)
+    return out
+
 
 def infer_kokoro_lang(voice: str) -> str:
     """Map Kokoro voice prefix ('bm_'/'bf_' -> 'en-gb', others -> 'en-us')."""
@@ -152,8 +176,9 @@ class KokoroOnnxTTS(BaseTTS):
         return self._sd
 
     def _synth_chunk(self, sentence: str) -> tuple[np.ndarray, int]:
+        spoken = normalize_tts_phonetics(sentence)
         samples, sr = self._kokoro.create(
-            sentence,
+            spoken,
             voice=self.voice,
             speed=self.speed,
             lang=self.lang,

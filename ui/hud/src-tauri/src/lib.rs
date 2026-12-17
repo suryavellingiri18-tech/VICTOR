@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -260,6 +261,12 @@ fn open_sidecar_log_files(app: &AppHandle) -> Option<(File, File)> {
     Some((stdout_file, stderr_file))
 }
 
+fn append_app_warning_log(app: &AppHandle, message: &str) {
+    if let Some((mut file, _)) = open_sidecar_log_files(app) {
+        let _ = writeln!(file, "{}", message);
+    }
+}
+
 fn find_repo_root_for_python(exe_path: &std::path::Path) -> Option<PathBuf> {
     let mut cur = exe_path.parent();
     for _ in 0..4 {
@@ -364,8 +371,13 @@ fn spawn_python_sidecar(app: &AppHandle, state: &SharedState) {
     }
 }
 
-fn position_activity_strip(strip: &WebviewWindow) {
-    if let Ok(Some(monitor)) = strip.primary_monitor() {
+fn position_activity_strip(app: &AppHandle, strip: &WebviewWindow) {
+    let target_monitor = app
+        .get_webview_window("main")
+        .and_then(|main_win| main_win.current_monitor().ok().flatten())
+        .or_else(|| strip.current_monitor().ok().flatten())
+        .or_else(|| strip.primary_monitor().ok().flatten());
+    if let Some(monitor) = target_monitor {
         let m_pos = monitor.position();
         let m_size = monitor.size();
         let w_size = strip
@@ -523,7 +535,7 @@ fn sync_activity_strip(
     if let Some(strip) = app.get_webview_window("activity-strip") {
         let was_visible = shared.strip_visible.swap(true, Ordering::SeqCst);
         if !was_visible {
-            position_activity_strip(&strip);
+            position_activity_strip(&app, &strip);
             let _ = strip.set_ignore_cursor_events(true);
             let _ = strip.show();
         }
@@ -659,7 +671,17 @@ pub fn run() {
                 .build(handle)?;
 
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);
-            let _ = handle.global_shortcut().register(shortcut);
+            if let Err(err) = handle.global_shortcut().register(shortcut) {
+                append_app_warning_log(
+                    handle,
+                    &format!("[Tauri] Global shortcut Ctrl+Space failed to register: {err}"),
+                );
+                if let Some(tray) = handle.tray_by_id(TRAY_ID) {
+                    let _ = tray.set_tooltip(Some(
+                        "VICTOR — Active (Ctrl+Space shortcut failed; use tray)",
+                    ));
+                }
+            }
 
             Ok(())
         })

@@ -174,7 +174,13 @@ function extractAndStripHashToken(): string {
   return cachedBridgeToken;
 }
 
-export function useVictorBridge(): VictorBridgeHook {
+export interface VictorBridgeOptions {
+  standby?: boolean;
+}
+
+export function useVictorBridge(options: VictorBridgeOptions = {}): VictorBridgeHook {
+  const standbyPausedRef = useRef<boolean>(Boolean(options.standby));
+  standbyPausedRef.current = Boolean(options.standby);
   const params = new URLSearchParams(window.location.search);
   const initialPort = params.get("port") || "8765";
   const [wsPort, setWsPort] = useState<string>(initialPort);
@@ -336,6 +342,9 @@ export function useVictorBridge(): VictorBridgeHook {
     }
 
     if (ev.type === "telemetry_updated") {
+      if (standbyPausedRef.current && !fromSnapshot) {
+        return;
+      }
       const rawMedia = p.media;
       let parsedMedia: MediaSessionSnapshot | null = null;
       if (rawMedia && typeof rawMedia === "object" && !Array.isArray(rawMedia)) {

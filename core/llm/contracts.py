@@ -53,6 +53,7 @@ class LLMConfig:
     ollama_keep_alive: str = "30m"
     ollama_num_ctx: int = 2048
     ollama_num_predict: int = 180
+    ollama_voice_num_predict: int = 250
     ollama_connect_timeout_s: float = 0.8
     ollama_read_timeout_s: float = 15.0
     cloud_api_key: str = field(default="", repr=False)
@@ -124,6 +125,14 @@ class LLMConfig:
             except ValueError:
                 pass
 
+        ollama_voice_num_predict = 250
+        raw_vnp = os.environ.get("VICTOR_OLLAMA_VOICE_NUM_PREDICT", "").strip()
+        if raw_vnp:
+            try:
+                ollama_voice_num_predict = max(32, int(raw_vnp))
+            except ValueError:
+                pass
+
         return cls(
             provider_order=order,
             ollama_base_url=os.environ.get("VICTOR_OLLAMA_BASE_URL", "http://localhost:11434").strip(),
@@ -131,6 +140,7 @@ class LLMConfig:
             ollama_keep_alive=os.environ.get("VICTOR_OLLAMA_KEEP_ALIVE", "30m").strip() or "30m",
             ollama_num_ctx=ollama_num_ctx,
             ollama_num_predict=ollama_num_predict,
+            ollama_voice_num_predict=ollama_voice_num_predict,
             cloud_api_key=cloud_api_key,
             cloud_base_url=cloud_base_url,
             cloud_model=cloud_model,
@@ -199,3 +209,20 @@ def is_coding_query(prompt_text: str) -> bool:
     if not q:
         return False
     return bool(_CODING_REQUEST_RE.search(q))
+
+
+_LONG_FORM_REQUEST_RE = re.compile(
+    r"(?:\b(?:in\s+detail|detailed|step[\s-]+by[\s-]+step|comprehensive|thorough|in[\s-]+depth|"
+    r"deep\s+dive|walk\s+me\s+through|full\s+explanation|explain\s+fully|long[\s-]+form|"
+    r"essay|article|report|compare\s+and\s+contrast|pros\s+and\s+cons|breakdown)\b"
+    r"|\b(?:explain|analyze|analyse|design|compare|outline)\b.*\b(?:architecture|trade[\s-]*offs?|system|workflow)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_long_form_query(prompt_text: str) -> bool:
+    """Return True when the user explicitly requests detailed analysis or long-form output."""
+    q = " ".join((prompt_text or "").split())
+    if not q:
+        return False
+    return bool(_LONG_FORM_REQUEST_RE.search(q))

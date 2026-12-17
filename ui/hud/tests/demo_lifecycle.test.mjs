@@ -683,3 +683,61 @@ test("Stage 8F: FormattedMessage rejects svg+xml data URIs, allows raster data U
   );
   assert.match(localOnlyWizardHtml, /LOCAL_ONLY=TRUE/);
 });
+
+test("Stage 8G L14: useVictorBridge skips telemetry state updates while in standby", async () => {
+  const env = setupBrowserEnv({ search: "" });
+  let latestBridge = null;
+
+  function Harness({ standby }) {
+    latestBridge = useVictorBridge({ standby });
+    return null;
+  }
+
+  const container = env.fakeDocument.createElement("div");
+  const root = createRoot(container);
+
+  await React.act(async () => {
+    root.render(React.createElement(Harness, { standby: false }));
+  });
+
+  const sock = env.createdSockets[0];
+  assert.ok(sock);
+
+  const emitTelemetry = async (seq, cpuPct) => {
+    await React.act(async () => {
+      sock.emit("message", {
+        data: JSON.stringify({
+          type: "telemetry_updated",
+          seq,
+          timestamp: "2026-12-17T00:00:00Z",
+          payload: { cpu_pct: cpuPct, ram_pct: 42 },
+        }),
+      });
+    });
+  };
+
+  // While active (standby=false), telemetry updates flow into React state
+  await emitTelemetry(1, 31.5);
+  assert.equal(latestBridge.telemetry.cpu_pct, 31.5);
+  assert.deepEqual(latestBridge.cpuHistory, [31.5]);
+
+  // Enter standby: subsequent telemetry_updated events are skipped
+  await React.act(async () => {
+    root.render(React.createElement(Harness, { standby: true }));
+  });
+  await emitTelemetry(2, 88.2);
+  assert.equal(latestBridge.telemetry.cpu_pct, 31.5);
+  assert.deepEqual(latestBridge.cpuHistory, [31.5]);
+
+  // Exit standby: telemetry updates apply again
+  await React.act(async () => {
+    root.render(React.createElement(Harness, { standby: false }));
+  });
+  await emitTelemetry(3, 24.0);
+  assert.equal(latestBridge.telemetry.cpu_pct, 24.0);
+  assert.deepEqual(latestBridge.cpuHistory, [31.5, 24.0]);
+
+  await React.act(async () => {
+    root.unmount();
+  });
+});

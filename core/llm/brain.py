@@ -21,6 +21,7 @@ from core.llm.contracts import (
     LLMResponse,
     LLMToolCall,
     is_coding_query,
+    is_long_form_query,
 )
 from core.llm.live_lookup import (
     ALLOWED_LIVE_LOOKUP_SOURCES,
@@ -660,9 +661,16 @@ class HybridLLMBrain:
         t0 = time.perf_counter()
         errors: list[str] = []
         rounds_limit = max(0, int(max_tool_rounds))
+        coding_turn = is_coding_query(prompt_text)
+        long_form_turn = is_long_form_query(prompt_text)
         effective_max_tokens = self.config.voice_max_tokens if voice_mode else self.config.max_tokens
-        if is_coding_query(prompt_text):
+        if coding_turn:
             effective_max_tokens = max(effective_max_tokens, 768)
+        elif long_form_turn:
+            configured_ollama_np = int(getattr(self.config, "ollama_num_predict", 180) or 180)
+            effective_max_tokens = max(effective_max_tokens, configured_ollama_np)
+        ollama_voice_cap = max(32, int(getattr(self.config, "ollama_voice_num_predict", 250) or 250))
+        is_short_conversational = voice_mode or len(prompt_text.split()) <= 24
 
         provider_queue = list(self._resolve_provider_order(prompt_text, local_only=effective_local_only))
         tried_providers: set[str] = set()
@@ -695,20 +703,23 @@ class HybridLLMBrain:
 
             try:
                 raw_resp: LLMResponse | None = None
+                call_max_tokens = effective_max_tokens
+                if name == "ollama" and not coding_turn and not long_form_turn and is_short_conversational:
+                    call_max_tokens = min(call_max_tokens, ollama_voice_cap)
                 for round_idx in range(rounds_limit + 1):
                     round_tools = active_tools if (active_tools and round_idx < rounds_limit) else None
                     if round_tools:
                         raw_resp = provider.generate(
                             turn_messages,
                             temperature=self.config.temperature,
-                            max_tokens=effective_max_tokens,
+                            max_tokens=call_max_tokens,
                             tools=round_tools,
                         )
                     else:
                         raw_resp = provider.generate(
                             turn_messages,
                             temperature=self.config.temperature,
-                            max_tokens=effective_max_tokens,
+                            max_tokens=call_max_tokens,
                         )
 
                     if not raw_resp.tool_calls or tool_executor is None or round_idx >= rounds_limit:

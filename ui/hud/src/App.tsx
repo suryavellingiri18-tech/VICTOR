@@ -568,7 +568,12 @@ export function App() {
                 <DualClock
                   use24h={use24h}
                   theme={theme}
+                  paused={standbyMode}
+                  meetings={bridge.meetings}
+                  connected={isInteractive}
                   onToggleFormat={() => setUse24h((v) => !v)}
+                  onAddMeeting={bridge.sendAddMeeting}
+                  onDeleteMeeting={bridge.sendDeleteMeeting}
                 />
 
                 {!isCompactPreset && (
@@ -600,7 +605,6 @@ export function App() {
                     theme={theme}
                     volumePct={bridge.telemetry.volume_pct}
                     media={bridge.telemetry.media}
-                    paused={promptFocused || standbyMode}
                     onMediaControl={bridge.sendMediaControl}
                     onSetVolume={bridge.sendSetVolume}
                     onSfx={() => triggerSfx("tap")}

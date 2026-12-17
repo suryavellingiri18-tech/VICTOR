@@ -168,9 +168,10 @@ def _resolve_allowed_origins(allowed_origins: Sequence[str] | None) -> frozenset
 
 
 def _resolve_ws_token(auth_token: str | None) -> tuple[str, bool]:
+    # Read and immediately remove VICTOR_WS_TOKEN from os.environ so spawned children cannot inherit it.
+    env_token = os.environ.pop("VICTOR_WS_TOKEN", "").strip()
     if auth_token is not None and auth_token.strip():
         return auth_token.strip(), False
-    env_token = os.environ.get("VICTOR_WS_TOKEN", "").strip()
     if env_token:
         return env_token, False
     return secrets.token_hex(32), True
@@ -549,8 +550,8 @@ class WebSocketEventBridge:
             if ":" in line:
                 k, v = line.split(":", 1)
                 key = k.strip().lower()
-                if key == "host" and "host" in headers:
-                    raise ValueError("Duplicate Host header is not allowed.")
+                if key in {"host", "origin"} and key in headers:
+                    raise ValueError(f"Duplicate {key.title()} header is not allowed.")
                 headers[key] = v.strip()
         return headers, leftover
 
@@ -702,12 +703,15 @@ class WebSocketEventBridge:
                     return
 
                 ok_schema, validated_auth, _err = validate_inbound_ws_command(raw_obj)
-                if (
-                    not ok_schema
-                    or validated_auth is None
-                    or validated_auth.get("cmd") != "auth"
-                    or not hmac.compare_digest(str(validated_auth.get("token") or ""), self._ws_token)
-                ):
+                token_match = False
+                if ok_schema and validated_auth is not None and validated_auth.get("cmd") == "auth":
+                    try:
+                        supplied_bytes = str(validated_auth.get("token") or "").encode("utf-8")
+                        expected_bytes = self._ws_token.encode("utf-8")
+                        token_match = hmac.compare_digest(supplied_bytes, expected_bytes)
+                    except (UnicodeEncodeError, TypeError, ValueError):
+                        token_match = False
+                if not token_match:
                     logger.warning("[WebSocketEventBridge] Unauthorized client frame or bad token; closing (4001).")
                     client.send_frame(encode_ws_frame(_OP_CLOSE, struct.pack("!H", 4001)))
                     return

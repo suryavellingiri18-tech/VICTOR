@@ -39,6 +39,7 @@ export type EventType =
   | "SYSTEM_NOTICE"
   | "MEMORY_UPDATED"
   | "TASKS_UPDATED"
+  | "CALENDAR_UPDATED"
   | "HISTORY_UPDATED"
   | "VOICE_STATE"
   | "confirm_required"
@@ -159,6 +160,15 @@ export interface TaskItem {
   completed_at: string | null;
 }
 
+export interface CalendarMeeting {
+  id: number;
+  date_iso: string;
+  time_str: string;
+  title: string;
+  created_by: string;
+  created_at: string;
+}
+
 export interface PersistedTurn {
   id: number;
   user_text: string;
@@ -181,6 +191,8 @@ export interface SetupStatusSnapshot {
   app_name?: string;
   version?: string;
   cloud_only?: boolean;
+  local_only?: boolean;
+  private_boundaries_local_only?: boolean;
   ollama?: {
     base_url?: string;
     configured_model?: string;

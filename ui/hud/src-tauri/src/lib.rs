@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,10 +12,124 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, Webv
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 #[cfg(target_os = "windows")]
+use std::os::windows::io::AsRawHandle;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(target_os = "windows")]
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+#[cfg(target_os = "windows")]
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct IO_COUNTERS {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    io_counters: IO_COUNTERS,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() == 144);
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(
+        lp_job_attributes: *const std::ffi::c_void,
+        lp_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(
+        h_job: *mut std::ffi::c_void,
+        job_object_information_class: u32,
+        lp_job_object_information: *const std::ffi::c_void,
+        cb_job_object_information_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(
+        h_job: *mut std::ffi::c_void,
+        h_process: *mut std::ffi::c_void,
+    ) -> i32;
+    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+struct WinJobHandle(*mut std::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WinJobHandle {}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinJobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn assign_kill_on_close_job(child: &Child) -> Option<WinJobHandle> {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_info = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok_info == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let ok_assign = AssignProcessToJobObject(job, child.as_raw_handle().cast());
+        if ok_assign == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(WinJobHandle(job))
+    }
+}
 
 const TRAY_ID: &str = "victor-tray";
 const DEFAULT_WS_PORT: u16 = 8765;
@@ -53,15 +168,26 @@ struct SharedState {
     strip_watcher_active: Arc<AtomicBool>,
     cancel_rect: Mutex<Option<CancelHitRect>>,
     child: Mutex<Option<Child>>,
+    child_stdin: Mutex<Option<ChildStdin>>,
+    #[cfg(target_os = "windows")]
+    job_handle: Mutex<Option<WinJobHandle>>,
 }
 
 impl SharedState {
     fn kill_child(&self) {
+        if let Ok(mut stdin_guard) = self.child_stdin.lock() {
+            // Closing stdin signals --stdin-watchdog to exit cleanly right away.
+            drop(stdin_guard.take());
+        }
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut proc) = guard.take() {
                 let _ = proc.kill();
                 let _ = proc.wait();
             }
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(mut job_guard) = self.job_handle.lock() {
+            drop(job_guard.take());
         }
     }
 }
@@ -112,16 +238,48 @@ fn update_tray_visuals(app: &AppHandle, standby: bool) {
     }
 }
 
-fn locate_python_and_workdir(app: &AppHandle) -> (Option<PathBuf>, Option<PathBuf>) {
+fn open_sidecar_log_files(app: &AppHandle) -> Option<(File, File)> {
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    let base_dir = app.path().app_local_data_dir().ok()?;
+    let log_dir = base_dir.join("logs");
+    std::fs::create_dir_all(&log_dir).ok()?;
+    let log_path = log_dir.join("victor-sidecar.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let rotated = log_dir.join("victor-sidecar.log.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&log_path, &rotated);
+        }
+    }
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()?;
+    let stderr_file = stdout_file.try_clone().ok()?;
+    Some((stdout_file, stderr_file))
+}
+
+fn find_repo_root_for_python(exe_path: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = exe_path.parent();
+    for _ in 0..4 {
+        if let Some(dir) = cur {
+            if dir.join("core").join("main.py").is_file() {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn locate_python_and_workdir(app: &AppHandle) -> Option<(PathBuf, PathBuf)> {
     if let Ok(explicit) = std::env::var("VICTOR_PYTHON_EXE") {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
-            let repo = p
-                .parent()
-                .and_then(|d| d.parent())
-                .and_then(|d| d.parent())
-                .map(PathBuf::from);
-            return (Some(p), repo);
+            if let Some(repo) = find_repo_root_for_python(&p) {
+                return Some((p, repo));
+            }
         }
     }
 
@@ -142,27 +300,18 @@ fn locate_python_and_workdir(app: &AppHandle) -> (Option<PathBuf>, Option<PathBu
     for root in search_roots {
         let venv_py = root.join(".venv").join("Scripts").join("python.exe");
         if venv_py.is_file() && root.join("core").join("main.py").is_file() {
-            return (Some(venv_py), Some(root));
+            return Some((venv_py, root));
         }
     }
 
-    // Fallback to python.exe on PATH if core/main.py exists beside resource dir.
-    if let Ok(path_var) = std::env::var("PATH") {
-        for entry in std::env::split_paths(&path_var) {
-            let candidate = entry.join("python.exe");
-            if candidate.is_file() {
-                return (Some(candidate), None);
-            }
-        }
-    }
-    (None, None)
+    None
 }
 
 fn spawn_python_sidecar(app: &AppHandle, state: &SharedState) {
     if std::env::var("VICTOR_DISABLE_SIDECAR").ok().as_deref() == Some("1") {
         return;
     }
-    let (Some(py_exe), maybe_workdir) = locate_python_and_workdir(app) else {
+    let Some((py_exe, workdir)) = locate_python_and_workdir(app) else {
         return;
     };
 
@@ -171,27 +320,44 @@ fn spawn_python_sidecar(app: &AppHandle, state: &SharedState) {
         "-m",
         "core.main",
         "--hud",
+        "--stdin-watchdog",
         "--ws-port",
         &state.ws_port.to_string(),
     ]);
     if state.cloud_only {
         cmd.arg("--cloud-only");
     }
-    if let Some(wd) = maybe_workdir {
-        cmd.current_dir(wd);
-    }
+    cmd.current_dir(&workdir);
+    cmd.env_remove("PYTHONPATH");
+    cmd.env_remove("PYTHONHOME");
+    cmd.env_remove("PYTHONSTARTUP");
     // Pass ephemeral WS token via child process environment ONLY (never CLI args, logs, or files).
     cmd.env("VICTOR_WS_TOKEN", &state.ws_token);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
+    cmd.stdin(Stdio::piped());
+    if let Some((out_log, err_log)) = open_sidecar_log_files(app) {
+        cmd.stdout(Stdio::from(out_log));
+        cmd.stderr(Stdio::from(err_log));
+    } else {
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+    }
 
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    if let Ok(child) = cmd.spawn() {
+    if let Ok(mut child) = cmd.spawn() {
+        let stdin_pipe = child.stdin.take();
+        #[cfg(target_os = "windows")]
+        let job = assign_kill_on_close_job(&child);
+        if let Ok(mut stdin_guard) = state.child_stdin.lock() {
+            *stdin_guard = stdin_pipe;
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(mut job_guard) = state.job_handle.lock() {
+            *job_guard = job;
+        }
         if let Ok(mut guard) = state.child.lock() {
             *guard = Some(child);
         }
@@ -264,7 +430,12 @@ fn ensure_strip_cursor_watcher(app: &AppHandle) {
             if !state_ref.strip_watcher_active.load(Ordering::SeqCst)
                 || !state_ref.strip_visible.load(Ordering::SeqCst)
             {
-                state_ref.strip_watcher_active.store(false, Ordering::SeqCst);
+                let _ = state_ref.strip_watcher_active.compare_exchange(
+                    true,
+                    false,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
                 break;
             }
 
@@ -305,7 +476,7 @@ fn ensure_strip_cursor_watcher(app: &AppHandle) {
 
 #[tauri::command]
 fn get_ws_bootstrap(window: WebviewWindow, state: State<'_, SharedState>) -> Result<WsBootstrap, String> {
-    if !matches!(window.label(), "main" | "activity-strip") {
+    if window.label() != "main" {
         return Err("Unauthorized window for WS bootstrap".to_string());
     }
     Ok(WsBootstrap {
@@ -316,19 +487,37 @@ fn get_ws_bootstrap(window: WebviewWindow, state: State<'_, SharedState>) -> Res
 }
 
 #[tauri::command]
-fn set_standby_mode(app: AppHandle, standby: bool, focus_prompt: Option<bool>) {
+fn set_standby_mode(
+    window: WebviewWindow,
+    app: AppHandle,
+    standby: bool,
+    focus_prompt: Option<bool>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only main window may toggle standby mode".to_string());
+    }
     apply_standby_state(&app, standby, focus_prompt.unwrap_or(false));
+    Ok(())
 }
 
 #[tauri::command]
-fn sync_activity_strip(app: AppHandle, state: String, reason: String, standby: bool) {
+fn sync_activity_strip(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: String,
+    reason: String,
+    standby: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only main window may sync activity strip".to_string());
+    }
     let upper = state.trim().to_uppercase();
     let active_work = matches!(upper.as_str(), "LISTENING" | "THINKING" | "SPEAKING");
     let shared = app.state::<SharedState>();
 
     if !(standby && active_work) {
         hide_activity_strip(&app);
-        return;
+        return Ok(());
     }
 
     if let Some(strip) = app.get_webview_window("activity-strip") {
@@ -348,6 +537,7 @@ fn sync_activity_strip(app: AppHandle, state: String, reason: String, standby: b
         );
         ensure_strip_cursor_watcher(&app);
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -369,8 +559,12 @@ fn set_activity_strip_cancel_rect(
 }
 
 #[tauri::command]
-fn trigger_activity_cancel(app: AppHandle) {
+fn trigger_activity_cancel(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    if window.label() != "activity-strip" {
+        return Err("Only activity-strip may trigger activity cancel".to_string());
+    }
     let _ = app.emit_to("main", "victor://activity-cancel", ());
+    Ok(())
 }
 
 pub fn run() {
@@ -392,6 +586,9 @@ pub fn run() {
         strip_watcher_active: Arc::new(AtomicBool::new(false)),
         cancel_rect: Mutex::new(None),
         child: Mutex::new(None),
+        child_stdin: Mutex::new(None),
+        #[cfg(target_os = "windows")]
+        job_handle: Mutex::new(None),
     };
 
     let summon_shortcut = Shortcut::new(Some(Modifiers::CONTROL), Code::Space);

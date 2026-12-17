@@ -10,6 +10,7 @@ from abc import ABC, abstractmethod
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+import inspect
 import os
 import re
 import shutil
@@ -463,8 +464,20 @@ class Win32SystemActionBackend(SystemActionBackend):
         if not cmd:
             return False, f"Could not find {label} installed on this PC."
 
+        child_env = {k: v for k, v in os.environ.items() if k != "VICTOR_WS_TOKEN"}
         try:
-            self._popen(cmd, shell=False)
+            sig = inspect.signature(self._popen)
+            accepts_env = "env" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_env = True
+
+        try:
+            if accepts_env:
+                self._popen(cmd, shell=False, env=child_env)
+            else:
+                self._popen(cmd, shell=False)
         except OSError as exc:
             return False, f"Failed to launch {label}: {exc}"
         return True, f"Opened {label}."

@@ -7,7 +7,7 @@ interface FormattedMessageProps {
 
 type BlockNode =
   | { kind: "code"; lang: string; code: string }
-  | { kind: "svg_img"; alt: string; src: string }
+  | { kind: "raster_img"; alt: string; src: string }
   | { kind: "ul"; items: string[] }
   | { kind: "ol"; items: string[] }
   | { kind: "heading"; text: string }
@@ -16,7 +16,7 @@ type BlockNode =
 const FENCE_OPEN_RE = /^```([A-Za-z0-9_+-]*)\s*$/;
 const FENCE_CLOSE_RE = /^```\s*$/;
 const HEADING_RE = /^#{1,3}\s+(.+)$/;
-const SVG_IMAGE_MD_RE = /^!\[([^\]]*)\]\((data:image\/svg\+xml;(?:utf8|charset=utf-8|base64),[^\s)]+)\)$/i;
+const RASTER_IMAGE_MD_RE = /^!\[([^\]]*)\]\((data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+)\)$/i;
 const UL_ITEM_RE = /^\s*[-*•]\s+(.+)$/;
 const OL_ITEM_RE = /^\s*\d+[.)]\s+(.+)$/;
 const INLINE_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__)/g;
@@ -53,10 +53,10 @@ function parseMarkdownBlocks(rawText: string): BlockNode[] {
       continue;
     }
 
-    // 3. Heading or safe data:image/svg+xml <img> preview line (never dangerouslySetInnerHTML)
-    const svgMatch = SVG_IMAGE_MD_RE.exec(line.trim());
-    if (svgMatch) {
-      blocks.push({ kind: "svg_img", alt: svgMatch[1] || "SVG preview", src: svgMatch[2] });
+    // 3. Heading or safe raster data:image/* <img> preview line (SVG data URIs rejected; never dangerouslySetInnerHTML)
+    const imgMatch = RASTER_IMAGE_MD_RE.exec(line.trim());
+    if (imgMatch) {
+      blocks.push({ kind: "raster_img", alt: imgMatch[1] || "Image preview", src: imgMatch[2] });
       i += 1;
       continue;
     }
@@ -238,7 +238,7 @@ export function FormattedMessage({ text, className = "" }: FormattedMessageProps
           );
         }
 
-        if (block.kind === "svg_img") {
+        if (block.kind === "raster_img") {
           return (
             <div key={`b-${bIdx}`} className="md-svg-preview-wrap">
               <img src={block.src} alt={block.alt} className="md-svg-preview" draggable={false} />

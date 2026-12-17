@@ -173,7 +173,21 @@ export const SetupWizard = memo(function SetupWizard({
           <section className="setup-section">
             <div className="setup-section-row">
               <span className="setup-section-title">3. Privacy Boundaries (Mail &amp; Local RAG)</span>
-              <span className="setup-badge tone-good">LOCAL_ONLY=TRUE</span>
+              <span
+                className={`setup-badge ${
+                  setupStatus?.local_only === true
+                    ? "tone-good"
+                    : setupStatus?.local_only === false
+                      ? "tone-warn"
+                      : "tone-neutral"
+                }`}
+              >
+                {setupStatus?.local_only === true
+                  ? "LOCAL_ONLY=TRUE"
+                  : setupStatus?.local_only === false
+                    ? "LOCAL_ONLY=FALSE"
+                    : "LOCAL_ONLY=PENDING"}
+              </span>
             </div>
             <div className="setup-meta-row">
               <span>

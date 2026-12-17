@@ -1,5 +1,6 @@
 import {
   AssistantState,
+  CalendarMeeting,
   MemoryFact,
   PersistedTurn,
   TaskItem,
@@ -116,6 +117,32 @@ export class VictorMockBridge {
       created_at: nowIso(),
     },
   ];
+
+  private meetings: CalendarMeeting[] = (() => {
+    const today = new Date();
+    const y = today.getFullYear();
+    const m = String(today.getMonth() + 1).padStart(2, "0");
+    const d1 = String(today.getDate()).padStart(2, "0");
+    const d2 = String(Math.min(28, today.getDate() + 2)).padStart(2, "0");
+    return [
+      {
+        id: 1,
+        date_iso: `${y}-${m}-${d1}`,
+        time_str: "10:30 AM",
+        title: "Architecture Sync",
+        created_by: "demo",
+        created_at: nowIso(),
+      },
+      {
+        id: 2,
+        date_iso: `${y}-${m}-${d2}`,
+        time_str: "4:00 PM",
+        title: "Stage 8E Demo Review",
+        created_by: "demo",
+        created_at: nowIso(),
+      },
+    ];
+  })();
 
   private readonly tracks = [
     { title: "Midnight City", artist: "M83", source_app: "Spotify" },
@@ -235,6 +262,7 @@ export class VictorMockBridge {
     this.emit(this.nextEvent("VOICE_STATE", { voice_output: this.voiceOutput }));
     this.emit(this.nextEvent("MEMORY_UPDATED", { facts: this.facts }));
     this.emit(this.nextEvent("TASKS_UPDATED", { tasks: this.tasks }));
+    this.emit(this.nextEvent("CALENDAR_UPDATED", { meetings: this.meetings }));
     this.emit(this.nextEvent("HISTORY_UPDATED", { turns: this.turns }));
     this.emitAuditNotice(
       "[audit.log] #706 tool=file_list tier=read_only decision=allow path=Documents latency=1.8ms",
@@ -270,6 +298,7 @@ export class VictorMockBridge {
     if (cmd === "sync_archive") {
       this.emit(this.nextEvent("MEMORY_UPDATED", { facts: this.facts }));
       this.emit(this.nextEvent("TASKS_UPDATED", { tasks: this.tasks }));
+      this.emit(this.nextEvent("CALENDAR_UPDATED", { meetings: this.meetings }));
       this.emit(this.nextEvent("HISTORY_UPDATED", { turns: this.turns }));
       return true;
     }
@@ -465,12 +494,52 @@ export class VictorMockBridge {
       return true;
     }
 
+    if (cmd === "list_meetings") {
+      this.emit(this.nextEvent("CALENDAR_UPDATED", { meetings: this.meetings }));
+      return true;
+    }
+
+    if (cmd === "add_meeting") {
+      const dateIso = String(payload.date_iso || "").trim();
+      const title = String(payload.title || "").trim();
+      const timeStr = String(payload.time_str || "").trim();
+      if (!dateIso || !title) return false;
+      const nextId = Math.max(0, ...this.meetings.map((m) => m.id)) + 1;
+      this.meetings = [
+        ...this.meetings,
+        {
+          id: nextId,
+          date_iso: dateIso,
+          time_str: timeStr,
+          title,
+          created_by: "demo",
+          created_at: nowIso(),
+        },
+      ];
+      this.emit(this.nextEvent("CALENDAR_UPDATED", { meetings: this.meetings }));
+      return true;
+    }
+
+    if (cmd === "delete_meeting") {
+      const id = typeof payload.id === "number" ? payload.id : -1;
+      const rawTitle = typeof payload.title === "string" ? payload.title.trim().toLowerCase() : "";
+      if (id > 0) {
+        this.meetings = this.meetings.filter((m) => m.id !== id);
+      } else if (rawTitle) {
+        this.meetings = this.meetings.filter((m) => !m.title.toLowerCase().includes(rawTitle));
+      }
+      this.emit(this.nextEvent("CALENDAR_UPDATED", { meetings: this.meetings }));
+      return true;
+    }
+
     if (cmd === "get_setup_status") {
       this.emit(
         this.nextEvent("SETUP_STATUS", {
           app_name: "VICTOR",
           version: "0.8.0-alpha",
           cloud_only: false,
+          local_only: true,
+          private_boundaries_local_only: true,
           ollama: {
             base_url: "http://localhost:11434",
             configured_model: "llama3.2:3b",
@@ -627,12 +696,8 @@ export class VictorMockBridge {
         intent = "image_vectorize";
         route = "REFLEX";
         provider = "ollama";
-        const demoSvg = encodeURIComponent(
-          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><rect width="120" height="40" rx="6" fill="#090a0e"/><rect x="8" y="8" width="24" height="24" rx="4" fill="#ff2a2a"/><circle cx="52" cy="20" r="10" fill="#f1f5f9"/><polygon points="78,10 108,20 78,30" fill="#ff2a2a"/></svg>',
-        );
         reply =
-          `Vectorized logo safely with \`sanitize_svg_text\` strict allowlist preview:\n\n` +
-          `![svg:Vectorized HUD badge](data:image/svg+xml;utf8,${demoSvg})`;
+          "Vectorized logo safely with `sanitize_svg_text` strict element/attribute allowlist (0 MB VRAM, confirm-bound): saved clean `<svg>` artifact to `Documents/victor_logo.svg`.";
       }
 
       this.emit(

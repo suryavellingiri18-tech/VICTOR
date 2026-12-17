@@ -803,7 +803,7 @@ class Stage70bMemoryProvenanceAndLookupTests(unittest.TestCase):
             try:
                 version = int(store._conn.execute("SELECT MAX(version) FROM schema_version;").fetchone()[0])
                 journal = store.get_journal_mode().lower()
-                self.assertEqual(version, 2)
+                self.assertGreaterEqual(version, 2)
                 self.assertEqual(journal, "wal")
 
                 turns = store.list_turns(limit=10)

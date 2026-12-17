@@ -106,6 +106,7 @@ class ReflexDispatcher:
         memory_store: Any | None = None,
         on_memory_change: Callable[[], None] | None = None,
         on_tasks_change: Callable[[], None] | None = None,
+        on_calendar_change: Callable[[], None] | None = None,
         media_reader: Any | None = None,
         live_context_fn: Callable[[], str] | None = None,
         confirmation_store: PendingConfirmationStore | None = None,
@@ -131,6 +132,7 @@ class ReflexDispatcher:
         self.memory_store = memory_store
         self.on_memory_change = on_memory_change
         self.on_tasks_change = on_tasks_change
+        self.on_calendar_change = on_calendar_change
         self.media_reader = media_reader
         self.live_context_fn = live_context_fn
         self.confirmation_store = confirmation_store or PendingConfirmationStore(
@@ -494,6 +496,9 @@ class ReflexDispatcher:
 
         if intent.startswith("task."):
             return self._handle_task_intent(intent, route_result.args)
+
+        if intent.startswith("calendar."):
+            return self._handle_calendar_intent(intent, route_result.args)
 
         if intent == "assistant.greeting":
             return ReflexResult(
@@ -1137,6 +1142,13 @@ class ReflexDispatcher:
             except Exception:
                 pass
 
+    def _notify_calendar_change(self) -> None:
+        if self.on_calendar_change is not None:
+            try:
+                self.on_calendar_change()
+            except Exception:
+                pass
+
     def _handle_memory_intent(self, intent: str, args: dict[str, Any]) -> ReflexResult:
         if self.memory_store is None:
             return ReflexResult(
@@ -1358,6 +1370,122 @@ class ReflexDispatcher:
             handled=False,
             intent=intent,
             response_text=f"Unsupported task intent: {intent}",
+            error=f"Unsupported intent: {intent}",
+        )
+
+    def _handle_calendar_intent(self, intent: str, args: dict[str, Any]) -> ReflexResult:
+        if self.memory_store is None:
+            return ReflexResult(
+                handled=False,
+                intent=intent,
+                response_text="Persistent calendar store is not connected.",
+                error="MemoryStore unavailable.",
+            )
+
+        from datetime import datetime, timedelta
+
+        if intent == "calendar.add":
+            date_iso = str(args.get("date_iso", "")).strip() or datetime.now().date().isoformat()
+            time_str = str(args.get("time_str", "")).strip()
+            title = str(args.get("title", "")).strip()
+            if not title:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="What should I title that meeting?",
+                    error="Empty meeting title.",
+                )
+            meeting = self.memory_store.add_meeting(
+                date_iso,
+                title,
+                time_str=time_str,
+                created_by="voice" if self.voice_mode else "user",
+            )
+            self._notify_calendar_change()
+            when_str = f"{meeting['date_iso']} at {meeting['time_str']}" if meeting["time_str"] else meeting["date_iso"]
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"Marked meeting '{meeting['title']}' on {when_str}.",
+                data={"meeting": meeting},
+            )
+
+        if intent == "calendar.list":
+            scope = str(args.get("scope", "upcoming")).strip().lower()
+            date_iso = str(args.get("date_iso", "")).strip()
+            today_d = datetime.now().date()
+            if scope in {"today", "tomorrow", "date"} and date_iso:
+                rows = self.memory_store.list_meetings(date_iso=date_iso, limit=25)
+                label = "today" if scope == "today" else ("tomorrow" if scope == "tomorrow" else date_iso)
+            elif scope == "week":
+                end_iso = (today_d + timedelta(days=6)).isoformat()
+                rows = self.memory_store.list_meetings(
+                    start_date_iso=today_d.isoformat(),
+                    end_date_iso=end_iso,
+                    limit=25,
+                )
+                label = "this week"
+            else:
+                rows = self.memory_store.list_meetings(
+                    start_date_iso=today_d.isoformat(),
+                    limit=25,
+                )
+                label = "upcoming"
+
+            if not rows:
+                msg = (
+                    "You have no upcoming meetings scheduled."
+                    if label == "upcoming"
+                    else f"You have no meetings scheduled for {label}."
+                )
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=msg,
+                    data={"meetings": [], "scope": scope},
+                )
+
+            preview = "; ".join(
+                f"{m['date_iso']}{' ' + m['time_str'] if m['time_str'] else ''}: {m['title']}"
+                for m in rows[:5]
+            )
+            suffix = f" (+{len(rows) - 5} more)" if len(rows) > 5 else ""
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"Meetings ({label}): {preview}{suffix}.",
+                data={"meetings": rows, "scope": scope},
+            )
+
+        if intent == "calendar.delete":
+            target = str(args.get("target", "")).strip()
+            if not target:
+                return ReflexResult(
+                    handled=False,
+                    intent=intent,
+                    response_text="Which meeting would you like me to cancel?",
+                    error="Empty meeting target.",
+                )
+            deleted = self.memory_store.delete_meeting(target)
+            if deleted is None:
+                return ReflexResult(
+                    handled=True,
+                    intent=intent,
+                    response_text=f"I couldn't find a meeting matching '{target}'.",
+                    data={"target": target},
+                )
+            self._notify_calendar_change()
+            return ReflexResult(
+                handled=True,
+                intent=intent,
+                response_text=f"Cancelled meeting '{deleted['title']}' ({deleted['date_iso']}).",
+                data={"meeting": deleted},
+            )
+
+        return ReflexResult(
+            handled=False,
+            intent=intent,
+            response_text=f"Unsupported calendar intent: {intent}",
             error=f"Unsupported intent: {intent}",
         )
 

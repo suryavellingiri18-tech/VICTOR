@@ -11,7 +11,7 @@ import threading
 from typing import Any, Sequence
 
 DEFAULT_MEMORY_DB_PATH = Path("data") / "victor_memory.db"
-_CURRENT_SCHEMA_VERSION = 2
+_CURRENT_SCHEMA_VERSION = 3
 ALLOWED_TURN_SOURCES = frozenset({"user", "model", "web", "tool", "mail", "local_rag"})
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _MEMORY_STOPWORDS = frozenset(
@@ -151,6 +151,26 @@ def _task_from_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _normalize_date_iso(raw: str) -> str:
+    clean = (raw or "").strip()
+    try:
+        dt = datetime.strptime(clean, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO date '{raw}'; expected YYYY-MM-DD.") from exc
+    return dt.strftime("%Y-%m-%d")
+
+
+def _meeting_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "date_iso": str(row["date_iso"]),
+        "time_str": str(row["time_str"] or ""),
+        "title": str(row["title"]),
+        "created_by": str(row["created_by"] or "user"),
+        "created_at": str(row["created_at"]),
+    }
+
+
 class MemoryStore:
     """Thread-safe local SQLite store for durable facts, turn logs, and personal tasks."""
 
@@ -196,6 +216,8 @@ class MemoryStore:
                 self._apply_v1_schema(conn)
             if current_version < 2:
                 self._apply_v2_schema(conn)
+            if current_version < 3:
+                self._apply_v3_schema(conn)
             conn.commit()
 
     def _apply_v1_schema(self, conn: sqlite3.Connection) -> None:
@@ -245,6 +267,26 @@ class MemoryStore:
         cols = {str(r["name"]).lower() for r in conn.execute("PRAGMA table_info(turns);").fetchall()}
         if "source" not in cols:
             conn.execute("ALTER TABLE turns ADD COLUMN source TEXT NOT NULL DEFAULT 'user';")
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?, ?);",
+            (2, _utc_now_iso()),
+        )
+
+    def _apply_v3_schema(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS calendar_meetings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date_iso TEXT NOT NULL,
+                time_str TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                created_by TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_calendar_meetings_date
+                ON calendar_meetings(date_iso, time_str, id);
+            """
+        )
         conn.execute(
             "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?, ?);",
             (_CURRENT_SCHEMA_VERSION, _utc_now_iso()),
@@ -587,6 +629,113 @@ class MemoryStore:
             cur = conn.execute("DELETE FROM tasks WHERE id = ?;", (int(task_id),))
             conn.commit()
             return cur.rowcount > 0
+
+    def add_meeting(
+        self,
+        date_iso: str,
+        title: str,
+        *,
+        time_str: str = "",
+        created_by: str = "user",
+    ) -> dict[str, Any]:
+        """Persist a scheduled meeting anchored to YYYY-MM-DD."""
+        norm_date = _normalize_date_iso(date_iso)
+        clean_title = re.sub(r"\s+", " ", (title or "").strip())
+        if not clean_title:
+            raise ValueError("Meeting title cannot be empty.")
+        clean_time = re.sub(r"\s+", " ", (time_str or "").strip())[:20]
+        clean_by = re.sub(r"\s+", " ", (created_by or "user").strip()).lower()[:24] or "user"
+        now = _utc_now_iso()
+        with self._lock:
+            conn = self._require_conn()
+            cur = conn.execute(
+                """
+                INSERT INTO calendar_meetings(date_iso, time_str, title, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (norm_date, clean_time, clean_title, clean_by, now),
+            )
+            conn.commit()
+            row = conn.execute(
+                """
+                SELECT id, date_iso, time_str, title, created_by, created_at
+                FROM calendar_meetings WHERE id = ?;
+                """,
+                (int(cur.lastrowid),),
+            ).fetchone()
+            assert row is not None
+            return _meeting_from_row(row)
+
+    def list_meetings(
+        self,
+        *,
+        date_iso: str | None = None,
+        start_date_iso: str | None = None,
+        end_date_iso: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List saved calendar meetings ordered chronologically."""
+        bounded_limit = max(1, min(300, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if date_iso is not None and str(date_iso).strip():
+            clauses.append("date_iso = ?")
+            params.append(_normalize_date_iso(date_iso))
+        else:
+            if start_date_iso is not None and str(start_date_iso).strip():
+                clauses.append("date_iso >= ?")
+                params.append(_normalize_date_iso(start_date_iso))
+            if end_date_iso is not None and str(end_date_iso).strip():
+                clauses.append("date_iso <= ?")
+                params.append(_normalize_date_iso(end_date_iso))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT id, date_iso, time_str, title, created_by, created_at
+            FROM calendar_meetings
+            {where_sql}
+            ORDER BY date_iso ASC, time_str ASC, id ASC
+            LIMIT ?;
+        """
+        params.append(bounded_limit)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [_meeting_from_row(r) for r in rows]
+
+    def delete_meeting(self, target: int | str) -> dict[str, Any] | None:
+        """Delete a calendar meeting by numeric id or case-insensitive title match."""
+        raw = str(target or "").strip()
+        if not raw:
+            return None
+        with self._lock:
+            conn = self._require_conn()
+            row: sqlite3.Row | None = None
+            if (isinstance(target, int) and not isinstance(target, bool)) or raw.isdigit():
+                row = conn.execute(
+                    """
+                    SELECT id, date_iso, time_str, title, created_by, created_at
+                    FROM calendar_meetings WHERE id = ?;
+                    """,
+                    (int(raw),),
+                ).fetchone()
+            if row is None:
+                like = f"%{_escape_like(raw.lower())}%"
+                row = conn.execute(
+                    """
+                    SELECT id, date_iso, time_str, title, created_by, created_at
+                    FROM calendar_meetings
+                    WHERE lower(title) LIKE ? ESCAPE '\\'
+                    ORDER BY date_iso DESC, id DESC
+                    LIMIT 1;
+                    """,
+                    (like,),
+                ).fetchone()
+            if row is None:
+                return None
+            deleted = _meeting_from_row(row)
+            conn.execute("DELETE FROM calendar_meetings WHERE id = ?;", (deleted["id"],))
+            conn.commit()
+            return deleted
 
     def build_context_snippet(
         self,

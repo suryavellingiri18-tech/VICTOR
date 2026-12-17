@@ -489,7 +489,17 @@ class _HudBridgeController:
             )
             return
 
-        if name in {"sync_archive", "memory_delete", "memory_clear", "task_add", "task_toggle", "task_delete"}:
+        if name in {
+            "sync_archive",
+            "memory_delete",
+            "memory_clear",
+            "task_add",
+            "task_toggle",
+            "task_delete",
+            "list_meetings",
+            "add_meeting",
+            "delete_meeting",
+        }:
             try:
                 self._executor.submit(self._run_archive_command_safe, name, dict(cmd))
             except RuntimeError:
@@ -515,10 +525,14 @@ class _HudBridgeController:
             return
         try:
             doctor = run_doctor_check()
+            ollama_reachable = bool(doctor["ollama"].get("reachable"))
+            local_only = (not self._cloud_only) and ollama_reachable
             payload = {
                 "app_name": doctor.get("app_name"),
                 "version": doctor.get("version"),
                 "cloud_only": self._cloud_only,
+                "local_only": local_only,
+                "private_boundaries_local_only": True,
                 "ollama": {
                     "base_url": doctor["ollama"].get("base_url"),
                     "configured_model": doctor["ollama"].get("configured_model"),
@@ -743,6 +757,14 @@ class _HudBridgeController:
             {"turns": self.memory_store.list_turns(limit=30)},
         )
 
+    def _emit_calendar_snapshot(self) -> None:
+        if self.memory_store is None or getattr(self.memory_store, "closed", False):
+            return
+        self.bus.emit(
+            self._event_type.CALENDAR_UPDATED,
+            {"meetings": self.memory_store.list_meetings(limit=150)},
+        )
+
     def _emit_archive_snapshots(self) -> None:
         if self.memory_store is None or getattr(self.memory_store, "closed", False):
             return
@@ -750,6 +772,7 @@ class _HudBridgeController:
             self._emit_memory_snapshot()
             self._emit_tasks_snapshot()
             self._emit_history_snapshot()
+            self._emit_calendar_snapshot()
         except Exception as exc:
             self.bus.emit(self._event_type.ERROR, {"source": "memory", "message": str(exc)})
 
@@ -859,6 +882,42 @@ class _HudBridgeController:
                     summary=summary,
                     payload={"id": task_id},
                 )
+                return
+
+            if name == "list_meetings":
+                self._emit_calendar_snapshot()
+                return
+
+            if name == "add_meeting":
+                date_iso = str(cmd.get("date_iso", "")).strip()
+                title = str(cmd.get("title", "")).strip()
+                time_str = str(cmd.get("time_str", "")).strip()
+                if not date_iso or not title:
+                    self.bus.emit(
+                        self._event_type.ERROR,
+                        {"source": "calendar", "message": "add_meeting requires 'date_iso' and 'title'."},
+                    )
+                    return
+                self.memory_store.add_meeting(date_iso, title, time_str=time_str, created_by="hud")
+                self._emit_calendar_snapshot()
+                return
+
+            if name == "delete_meeting":
+                raw_id = cmd.get("id")
+                raw_title = str(cmd.get("title", "")).strip()
+                target: int | str = (
+                    int(raw_id)
+                    if (raw_id is not None and not isinstance(raw_id, bool))
+                    else raw_title
+                )
+                if not str(target).strip():
+                    self.bus.emit(
+                        self._event_type.ERROR,
+                        {"source": "calendar", "message": "delete_meeting requires 'id' or 'title'."},
+                    )
+                    return
+                self.memory_store.delete_meeting(target)
+                self._emit_calendar_snapshot()
                 return
         except Exception as exc:
             self.bus.emit(self._event_type.ERROR, {"source": "memory", "message": str(exc)})
@@ -1147,6 +1206,7 @@ def _wire_memory_callbacks(dispatcher: Any, bus: Any | None, memory_store: Any |
 
     prev_mem_cb = getattr(dispatcher, "on_memory_change", None)
     prev_task_cb = getattr(dispatcher, "on_tasks_change", None)
+    prev_cal_cb = getattr(dispatcher, "on_calendar_change", None)
 
     def _on_mem() -> None:
         if prev_mem_cb is not None:
@@ -1160,8 +1220,15 @@ def _wire_memory_callbacks(dispatcher: Any, bus: Any | None, memory_store: Any |
         if not getattr(memory_store, "closed", False):
             bus.emit(EventType.TASKS_UPDATED, {"tasks": memory_store.list_tasks(limit=50)})
 
+    def _on_cal() -> None:
+        if prev_cal_cb is not None:
+            prev_cal_cb()
+        if not getattr(memory_store, "closed", False):
+            bus.emit(EventType.CALENDAR_UPDATED, {"meetings": memory_store.list_meetings(limit=150)})
+
     dispatcher.on_memory_change = _on_mem
     dispatcher.on_tasks_change = _on_tasks
+    dispatcher.on_calendar_change = _on_cal
 
 
 def get_system_status() -> dict[str, Any]:
@@ -1570,6 +1637,7 @@ def run_hud_cli(
     voice_output: bool = True,
     prewarm: bool | None = None,
     cloud_only: bool = False,
+    stdin_watchdog: bool = False,
 ) -> int:
     """Run headless HUD backend (EventBus + WebSocketEventBridge + Telemetry + Opt-In Voice)."""
     from core.audio import HudVoiceSession
@@ -1722,6 +1790,25 @@ def run_hud_cli(
             except Exception:
                 pass
 
+    shutdown_event = threading.Event()
+    if stdin_watchdog:
+        def _watch_stdin_eof() -> None:
+            try:
+                stream = getattr(sys.stdin, "buffer", None) or sys.stdin
+                while not shutdown_event.is_set():
+                    chunk = stream.read(1)
+                    if not chunk:
+                        break
+            except Exception:
+                pass
+            shutdown_event.set()
+
+        threading.Thread(
+            target=_watch_stdin_eof,
+            name="VictorStdinWatchdog",
+            daemon=True,
+        ).start()
+
     output_fn(f"{__app_name__} v{__version__} Headless HUD Mode — Press Ctrl+C to exit.")
     try:
         hud_ctrl.start()
@@ -1733,11 +1820,12 @@ def run_hud_cli(
                 name="VictorHUDPrewarm",
                 daemon=True,
             ).start()
-        while True:
+        while not shutdown_event.is_set():
             (sleep_fn or time.sleep)(0.1)
     except KeyboardInterrupt:
         output_fn("\nStopping VICTOR headless HUD backend...")
     finally:
+        shutdown_event.set()
         prewarm_stop.set()
         bus.set_state(AssistantState.IDLE, reason="stopped")
         active_voice_session.close()
@@ -2249,6 +2337,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Zero-GPU tryout mode: skip local Ollama/Kokoro/Whisper/Vision startup and use cloud APIs.",
     )
+    parser.add_argument(
+        "--stdin-watchdog",
+        action="store_true",
+        default=False,
+        help="Shut down cleanly when stdin hits EOF (used by Tauri sidecar host).",
+    )
     return parser
 
 
@@ -2284,6 +2378,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tts_voice=args.tts_voice,
             voice_name=args.voice_name,
             cloud_only=args.cloud_only,
+            stdin_watchdog=args.stdin_watchdog,
         )
 
     if args.doctor:

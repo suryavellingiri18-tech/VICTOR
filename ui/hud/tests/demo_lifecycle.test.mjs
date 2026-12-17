@@ -236,6 +236,7 @@ const mockBridgeUrl = patchReactImports(bundleModule("src/demo/mockBridge.ts", "
 const bridgeHookUrl = patchReactImports(bundleModule("src/hooks/useVictorBridge.ts", "bridgeHook"));
 const promptBarUrl = patchReactImports(bundleModule("src/components/PromptBar.tsx", "promptBar"));
 const mediaTileUrl = patchReactImports(bundleModule("src/components/MediaTile.tsx", "mediaTile"));
+const dualClockUrl = patchReactImports(bundleModule("src/components/DualClock.tsx", "dualClock"));
 const quickDockUrl = patchReactImports(
   bundleModule("src/components/QuickActionsDock.tsx", "quickDock"),
 );
@@ -244,15 +245,24 @@ const paletteUrl = patchReactImports(bundleModule("src/components/CommandPalette
 const barcodeUrl = patchReactImports(
   bundleModule("src/components/HudBarcodeBadge.tsx", "barcode"),
 );
+const formattedMessageUrl = patchReactImports(
+  bundleModule("src/components/FormattedMessage.tsx", "formattedMessage"),
+);
+const setupWizardUrl = patchReactImports(
+  bundleModule("src/components/SetupWizard.tsx", "setupWizard"),
+);
 
 const { isDemoQueryParamEnabled, VictorMockBridge } = await import(mockBridgeUrl);
 const { useVictorBridge } = await import(bridgeHookUrl);
 const { PromptBar } = await import(promptBarUrl);
 const { MediaTile } = await import(mediaTileUrl);
+const { DualClock } = await import(dualClockUrl);
 const { QuickActionsDock } = await import(quickDockUrl);
 const { TopHeader } = await import(topHeaderUrl);
 const { CommandPalette } = await import(paletteUrl);
 const { HudBarcodeBadge } = await import(barcodeUrl);
+const { FormattedMessage } = await import(formattedMessageUrl);
+const { SetupWizard } = await import(setupWizardUrl);
 
 const React = require(path.resolve(hudRoot, "node_modules/react/index.js"));
 const { createRoot } = require(path.resolve(hudRoot, "node_modules/react-dom/client.js"));
@@ -543,33 +553,53 @@ test("HUD components render active Demo Mode controls without Bridge offline sta
     }),
   );
   assert.match(mediaHtml, /Midnight City/);
-  assert.match(mediaHtml, /LIVE/);
-  assert.match(mediaHtml, /SPOTIFY/);
-  assert.match(mediaHtml, /media-vinyl-disc/);
-  assert.match(mediaHtml, /data-frozen="false"/);
+  assert.match(mediaHtml, /role="slider"/);
+  assert.match(mediaHtml, /led-vol-seg lit/);
+  assert.match(mediaHtml, /64%/);
+  assert.doesNotMatch(mediaHtml, /media-vinyl-disc/);
   assert.doesNotMatch(mediaHtml, /Bridge offline/);
   assert.doesNotMatch(mediaHtml, /<button[^>]*\sdisabled/);
 
-  const frozenMediaHtml = renderToStaticMarkup(
-    React.createElement(MediaTile, {
-      connected: true,
+  const digitalClockHtml = renderToStaticMarkup(
+    React.createElement(DualClock, {
+      use24h: true,
       theme: "obsidian",
-      volumePct: 64,
-      paused: true,
-      media: {
-        active: true,
-        title: "Midnight City",
-        artist: "M83",
-        playback_status: "playing",
-        duration_sec: 243,
-        source_app: "Spotify",
-        thumbnail_b64: null,
-      },
-      onMediaControl: () => true,
-      onSetVolume: () => {},
+      paused: false,
+      onToggleFormat: () => {},
     }),
   );
-  assert.match(frozenMediaHtml, /data-frozen="true"/);
+  assert.match(digitalClockHtml, /clock-stage-fixed/);
+  assert.match(digitalClockHtml, /dot-matrix-canvas/);
+  assert.match(digitalClockHtml, /Clock/);
+  assert.match(digitalClockHtml, /Calendar/);
+  assert.doesNotMatch(digitalClockHtml, /nothing-dial-face/);
+  assert.doesNotMatch(digitalClockHtml, /nothing-sec-cluster/);
+
+  const calendarHtml = renderToStaticMarkup(
+    React.createElement(DualClock, {
+      use24h: false,
+      theme: "obsidian",
+      paused: true,
+      initialMode: "calendar",
+      connected: true,
+      meetings: [
+        {
+          id: 7,
+          date_iso: new Date().toISOString().slice(0, 10),
+          time_str: "2:00 PM",
+          title: "Stage 8E Sync",
+          created_by: "user",
+          created_at: new Date().toISOString(),
+        },
+      ],
+      onToggleFormat: () => {},
+      onAddMeeting: () => true,
+      onDeleteMeeting: () => true,
+    }),
+  );
+  assert.match(calendarHtml, /nothing-cal-grid/);
+  assert.match(calendarHtml, /nothing-cal-dot/);
+  assert.match(calendarHtml, /Stage 8E Sync/);
 
   const quickDockHtml = renderToStaticMarkup(
     React.createElement(QuickActionsDock, {
@@ -589,4 +619,67 @@ test("HUD components render active Demo Mode controls without Bridge offline sta
   assert.match(quickDockHtml, /Lock/);
   assert.match(quickDockHtml, /Mute/);
   assert.doesNotMatch(quickDockHtml, /<button[^>]*\sdisabled/);
+});
+
+test("Stage 8F: FormattedMessage rejects svg+xml data URIs, allows raster data URIs, and SetupWizard reflects backend local_only", () => {
+  setupBrowserEnv();
+
+  // L12: SVG data URIs must NOT render <img> tags; PNG base64 raster data URIs DO render <img>
+  const svgBlockedHtml = renderToStaticMarkup(
+    React.createElement(FormattedMessage, {
+      text: "![svg:Logo](data:image/svg+xml;utf8,%3Csvg%3E%3C/svg%3E)",
+    }),
+  );
+  assert.doesNotMatch(svgBlockedHtml, /<img\b/i);
+
+  const pngAllowedHtml = renderToStaticMarkup(
+    React.createElement(FormattedMessage, {
+      text: "![raster:Dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=)",
+    }),
+  );
+  assert.match(pngAllowedHtml, /<img\b[^>]*src="data:image\/png;base64,/i);
+
+  // H4: SetupWizard Section 3 badge renders live backend local_only state instead of hardcoded TRUE
+  const cloudOnlyWizardHtml = renderToStaticMarkup(
+    React.createElement(SetupWizard, {
+      open: true,
+      theme: "obsidian",
+      connected: true,
+      isDemoMode: false,
+      setupStatus: {
+        cloud_only: true,
+        local_only: false,
+        private_boundaries_local_only: true,
+        ollama: { reachable: false, model_present: false, configured_model: "llama3.2:3b" },
+        mail: { oauth_configured: false, messages: 0 },
+        rag: { documents: 0 },
+      },
+      onRefreshStatus: () => {},
+      onIndexRag: () => {},
+      onClose: () => {},
+    }),
+  );
+  assert.match(cloudOnlyWizardHtml, /LOCAL_ONLY=FALSE/);
+  assert.doesNotMatch(cloudOnlyWizardHtml, /LOCAL_ONLY=TRUE/);
+
+  const localOnlyWizardHtml = renderToStaticMarkup(
+    React.createElement(SetupWizard, {
+      open: true,
+      theme: "obsidian",
+      connected: true,
+      isDemoMode: false,
+      setupStatus: {
+        cloud_only: false,
+        local_only: true,
+        private_boundaries_local_only: true,
+        ollama: { reachable: true, model_present: true, configured_model: "llama3.2:3b" },
+        mail: { oauth_configured: false, messages: 0 },
+        rag: { documents: 5 },
+      },
+      onRefreshStatus: () => {},
+      onIndexRag: () => {},
+      onClose: () => {},
+    }),
+  );
+  assert.match(localOnlyWizardHtml, /LOCAL_ONLY=TRUE/);
 });

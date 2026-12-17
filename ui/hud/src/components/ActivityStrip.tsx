@@ -19,23 +19,39 @@ export function ActivityStrip() {
   });
   const [cancelling, setCancelling] = useState(false);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const cancelResetTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", "obsidian");
     document.documentElement.classList.add("activity-strip-doc");
+    let mounted = true;
     let unlisten: () => void = () => {};
     void listenTauriEvent<ActivityUpdatePayload>("victor://activity-update", (payload) => {
+      if (!mounted) return;
       if (payload && typeof payload.state === "string") {
         setActivity({
           state: payload.state.toUpperCase(),
           reason: typeof payload.reason === "string" ? payload.reason : "",
         });
+        if (cancelResetTimerRef.current !== null) {
+          window.clearTimeout(cancelResetTimerRef.current);
+          cancelResetTimerRef.current = null;
+        }
         setCancelling(false);
       }
     }).then((fn) => {
+      if (!mounted) {
+        fn();
+        return;
+      }
       unlisten = fn;
     });
     return () => {
+      mounted = false;
+      if (cancelResetTimerRef.current !== null) {
+        window.clearTimeout(cancelResetTimerRef.current);
+        cancelResetTimerRef.current = null;
+      }
       document.documentElement.classList.remove("activity-strip-doc");
       unlisten();
     };
@@ -69,6 +85,13 @@ export function ActivityStrip() {
 
   const handleCancel = () => {
     setCancelling(true);
+    if (cancelResetTimerRef.current !== null) {
+      window.clearTimeout(cancelResetTimerRef.current);
+    }
+    cancelResetTimerRef.current = window.setTimeout(() => {
+      cancelResetTimerRef.current = null;
+      setCancelling(false);
+    }, 2000);
     void triggerActivityCancel();
   };
 

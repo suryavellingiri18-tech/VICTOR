@@ -37,6 +37,7 @@ class EventType(str, Enum):
     SYSTEM_NOTICE = "SYSTEM_NOTICE"
     MEMORY_UPDATED = "MEMORY_UPDATED"
     TASKS_UPDATED = "TASKS_UPDATED"
+    CALENDAR_UPDATED = "CALENDAR_UPDATED"
     HISTORY_UPDATED = "HISTORY_UPDATED"
     VOICE_STATE = "VOICE_STATE"
     CONFIRM_REQUIRED = "confirm_required"
@@ -49,6 +50,17 @@ class EventType(str, Enum):
 def utc_now_iso() -> str:
     """Return an ISO-8601 UTC timestamp string."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _is_iso_date_str(raw: str) -> bool:
+    clean = (raw or "").strip()
+    if len(clean) != 10:
+        return False
+    try:
+        datetime.strptime(clean, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -99,6 +111,9 @@ ALLOWED_WS_COMMANDS = frozenset(
         "task_add",
         "task_toggle",
         "task_delete",
+        "list_meetings",
+        "add_meeting",
+        "delete_meeting",
         "get_setup_status",
         "index_rag",
     }
@@ -237,5 +252,42 @@ def validate_inbound_ws_command(payload: Any) -> tuple[bool, dict[str, Any] | No
         if isinstance(raw_id, bool) or not isinstance(raw_id, int):
             return False, None, f"{cmd} requires integer 'id'."
         return True, {"cmd": cmd, "id": raw_id}, ""
+
+    if cmd == "list_meetings":
+        raw_date = payload.get("date_iso")
+        if raw_date is not None:
+            if not isinstance(raw_date, str) or (raw_date.strip() and not _is_iso_date_str(raw_date.strip())):
+                return False, None, "list_meetings 'date_iso' must be YYYY-MM-DD."
+            clean_date = raw_date.strip()
+            return True, {"cmd": cmd, **({"date_iso": clean_date} if clean_date else {})}, ""
+        return True, {"cmd": cmd}, ""
+
+    if cmd == "add_meeting":
+        raw_date = payload.get("date_iso")
+        title = payload.get("title")
+        time_str = payload.get("time_str", "")
+        if not isinstance(raw_date, str) or not _is_iso_date_str(raw_date.strip()):
+            return False, None, "add_meeting requires valid YYYY-MM-DD 'date_iso'."
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 120:
+            return False, None, "add_meeting requires non-empty string 'title' (<=120 chars)."
+        if time_str is not None and (not isinstance(time_str, str) or len(time_str.strip()) > 20):
+            return False, None, "add_meeting 'time_str' must be a string (<=20 chars)."
+        return True, {
+            "cmd": cmd,
+            "date_iso": raw_date.strip(),
+            "title": title.strip(),
+            "time_str": time_str.strip() if isinstance(time_str, str) else "",
+        }, ""
+
+    if cmd == "delete_meeting":
+        raw_id = payload.get("id")
+        raw_title = payload.get("title")
+        if raw_id is not None:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+                return False, None, "delete_meeting 'id' must be an integer."
+            return True, {"cmd": cmd, "id": raw_id}, ""
+        if isinstance(raw_title, str) and raw_title.strip() and len(raw_title.strip()) <= 120:
+            return True, {"cmd": cmd, "title": raw_title.strip()}, ""
+        return False, None, "delete_meeting requires integer 'id' or non-empty string 'title'."
 
     return False, None, f"Unsupported command '{cmd}'."

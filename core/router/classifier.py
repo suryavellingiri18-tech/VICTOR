@@ -6,6 +6,7 @@ REFLEX, CONVERSATION, AMBIGUOUS, or ERROR.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import re
 from typing import Any
 
@@ -301,6 +302,9 @@ def normalize_utterance(raw_text: str) -> str:
 class IntentRouter:
     """Deterministic 4-route intent classifier (REFLEX / CONVERSATION / AMBIGUOUS / ERROR)."""
 
+    def __init__(self, now_fn: Any | None = None) -> None:
+        self._now_fn = now_fn or datetime.now
+
     def classify(self, raw_text: str) -> RouteResult:
         """Classify raw user/STT text into a structured RouteResult."""
         if not isinstance(raw_text, str):
@@ -386,6 +390,10 @@ class IntentRouter:
         rag_match = self._match_local_rag(lowered, normalized, raw_text)
         if rag_match is not None:
             return rag_match
+
+        calendar_match = self._match_calendar(lowered, normalized, raw_text)
+        if calendar_match is not None:
+            return calendar_match
 
         memory_task_match = self._match_memory_and_tasks(lowered, normalized, raw_text)
         if memory_task_match is not None:
@@ -1642,6 +1650,250 @@ class IntentRouter:
                 route=RouteType.REFLEX,
                 intent="task.complete",
                 args={"target": target},
+                confidence=0.95,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        return None
+
+    _WEEKDAY_MAP = {
+        "mon": 0, "monday": 0,
+        "tue": 1, "tues": 1, "tuesday": 1,
+        "wed": 2, "wednesday": 2,
+        "thu": 3, "thurs": 3, "thursday": 3,
+        "fri": 4, "friday": 4,
+        "sat": 5, "saturday": 5,
+        "sun": 6, "sunday": 6,
+    }
+    _MONTH_MAP = {
+        "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+        "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+        "jul": 7, "july": 7, "aug": 8, "august": 8,
+        "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10,
+        "nov": 11, "november": 11, "dec": 12, "december": 12,
+    }
+
+    def _resolve_calendar_date(self, raw_expr: str) -> str | None:
+        clean = re.sub(r"\s+", " ", (raw_expr or "").strip().lower()).strip(",.")
+        if not clean:
+            return None
+        today_d = self._now_fn().date()
+        if clean == "today":
+            return today_d.isoformat()
+        if clean == "tomorrow":
+            return (today_d + timedelta(days=1)).isoformat()
+        if clean == "yesterday":
+            return (today_d - timedelta(days=1)).isoformat()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean):
+            try:
+                return datetime.strptime(clean, "%Y-%m-%d").strftime("%Y-%m-%d")
+            except ValueError:
+                return None
+
+        wd_m = re.fullmatch(
+            r"(?:(next|this)\s+)?(mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)",
+            clean,
+        )
+        if wd_m:
+            mod = wd_m.group(1) or ""
+            target_wd = self._WEEKDAY_MAP[wd_m.group(2)]
+            delta = (target_wd - today_d.weekday()) % 7
+            if mod == "next" and delta == 0:
+                delta = 7
+            return (today_d + timedelta(days=delta)).isoformat()
+
+        m1 = re.fullmatch(
+            r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?",
+            clean,
+        )
+        if m1:
+            month = self._MONTH_MAP[m1.group(1)]
+            day = int(m1.group(2))
+            year = int(m1.group(3)) if m1.group(3) else today_d.year
+            try:
+                return datetime(year, month, day).strftime("%Y-%m-%d")
+            except ValueError:
+                return None
+
+        m2 = re.fullmatch(
+            r"(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+(\d{4}))?",
+            clean,
+        )
+        if m2:
+            day = int(m2.group(1))
+            month = self._MONTH_MAP[m2.group(2)]
+            year = int(m2.group(3)) if m2.group(3) else today_d.year
+            try:
+                return datetime(year, month, day).strftime("%Y-%m-%d")
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _format_time_token(raw_time: str) -> str:
+        t = re.sub(r"\s+", "", (raw_time or "").strip().lower())
+        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?(am|pm)?", t)
+        if not m:
+            return raw_time.strip()
+        hr = int(m.group(1))
+        mn = int(m.group(2) or "0")
+        ap = (m.group(3) or "").upper()
+        if mn > 59 or hr > 23:
+            return raw_time.strip()
+        if ap:
+            return f"{hr}:{mn:02d} {ap}"
+        return f"{hr:02d}:{mn:02d}"
+
+    def _match_calendar(self, lowered: str, normalized: str, raw_text: str) -> RouteResult | None:
+        if re.match(r"^(?:don'?t|do\s+not|never|not)\b", lowered):
+            return None
+
+        if lowered in {"mark meeting", "mark a meeting", "add meeting", "add a meeting", "schedule meeting", "schedule a meeting", "book a meeting"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.calendar_add",
+                args={"prompt": "What date and title would you like for the meeting?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        if lowered in {"cancel meeting", "cancel a meeting", "delete meeting", "delete a meeting", "remove meeting"}:
+            return RouteResult(
+                route=RouteType.AMBIGUOUS,
+                intent="ambiguous.calendar_delete",
+                args={"prompt": "Which meeting would you like me to cancel?"},
+                confidence=0.88,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # List / check meetings: "what meetings do i have ...", "show my meetings", "check my calendar"
+        list_m = re.fullmatch(
+            r"(?:what\s+meetings\s+do\s+i\s+have|any\s+meetings(?:\s+scheduled)?|"
+            r"(?:show|list|check|read|get)\s+(?:my\s+|all\s+|upcoming\s+)?meetings|"
+            r"(?:show|check|open|read)\s+my\s+calendar)"
+            r"(?:\s+(?:on|for)\s+(.+)|\s+(today|tomorrow|this\s+week))?",
+            lowered,
+        )
+        if list_m:
+            raw_scope = (list_m.group(1) or list_m.group(2) or "").strip()
+            today_iso = self._now_fn().date().isoformat()
+            scope = "upcoming"
+            date_iso = ""
+            if raw_scope == "today":
+                scope = "today"
+                date_iso = today_iso
+            elif raw_scope == "tomorrow":
+                scope = "tomorrow"
+                date_iso = (self._now_fn().date() + timedelta(days=1)).isoformat()
+            elif raw_scope == "this week":
+                scope = "week"
+            elif raw_scope:
+                resolved = self._resolve_calendar_date(raw_scope)
+                if resolved:
+                    scope = "date"
+                    date_iso = resolved
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="calendar.list",
+                args={"scope": scope, "date_iso": date_iso},
+                confidence=0.96,
+                normalized_text=normalized,
+                raw_text=raw_text,
+            )
+
+        # Cancel / delete meeting
+        del_m = re.match(
+            r"^(?:cancel|delete|remove)\s+(?:the\s+|my\s+|a\s+)?meeting(?:\s+(?:called|named|titled|about))?\s+(.+)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if del_m:
+            target = re.sub(r"^(?:#|number\s+)", "", del_m.group(1).strip(), flags=re.IGNORECASE).strip()
+            if target:
+                return RouteResult(
+                    route=RouteType.REFLEX,
+                    intent="calendar.delete",
+                    args={"target": target},
+                    confidence=0.95,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+
+        # Add / schedule / mark meeting
+        add_m = re.match(
+            r"^(?:mark|add|create|schedule|book|set)\s+(?:a\s+|an\s+|the\s+)?(?:meeting|event|appointment|call)\b(.*)$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if add_m:
+            rest = add_m.group(1).strip()
+            if not rest:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.calendar_add",
+                    args={"prompt": "What date and title would you like for the meeting?"},
+                    confidence=0.88,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+
+            date_iso = ""
+            time_str = ""
+
+            # Extract explicit time token ("at 3pm", "at 10:30 am", "14:00")
+            t_m = re.search(
+                r"(?:\bat\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))|\bat\s+(\d{1,2}:\d{2})|\b(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm)))\b",
+                rest,
+                re.IGNORECASE,
+            )
+            if t_m:
+                raw_t = t_m.group(1) or t_m.group(2) or t_m.group(3) or ""
+                time_str = self._format_time_token(raw_t)
+                rest = (rest[: t_m.start()] + " " + rest[t_m.end() :]).strip()
+                rest = re.sub(r"\s+", " ", rest)
+
+            # Extract date expression ("on 2026-12-20", "on Dec 20", "tomorrow", "next Friday", etc.)
+            date_patterns = (
+                r"(?:\bon\s+|\bfor\s+)?(\d{4}-\d{2}-\d{2})\b",
+                r"(?:\bon\s+|\bfor\s+)?(\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?)\b",
+                r"(?:\bon\s+|\bfor\s+)?(\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+\d{4})?)\b",
+                r"(?:\bon\s+|\bfor\s+)?(\b(?:today|tomorrow|yesterday)\b)",
+                r"(?:\bon\s+|\bfor\s+)?(\b(?:(?:next|this)\s+)?(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b)",
+            )
+            for pat in date_patterns:
+                dm = re.search(pat, rest, re.IGNORECASE)
+                if dm:
+                    candidate = self._resolve_calendar_date(dm.group(1))
+                    if candidate:
+                        date_iso = candidate
+                        rest = (rest[: dm.start()] + " " + rest[dm.end() :]).strip()
+                        rest = re.sub(r"\s+", " ", rest)
+                        break
+
+            title = re.sub(
+                r"^(?:called|named|titled|about|regarding|for|with|to)\s+",
+                "",
+                rest,
+                flags=re.IGNORECASE,
+            ).strip(" ,.-")
+            if not title:
+                return RouteResult(
+                    route=RouteType.AMBIGUOUS,
+                    intent="ambiguous.calendar_add",
+                    args={"prompt": "What should I title that meeting?"},
+                    confidence=0.86,
+                    normalized_text=normalized,
+                    raw_text=raw_text,
+                )
+            if not date_iso:
+                date_iso = self._now_fn().date().isoformat()
+            return RouteResult(
+                route=RouteType.REFLEX,
+                intent="calendar.add",
+                args={"date_iso": date_iso, "time_str": time_str, "title": title},
                 confidence=0.95,
                 normalized_text=normalized,
                 raw_text=raw_text,

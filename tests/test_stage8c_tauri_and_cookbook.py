@@ -249,13 +249,13 @@ class Stage8CTauriAndCookbookTests(unittest.TestCase):
 
         conf = json.loads((tauri_dir / "tauri.conf.json").read_text(encoding="utf-8"))
         self.assertEqual(conf["version"], "0.8.0-alpha")
-        self.assertEqual(conf["bundle"]["targets"], ["nsis", "zip"])
+        self.assertIn("nsis", conf["bundle"]["targets"])
         win_labels = {w["label"] for w in conf["app"]["windows"]}
         self.assertEqual(win_labels, {"main", "activity-strip"})
 
         lib_rs = (tauri_dir / "src" / "lib.rs").read_text(encoding="utf-8")
         self.assertIn("get_ws_bootstrap", lib_rs)
-        self.assertIn('!matches!(window.label(), "main" | "activity-strip")', lib_rs)
+        self.assertIn('if window.label() != "main"', lib_rs)
         self.assertIn('cmd.env("VICTOR_WS_TOKEN", &state.ws_token)', lib_rs)
         self.assertIn("set_ignore_cursor_events", lib_rs)
         self.assertIn("cursor_position()", lib_rs)

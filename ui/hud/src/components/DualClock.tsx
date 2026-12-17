@@ -1,18 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ThemeMode } from "../types/events";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { CalendarMeeting, ThemeMode } from "../types/events";
 import { VictorGlass } from "./VictorGlass";
 
-export type ClockDisplayMode = "digital" | "analog";
+export type ClockDisplayMode = "clock" | "calendar";
 
 interface DualClockProps {
   use24h: boolean;
   theme: ThemeMode;
+  paused?: boolean;
+  initialMode?: ClockDisplayMode;
+  meetings?: CalendarMeeting[];
+  connected?: boolean;
   onToggleFormat: () => void;
+  onAddMeeting?: (dateIso: string, title: string, timeStr?: string) => boolean;
+  onDeleteMeeting?: (target: { id?: number; title?: string }) => boolean;
 }
 
 const CLOCK_MODE_KEY = "victor.hud.clock_mode";
-const TICKS = Array.from({ length: 60 }, (_, i) => i);
-const DIAL_NUMBERS = [12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] as const;
 const WEEKDAYS_SHORT = ["S", "M", "T", "W", "T", "F", "S"] as const;
 
 // 5x7 dot-matrix glyphs for 0-9 and ':'
@@ -37,16 +41,22 @@ function getGreeting(hours24: number): string {
   return "GOOD NIGHT";
 }
 
+function toIsoDate(year: number, monthZeroIdx: number, day: number): string {
+  return `${year}-${String(monthZeroIdx + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
 function DotMatrixClockCanvas({
   text,
   colonVisible,
   theme,
   revealSeq,
+  paused = false,
 }: {
   text: string;
   colonVisible: boolean;
   theme: ThemeMode;
   revealSeq: number;
+  paused?: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const prevCharsRef = useRef<string[]>(text.split(""));
@@ -63,7 +73,6 @@ function DotMatrixClockCanvas({
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  // Trigger crisp per-digit reveal ONLY on changed numeric slots (or all slots on revealSeq bump)
   useEffect(() => {
     const nowTs = performance.now();
     const nextChars = text.split("");
@@ -72,15 +81,15 @@ function DotMatrixClockCanvas({
     prevRevealSeqRef.current = revealSeq;
 
     for (let ci = 0; ci < 5; ci += 1) {
-      if (ci === 2) continue; // colon never triggers digit-reveal sweep
-      if (reducedMotion) {
+      if (ci === 2) continue;
+      if (reducedMotion || paused) {
         slotRevealStartRef.current[ci] = null;
       } else if (fullReset || nextChars[ci] !== prevChars[ci]) {
         slotRevealStartRef.current[ci] = nowTs;
       }
     }
     prevCharsRef.current = nextChars;
-  }, [text, revealSeq, reducedMotion]);
+  }, [text, revealSeq, reducedMotion, paused]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -88,13 +97,11 @@ function DotMatrixClockCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return undefined;
 
-    // 4 digits (5 cols each) + 1 colon (3 cols centered) + 4x 1-col spacing = 27 cols x 7 rows
     const totalCols = 27;
     const totalRows = 7;
     const dpr = Math.max(1, Math.round(window.devicePixelRatio || 1));
 
-    // Lock grid step to exact integer device pixels (zero shimmer)
-    const stepDev = Math.max(5, Math.round(6.2 * dpr));
+    const stepDev = Math.max(6, Math.round(8.2 * dpr));
     const cssW = (totalCols * stepDev) / dpr;
     const cssH = (totalRows * stepDev) / dpr;
     canvas.style.width = `${cssW}px`;
@@ -102,7 +109,7 @@ function DotMatrixClockCanvas({
     canvas.width = totalCols * stepDev;
     canvas.height = totalRows * stepDev;
 
-    const dotSize = Math.max(3, Math.floor(stepDev * 0.68));
+    const dotSize = Math.max(4, Math.floor(stepDev * 0.68));
     const offsetDev = Math.floor((stepDev - dotSize) / 2);
 
     const activeFill = theme === "obsidian" ? "#f3f4f6" : "#16181d";
@@ -139,7 +146,7 @@ function DotMatrixClockCanvas({
 
         let slotProgress = 1;
         const slotStart = slotRevealStartRef.current[ci];
-        if (!reducedMotion && slotStart !== null) {
+        if (!reducedMotion && !paused && slotStart !== null) {
           slotProgress = Math.min(1, (ts - slotStart) / sweepMs);
           if (slotProgress < 1) {
             anyAnimating = true;
@@ -178,7 +185,7 @@ function DotMatrixClockCanvas({
 
     renderDots(performance.now());
     return () => window.cancelAnimationFrame(rafId);
-  }, [text, colonVisible, theme, revealSeq, reducedMotion]);
+  }, [text, colonVisible, theme, revealSeq, reducedMotion, paused]);
 
   return (
     <canvas
@@ -189,26 +196,45 @@ function DotMatrixClockCanvas({
   );
 }
 
-export function DualClock({ use24h, theme, onToggleFormat }: DualClockProps) {
+export function DualClock({
+  use24h,
+  theme,
+  paused = false,
+  initialMode,
+  meetings = [],
+  connected = true,
+  onToggleFormat,
+  onAddMeeting,
+  onDeleteMeeting,
+}: DualClockProps) {
   const [now, setNow] = useState(() => new Date());
   const [mode, setMode] = useState<ClockDisplayMode>(() => {
+    if (initialMode === "clock" || initialMode === "calendar") return initialMode;
     try {
-      return window.localStorage.getItem(CLOCK_MODE_KEY) === "analog" ? "analog" : "digital";
+      return window.localStorage.getItem(CLOCK_MODE_KEY) === "calendar" ? "calendar" : "clock";
     } catch {
-      return "digital";
+      return "clock";
     }
   });
   const [revealSeq, setRevealSeq] = useState(0);
+  const [viewYear, setViewYear] = useState(() => now.getFullYear());
+  const [viewMonth, setViewMonth] = useState(() => now.getMonth());
+  const [selectedDateIso, setSelectedDateIso] = useState(() =>
+    toIsoDate(now.getFullYear(), now.getMonth(), now.getDate()),
+  );
+  const [addingMeeting, setAddingMeeting] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftTime, setDraftTime] = useState("");
 
   useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 250);
+    if (paused) return undefined;
+    const id = window.setInterval(() => setNow(new Date()), 500);
     return () => window.clearInterval(id);
-  }, []);
+  }, [paused]);
 
   const hours24 = now.getHours();
   const minutes = now.getMinutes();
   const seconds = now.getSeconds();
-  const ms = now.getMilliseconds();
 
   const displayHours = use24h ? hours24 : hours24 % 12 || 12;
   const hh = String(displayHours).padStart(2, "0");
@@ -221,30 +247,52 @@ export function DualClock({ use24h, theme, onToggleFormat }: DualClockProps) {
   const monthShort = now.toLocaleDateString("en-US", { month: "short" }).toUpperCase();
   const yearNum = now.getFullYear();
   const dateCompact = `${dayNum} ${monthShort} ${yearNum}`;
-  const monthFullUpper = now.toLocaleDateString("en-US", { month: "long" }).toUpperCase();
   const greeting = getGreeting(hours24);
+  const todayIso = toIsoDate(now.getFullYear(), now.getMonth(), now.getDate());
+
+  const meetingsByDate = useMemo(() => {
+    const map = new Map<string, CalendarMeeting[]>();
+    for (const item of meetings) {
+      const list = map.get(item.date_iso) ?? [];
+      list.push(item);
+      map.set(item.date_iso, list);
+    }
+    return map;
+  }, [meetings]);
 
   const calendarCells = useMemo(() => {
-    const y = now.getFullYear();
-    const m = now.getMonth();
-    const firstDow = new Date(y, m, 1).getDay();
-    const daysInMonth = new Date(y, m + 1, 0).getDate();
-    const cells: Array<number | null> = [];
+    const firstDow = new Date(viewYear, viewMonth, 1).getDay();
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const cells: Array<{ day: number; iso: string } | null> = [];
     for (let i = 0; i < firstDow; i += 1) cells.push(null);
-    for (let d = 1; d <= daysInMonth; d += 1) cells.push(d);
+    for (let d = 1; d <= daysInMonth; d += 1) {
+      cells.push({ day: d, iso: toIsoDate(viewYear, viewMonth, d) });
+    }
     while (cells.length % 7 !== 0) cells.push(null);
     return cells;
-  }, [now.getFullYear(), now.getMonth()]);
+  }, [viewYear, viewMonth]);
 
-  const todayDate = now.getDate();
-  const secAngle = (seconds + ms / 1000) * 6;
-  const minAngle = (minutes + seconds / 60) * 6;
-  const hrAngle = ((hours24 % 12) + minutes / 60) * 30;
+  const viewMonthLabel = useMemo(
+    () =>
+      new Date(viewYear, viewMonth, 1)
+        .toLocaleDateString("en-US", { month: "short", year: "numeric" })
+        .toUpperCase(),
+    [viewYear, viewMonth],
+  );
+
+  const selectedMeetings = meetingsByDate.get(selectedDateIso) ?? [];
+  const selectedDayShort = useMemo(() => {
+    const parts = selectedDateIso.split("-");
+    if (parts.length !== 3) return selectedDateIso;
+    const dt = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    return dt.toLocaleDateString("en-US", { day: "2-digit", month: "short" }).toUpperCase();
+  }, [selectedDateIso]);
 
   const selectMode = (nextMode: ClockDisplayMode) => {
     setMode(nextMode);
-    if (nextMode === "digital") {
+    if (nextMode === "clock") {
       setRevealSeq((s) => s + 1);
+      setAddingMeeting(false);
     }
     try {
       window.localStorage.setItem(CLOCK_MODE_KEY, nextMode);
@@ -253,33 +301,41 @@ export function DualClock({ use24h, theme, onToggleFormat }: DualClockProps) {
     }
   };
 
-  const clockControls = (
-    <div className="clock-controls-row">
-      <div className="clock-mode-pill" role="group" aria-label="Clock display mode">
-        <button
-          type="button"
-          className={`clock-pill-btn ${mode === "digital" ? "active" : ""}`}
-          aria-pressed={mode === "digital"}
-          onClick={() => selectMode("digital")}
-        >
-          Digital
-        </button>
-        <button
-          type="button"
-          className={`clock-pill-btn ${mode === "analog" ? "active" : ""}`}
-          aria-pressed={mode === "analog"}
-          onClick={() => selectMode("analog")}
-        >
-          Analog
-        </button>
-      </div>
+  const shiftMonth = (delta: number) => {
+    const dt = new Date(viewYear, viewMonth + delta, 1);
+    setViewYear(dt.getFullYear());
+    setViewMonth(dt.getMonth());
+  };
+
+  const handleCreateMeeting = (e: FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = draftTitle.trim();
+    if (!cleanTitle || !onAddMeeting) return;
+    const ok = onAddMeeting(selectedDateIso, cleanTitle, draftTime.trim());
+    if (ok) {
+      setDraftTitle("");
+      setDraftTime("");
+      setAddingMeeting(false);
+    }
+  };
+
+  const modePill = (
+    <div className="clock-mode-pill" role="group" aria-label="Clock and calendar views">
       <button
         type="button"
-        className="micro-toggle specular-rim"
-        onClick={onToggleFormat}
-        title="Toggle 12h / 24h"
+        className={`clock-pill-btn ${mode === "clock" ? "active" : ""}`}
+        aria-pressed={mode === "clock"}
+        onClick={() => selectMode("clock")}
       >
-        {use24h ? "24h" : "12h"}
+        Clock
+      </button>
+      <button
+        type="button"
+        className={`clock-pill-btn ${mode === "calendar" ? "active" : ""}`}
+        aria-pressed={mode === "calendar"}
+        onClick={() => selectMode("calendar")}
+      >
+        Calendar
       </button>
     </div>
   );
@@ -290,141 +346,194 @@ export function DualClock({ use24h, theme, onToggleFormat }: DualClockProps) {
       variant="bento"
       as="section"
       className={`tile clock-card mode-${mode}`}
-      ariaLabel="Precision clock"
+      ariaLabel={mode === "clock" ? "Digital clock" : "Calendar and meetings"}
     >
-      {mode === "digital" ? (
-        <>
-          <div className="clock-top-bar">
-            <div className="clock-date-stack mono">
-              <span className="clock-weekday">{weekdayUpper}</span>
-              <span className="clock-date-line">{dateCompact}</span>
+      <div className="clock-stage-fixed">
+        {mode === "clock" ? (
+          <div className="nothing-digital-shell">
+            <div className="clock-top-bar">
+              <div className="clock-date-stack mono">
+                <span className="clock-weekday">{weekdayUpper}</span>
+                <span className="clock-date-line">{dateCompact}</span>
+              </div>
+              <div className="clock-controls-row">
+                {modePill}
+                <button
+                  type="button"
+                  className="micro-toggle specular-rim"
+                  onClick={onToggleFormat}
+                  title="Toggle 12h / 24h"
+                >
+                  {use24h ? "24h" : "12h"}
+                </button>
+              </div>
             </div>
-            {clockControls}
-          </div>
 
-          <div className="nothing-digital-body">
-            <div className="nothing-time-row">
-              <DotMatrixClockCanvas
-                text={`${hh}:${mm}`}
-                colonVisible={colonVisible}
-                theme={theme}
-                revealSeq={revealSeq}
-              />
-              {!use24h && <span className="digital-ampm mono">{ampm}</span>}
+            <div className="nothing-digital-body">
+              <div className="nothing-time-row">
+                <DotMatrixClockCanvas
+                  text={`${hh}:${mm}`}
+                  colonVisible={colonVisible}
+                  theme={theme}
+                  revealSeq={revealSeq}
+                  paused={paused}
+                />
+                {!use24h && <span className="nothing-meridiem-pill mono">{ampm}</span>}
+              </div>
+
+              <div className="nothing-greeting-row">
+                <span className="nothing-greeting mono">{greeting}</span>
+                <span className="nothing-crimson-dot" aria-hidden="true" />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="nothing-cal-shell">
+            <div className="clock-top-bar">
+              <div className="nothing-cal-nav">
+                <button
+                  type="button"
+                  className="cal-nav-btn"
+                  onClick={() => shiftMonth(-1)}
+                  aria-label="Previous month"
+                  title="Previous month"
+                >
+                  ‹
+                </button>
+                <span className="nothing-cal-month mono">{viewMonthLabel}</span>
+                <button
+                  type="button"
+                  className="cal-nav-btn"
+                  onClick={() => shiftMonth(1)}
+                  aria-label="Next month"
+                  title="Next month"
+                >
+                  ›
+                </button>
+              </div>
+              {modePill}
             </div>
 
-            <div className="nothing-greeting-row">
-              <span className="nothing-greeting mono">{greeting}</span>
-              <span className="nothing-crimson-dot" aria-hidden="true" />
-            </div>
-          </div>
-        </>
-      ) : (
-        <div className="standby-layout">
-          <div className="standby-dial-wrap">
-            <svg className="standby-svg" viewBox="0 0 116 116" aria-hidden="true">
-              <circle
-                cx="58"
-                cy="58"
-                r="54"
-                fill="none"
-                stroke="currentColor"
-                strokeOpacity="0.16"
-                strokeWidth="1.15"
-              />
-              {TICKS.map((idx) => {
-                const major = idx % 5 === 0;
-                const r1 = major ? 46.2 : 49.4;
-                const r2 = 53;
-                const rad = ((idx * 6 - 90) * Math.PI) / 180;
-                return (
-                  <line
-                    key={idx}
-                    x1={58 + r1 * Math.cos(rad)}
-                    y1={58 + r1 * Math.sin(rad)}
-                    x2={58 + r2 * Math.cos(rad)}
-                    y2={58 + r2 * Math.sin(rad)}
-                    stroke="currentColor"
-                    strokeOpacity={major ? 0.82 : 0.24}
-                    strokeWidth={major ? 1.6 : 0.85}
-                  />
-                );
-              })}
-              {DIAL_NUMBERS.map((num, idx) => {
-                const rad = ((idx * 30 - 90) * Math.PI) / 180;
-                const rx = 58 + 36.6 * Math.cos(rad);
-                const ry = 58 + 36.6 * Math.sin(rad);
-                return (
-                  <text
-                    key={num}
-                    x={rx}
-                    y={ry}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fill="currentColor"
-                    fillOpacity="0.92"
-                    fontSize="9.6"
-                    fontWeight="700"
-                    className="mono"
-                  >
-                    {num}
-                  </text>
-                );
-              })}
-              <line
-                x1="58"
-                y1="58"
-                x2={58 + 24 * Math.sin((hrAngle * Math.PI) / 180)}
-                y2={58 - 24 * Math.cos((hrAngle * Math.PI) / 180)}
-                stroke="currentColor"
-                strokeWidth="3.6"
-                strokeLinecap="round"
-              />
-              <line
-                x1="58"
-                y1="58"
-                x2={58 + 35 * Math.sin((minAngle * Math.PI) / 180)}
-                y2={58 - 35 * Math.cos((minAngle * Math.PI) / 180)}
-                stroke="currentColor"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-              />
-              <line
-                x1={58 - 8 * Math.sin((secAngle * Math.PI) / 180)}
-                y1={58 + 8 * Math.cos((secAngle * Math.PI) / 180)}
-                x2={58 + 44 * Math.sin((secAngle * Math.PI) / 180)}
-                y2={58 - 44 * Math.cos((secAngle * Math.PI) / 180)}
-                stroke="var(--accent-crimson)"
-                strokeWidth="1.25"
-                strokeLinecap="round"
-              />
-              <circle cx="58" cy="58" r="2.9" fill="var(--accent-crimson)" />
-            </svg>
-          </div>
-
-          <div className="standby-right-col">
-            <div className="standby-controls-bar">{clockControls}</div>
-            <div className="standby-calendar" aria-label={`${monthFullUpper} calendar`}>
-              <div className="standby-cal-month mono">{monthFullUpper}</div>
-              <div className="standby-cal-grid standby-cal-head mono">
+            <div className="nothing-cal-grid-wrap" aria-label={`${viewMonthLabel} calendar`}>
+              <div className="nothing-cal-grid nothing-cal-head mono">
                 {WEEKDAYS_SHORT.map((d, idx) => (
                   <span key={idx}>{d}</span>
                 ))}
               </div>
-              <div className="standby-cal-grid mono">
-                {calendarCells.map((day, idx) => (
-                  <span
-                    key={idx}
-                    className={`standby-cal-cell ${day === todayDate ? "today" : ""}`}
-                  >
-                    {day ?? ""}
-                  </span>
-                ))}
+              <div className="nothing-cal-grid mono">
+                {calendarCells.map((cell, idx) => {
+                  if (!cell) {
+                    return <span key={idx} className="nothing-cal-cell empty" aria-hidden="true" />;
+                  }
+                  const hasMeetings = (meetingsByDate.get(cell.iso)?.length ?? 0) > 0;
+                  const isToday = cell.iso === todayIso;
+                  const isSelected = cell.iso === selectedDateIso;
+                  return (
+                    <button
+                      key={cell.iso}
+                      type="button"
+                      className={`nothing-cal-cell ${isToday ? "today" : ""} ${isSelected ? "selected" : ""}`}
+                      onClick={() => {
+                        setSelectedDateIso(cell.iso);
+                        setAddingMeeting(false);
+                      }}
+                      aria-label={`${cell.iso}${hasMeetings ? " has meetings" : ""}`}
+                      aria-pressed={isSelected}
+                    >
+                      <span>{cell.day}</span>
+                      {hasMeetings && <span className="nothing-cal-dot" aria-hidden="true" />}
+                    </button>
+                  );
+                })}
               </div>
             </div>
+
+            <div className="nothing-cal-drawer">
+              {addingMeeting ? (
+                <form className="cal-inline-form" onSubmit={handleCreateMeeting}>
+                  <input
+                    type="text"
+                    className="cal-inline-time mono"
+                    placeholder="10:30 AM"
+                    value={draftTime}
+                    onChange={(e) => setDraftTime(e.target.value)}
+                    aria-label="Meeting time (optional)"
+                    maxLength={20}
+                  />
+                  <input
+                    type="text"
+                    className="cal-inline-title"
+                    placeholder={`Meeting on ${selectedDayShort}...`}
+                    value={draftTitle}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    aria-label="Meeting title"
+                    maxLength={120}
+                    autoFocus
+                  />
+                  <button
+                    type="submit"
+                    className="cal-mini-btn accent"
+                    disabled={!connected || !draftTitle.trim()}
+                  >
+                    Add
+                  </button>
+                  <button
+                    type="button"
+                    className="cal-mini-btn"
+                    onClick={() => setAddingMeeting(false)}
+                    aria-label="Cancel add meeting"
+                  >
+                    ×
+                  </button>
+                </form>
+              ) : (
+                <>
+                  <div className="cal-drawer-strip">
+                    <span className="cal-drawer-date mono">
+                      {selectedDayShort} · {selectedMeetings.length}
+                    </span>
+                    <div className="cal-drawer-list">
+                      {selectedMeetings.length === 0 ? (
+                        <span className="cal-drawer-empty">No meetings</span>
+                      ) : (
+                        selectedMeetings.slice(0, 2).map((m) => (
+                          <span key={m.id} className="cal-meeting-chip" title={`${m.time_str ? `${m.time_str} ` : ""}${m.title}`}>
+                            {m.time_str && <strong className="mono">{m.time_str}</strong>}
+                            <span className="cal-meeting-title">{m.title}</span>
+                            {onDeleteMeeting && (
+                              <button
+                                type="button"
+                                className="cal-chip-del"
+                                disabled={!connected}
+                                onClick={() => onDeleteMeeting({ id: m.id })}
+                                aria-label={`Delete meeting ${m.title}`}
+                                title="Delete meeting"
+                              >
+                                ×
+                              </button>
+                            )}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                    {onAddMeeting && (
+                      <button
+                        type="button"
+                        className="cal-mini-btn"
+                        disabled={!connected}
+                        onClick={() => setAddingMeeting(true)}
+                        title={`Add meeting on ${selectedDateIso}`}
+                      >
+                        +
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </VictorGlass>
   );
 }

@@ -3,6 +3,7 @@ import { isDemoQueryParamEnabled, VictorMockBridge } from "../demo/mockBridge";
 import { getWsBootstrap, isTauriRuntime } from "../tauri/bridge";
 import {
   AssistantState,
+  CalendarMeeting,
   FeedEntry,
   HandLandmarksState,
   MediaSessionSnapshot,
@@ -100,6 +101,7 @@ export interface VictorBridgeHook {
   voiceOutputEnabled: boolean;
   memoryFacts: MemoryFact[];
   tasks: TaskItem[];
+  meetings: CalendarMeeting[];
   persistedTurns: PersistedTurn[];
   taskFlow: TaskFlowState | null;
   pendingConfirmation: PendingConfirmationState | null;
@@ -134,6 +136,9 @@ export interface VictorBridgeHook {
   sendTaskAdd: (title: string, dueHint?: string) => boolean;
   sendTaskToggle: (id: number) => boolean;
   sendTaskDelete: (id: number) => boolean;
+  sendListMeetings: (dateIso?: string) => boolean;
+  sendAddMeeting: (dateIso: string, title: string, timeStr?: string) => boolean;
+  sendDeleteMeeting: (target: { id?: number; title?: string }) => boolean;
 }
 
 let cachedBridgeToken = "";
@@ -207,6 +212,7 @@ export function useVictorBridge(): VictorBridgeHook {
   const [voiceOutputEnabled, setVoiceOutputEnabled] = useState(true);
   const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [meetings, setMeetings] = useState<CalendarMeeting[]>([]);
   const [persistedTurns, setPersistedTurns] = useState<PersistedTurn[]>([]);
   const [taskFlow, setTaskFlow] = useState<TaskFlowState | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmationState | null>(null);
@@ -216,6 +222,8 @@ export function useVictorBridge(): VictorBridgeHook {
   const wsRef = useRef<WebSocket | null>(null);
   const mockBridgeRef = useRef<VictorMockBridge | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef<number>(0);
+  const bootstrapFailedRef = useRef<boolean>(false);
   const taskClearTimerRef = useRef<number | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
   const demoModeRef = useRef<boolean>(isDemoMode);
@@ -664,6 +672,23 @@ export function useVictorBridge(): VictorBridgeHook {
       return;
     }
 
+    if (ev.type === "CALENDAR_UPDATED") {
+      const rawMeetings = Array.isArray(p.meetings) ? p.meetings : [];
+      const nextMeetings: CalendarMeeting[] = rawMeetings
+        .filter((m): m is Record<string, unknown> => Boolean(m) && typeof m === "object")
+        .map((m) => ({
+          id: typeof m.id === "number" ? m.id : 0,
+          date_iso: typeof m.date_iso === "string" ? m.date_iso : "",
+          time_str: typeof m.time_str === "string" ? m.time_str : "",
+          title: typeof m.title === "string" ? m.title : "",
+          created_by: typeof m.created_by === "string" ? m.created_by : "user",
+          created_at: typeof m.created_at === "string" ? m.created_at : "",
+        }))
+        .filter((m) => m.id > 0 && m.date_iso !== "" && m.title !== "");
+      setMeetings(nextMeetings);
+      return;
+    }
+
     if (ev.type === "HISTORY_UPDATED") {
       const rawTurns = Array.isArray(p.turns) ? p.turns : [];
       const nextTurns: PersistedTurn[] = rawTurns
@@ -822,6 +847,10 @@ export function useVictorBridge(): VictorBridgeHook {
       if (boot?.wsToken) {
         tokenRef.current = boot.wsToken;
         cachedBridgeToken = boot.wsToken;
+        bootstrapFailedRef.current = false;
+      } else if (isTauriRuntime() && !tokenRef.current) {
+        bootstrapFailedRef.current = true;
+        setStateReason("Bridge bootstrap unavailable");
       }
       if (boot?.wsPort) {
         setWsPort(String(boot.wsPort));
@@ -852,11 +881,19 @@ export function useVictorBridge(): VictorBridgeHook {
       return undefined;
     }
 
+    if (bootstrapFailedRef.current && !tokenRef.current) {
+      setWsConnected(false);
+      setAssistantState("IDLE");
+      setStateReason("Bridge bootstrap unavailable");
+      return undefined;
+    }
+
     demoModeRef.current = false;
     stopMockBridge();
+    reconnectAttemptRef.current = 0;
 
     const connect = () => {
-      if (disposed || demoModeRef.current) return;
+      if (disposed || demoModeRef.current || (bootstrapFailedRef.current && !tokenRef.current)) return;
       closeActiveWebSocket();
       const gen = wsGenRef.current;
       const ws = new WebSocket(wsUrl);
@@ -878,6 +915,7 @@ export function useVictorBridge(): VictorBridgeHook {
             // Ignore auth send failure if socket closed immediately
           }
         }
+        reconnectAttemptRef.current = 0;
         setWsConnected(true);
         setStateReason("Bridge online");
         try {
@@ -908,7 +946,10 @@ export function useVictorBridge(): VictorBridgeHook {
         setHandLandmarks(INITIAL_HAND_LANDMARKS);
         setMicLevel(0);
         setPendingConfirmation(null);
-        reconnectTimerRef.current = window.setTimeout(connect, 1500);
+        const attempt = reconnectAttemptRef.current;
+        reconnectAttemptRef.current = Math.min(attempt + 1, 6);
+        const delayMs = Math.min(15000, 1000 * Math.pow(2, attempt));
+        reconnectTimerRef.current = window.setTimeout(connect, delayMs);
       });
 
       ws.addEventListener("error", () => {
@@ -1186,6 +1227,47 @@ export function useVictorBridge(): VictorBridgeHook {
     [sendPayload],
   );
 
+  const sendListMeetings = useCallback(
+    (dateIso?: string): boolean => {
+      if (dateIso && dateIso.trim()) {
+        return sendPayload({ cmd: "list_meetings", date_iso: dateIso.trim() });
+      }
+      return sendPayload({ cmd: "list_meetings" });
+    },
+    [sendPayload],
+  );
+
+  const sendAddMeeting = useCallback(
+    (dateIso: string, title: string, timeStr = ""): boolean => {
+      const cleanDate = dateIso.trim();
+      const cleanTitle = title.trim();
+      if (!cleanDate || !cleanTitle) return false;
+      const payload: Record<string, unknown> = {
+        cmd: "add_meeting",
+        date_iso: cleanDate,
+        title: cleanTitle,
+      };
+      if (timeStr.trim()) {
+        payload.time_str = timeStr.trim();
+      }
+      return sendPayload(payload);
+    },
+    [sendPayload],
+  );
+
+  const sendDeleteMeeting = useCallback(
+    (target: { id?: number; title?: string }): boolean => {
+      if (typeof target.id === "number") {
+        return sendPayload({ cmd: "delete_meeting", id: target.id });
+      }
+      if (target.title && target.title.trim()) {
+        return sendPayload({ cmd: "delete_meeting", title: target.title.trim() });
+      }
+      return false;
+    },
+    [sendPayload],
+  );
+
   const sendGetSetupStatus = useCallback((): boolean => {
     return sendPayload({ cmd: "get_setup_status" });
   }, [sendPayload]);
@@ -1229,6 +1311,7 @@ export function useVictorBridge(): VictorBridgeHook {
     voiceOutputEnabled,
     memoryFacts,
     tasks,
+    meetings,
     persistedTurns,
     taskFlow,
     pendingConfirmation,
@@ -1263,5 +1346,8 @@ export function useVictorBridge(): VictorBridgeHook {
     sendTaskAdd,
     sendTaskToggle,
     sendTaskDelete,
+    sendListMeetings,
+    sendAddMeeting,
+    sendDeleteMeeting,
   };
 }
